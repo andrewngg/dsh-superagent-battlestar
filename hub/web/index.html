@@ -11,7 +11,7 @@
   <title>BattleStar · 控制台</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="assets/vendor/select2.min.css">
-  <link rel="stylesheet" href="assets/style.css?v=20261117k">
+  <link rel="stylesheet" href="assets/style.css?v=20261130a">
 </head>
 <body>
   <!-- 静态图标库（仅常量路径，不承载用户数据） -->
@@ -155,6 +155,17 @@
 
       <!-- ===== 概览：总体指标 / 设备 / 快速入口 / 实时动态 ===== -->
       <section class="cat-view" data-cat-view="overview">
+        <!-- 注意力收件箱（P0-3）：健康时不占位置，只在真的需要人处理时出现。 -->
+        <section id="attention-panel" class="panel attention-panel" aria-label="需要你处理" hidden>
+          <div class="panel-head">
+            <div>
+              <h2>需要你处理</h2>
+              <p class="panel-sub" id="attention-sub">—</p>
+            </div>
+          </div>
+          <ul id="attention-list" class="attention-list"></ul>
+        </section>
+
         <section id="stats-grid" class="stats-grid" aria-label="总体状态"></section>
 
         <div class="layout">
@@ -535,6 +546,18 @@
               </div>
               <div id="settings-inline-body" class="settings-body"></div>
             </section>
+
+            <!-- 自主策略（P0-1）：版本化地控制「哪些自主动作现在可以直接做」 -->
+            <section class="panel" id="section-policy">
+              <div class="panel-head">
+                <div>
+                  <h2>自主策略</h2>
+                  <p class="panel-sub" id="policy-sub">哪些自主动作可以直接执行，哪些只记录为建议</p>
+                </div>
+                <span class="chip" id="policy-version" hidden></span>
+              </div>
+              <div id="policy-body" class="settings-body"></div>
+            </section>
           </div>
         </div>
       </section>
@@ -634,6 +657,56 @@
     </aside>
   </div>
 
+  <!-- ============ 每日复盘（按目标分页，全屏阅读页） ============ -->
+  <div id="review-page-root" class="review-page-root" hidden>
+    <section class="review-page glass" id="review-page" role="dialog" aria-modal="true" aria-labelledby="review-page-title" tabindex="-1">
+      <header class="review-page-head">
+        <button type="button" class="btn btn-ghost btn-sm review-page-back" data-review-close>
+          <svg class="icon is-flip"><use href="#i-chevron"></use></svg><span>返回</span>
+        </button>
+        <div class="review-page-heading">
+          <h2 id="review-page-title">每日复盘</h2>
+          <p class="review-page-sub">
+            <span id="review-page-date" class="review-page-date">—</span>
+            <span id="review-page-status" class="nightly-status" data-status="idle">—</span>
+            <span id="review-page-updated" class="review-page-updated"></span>
+          </p>
+        </div>
+        <div class="review-page-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="review-page-run">
+            <svg class="icon"><use href="#i-refresh"></use></svg><span>重新生成</span>
+          </button>
+          <button type="button" class="icon-btn" data-review-close aria-label="关闭复盘">
+            <svg class="icon"><use href="#i-x"></use></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="review-page-pager" id="review-page-pager">
+        <button type="button" class="icon-btn review-page-arrow" id="review-page-prev" aria-label="上一页">
+          <svg class="icon is-flip"><use href="#i-chevron"></use></svg>
+        </button>
+        <div class="review-page-chips" id="review-page-chips" role="tablist" aria-label="复盘分页"></div>
+        <button type="button" class="icon-btn review-page-arrow" id="review-page-next" aria-label="下一页">
+          <svg class="icon"><use href="#i-chevron"></use></svg>
+        </button>
+        <span class="review-page-counter" id="review-page-counter">1 / 1</span>
+      </div>
+
+      <div class="review-page-body" id="review-page-body"></div>
+
+      <footer class="review-page-foot">
+        <button type="button" class="btn btn-ghost btn-sm" id="review-page-prev2">
+          <svg class="icon is-flip"><use href="#i-chevron"></use></svg><span>上一页</span>
+        </button>
+        <span class="review-page-foot-note" id="review-page-foot-note"></span>
+        <button type="button" class="btn btn-primary btn-sm" id="review-page-next2">
+          <span>下一页</span><svg class="icon"><use href="#i-chevron"></use></svg>
+        </button>
+      </footer>
+    </section>
+  </div>
+
   <!-- ============ 确认弹窗 ============ -->
   <div id="modal-root" class="modal-root" hidden>
     <div class="modal-backdrop"></div>
@@ -655,7 +728,8 @@
 
   <script src="assets/vendor/jquery.min.js" defer></script>
   <script src="assets/vendor/select2.min.js" defer></script>
-  <script src="assets/i18n.js?v=20261117k" defer></script>
-  <script src="assets/app.js?v=20261118a" defer></script>
+  <script src="assets/i18n.js?v=20261130a" defer></script>
+  <script src="assets/review-pages.js?v=20261130a" defer></script>
+  <script src="assets/app.js?v=20261130a" defer></script>
 </body>
 </html>
