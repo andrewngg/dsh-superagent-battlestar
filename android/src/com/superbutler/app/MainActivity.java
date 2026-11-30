@@ -54,7 +54,7 @@ import java.util.Locale;
 public class MainActivity extends Activity {
 
     private static final String TAG = "SuperButler";
-    private static final String APP_VERSION = "0.1.7";
+    private static final String APP_VERSION = "0.1.8";
     private static final String SETUP_URL = "file:///android_asset/setup.html";
     private static final String ERROR_BASE = "file:///android_asset/error.html";
     private static final String ASSET_BASE = "file:///android_asset/";
@@ -224,11 +224,14 @@ public class MainActivity extends Activity {
         String url = webView.getUrl();
         // 页面尚未加载出实际内容（本地配置页/错误页/加载中）：保留待处理标记，等 onPageFinished
         if (url == null || url.startsWith(ASSET_BASE) || webView.getProgress() < 100) return;
-        if ("reminders".equals(tab)) {
+        if ("reminders".equals(tab) || "tasks".equals(tab)
+                || "goals".equals(tab) || "overview".equals(tab)) {
+            // 卡住提醒/目标审批点进来时直接落到对应页
             try {
-                webView.evaluateJavascript("try{window.location.hash='#reminders';}catch(e){}", null);
+                webView.evaluateJavascript(
+                        "try{window.location.hash='#" + tab + "';}catch(e){}", null);
             } catch (Exception e) {
-                Log.w(TAG, "switch to reminders tab failed", e);
+                Log.w(TAG, "switch tab failed: " + tab, e);
             }
         } else if ("brain".equals(tab)) {
             // 大脑决策通知：切到状态页，稍后滚动并高亮大脑卡片（等待 tab 切换渲染完成）
