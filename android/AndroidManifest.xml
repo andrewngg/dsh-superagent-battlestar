@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.superbutler.app"
-    android:versionCode="8"
-    android:versionName="0.1.7">
+    android:versionCode="9"
+    android:versionName="0.1.8">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
 
@@ -64,6 +64,11 @@
         <!-- 大脑决策通知的选项按钮：只由本应用通知里的 PendingIntent 触发 -->
         <receiver
             android:name=".DecisionActionReceiver"
+            android:exported="false" />
+
+        <!-- 卡住提醒通知的动作按钮（取消任务/改派母机/确认目标/稍后提醒）：同样只由本应用通知触发 -->
+        <receiver
+            android:name=".StuckActionReceiver"
             android:exported="false" />
 
         <!-- 开机/应用更新后从 SharedPreferences 重排提醒闹钟 -->

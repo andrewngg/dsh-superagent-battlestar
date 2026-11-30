@@ -5,12 +5,13 @@
 
 - 包名：`com.superbutler.app`
 - 名称：**BattleStar**
-- 版本：`versionCode 8` / `versionName 0.1.7`
+- 版本：`versionCode 9` / `versionName 0.1.8`
 - minSdk **26**（Android 8.0）/ targetSdk **36**
-- 产物：`dist/BattleStar-0.1.7.apk`（约 **0.13 MB**，远低于 5 MB 目标）
+- 产物：`dist/BattleStar-0.1.8.apk`（约 **0.14 MB**，远低于 5 MB 目标）
 - 自动发现：扫描当前 Wi-Fi `/24` 的 7317 端口，找到 Hub 后只填令牌
 - 任务通知：通知栏进度条、完成/失败提醒；进度通知 30 分钟无更新 / 完成通知 10 分钟后自动消失；设置中可开启**常驻通知**，空闲时显示在线/待命主机数
 - 任务提示音：任务开始与完成/失败时响一声；系统免打扰/静音模式自动不响；控制台设置里可一键静音（`taskSoundEnabled`）
+- 卡住提醒：任务排队/派发/执行/等待回答太久、设备离线、长期目标待确认、Hub 失联时，主动在通知栏弹「卡住提醒」，直接带动作按钮（取消任务 / 改派母机 / 确认/拒绝目标 / 稍后提醒 / 打开 App），不用等用户自己发现
 - 提醒通知：原生 `AlarmManager` 精确/非精确闹钟 + `BroadcastReceiver`，App 被杀后仍能到点弹通知并回写 Hub
 - 决策通知：自主大脑需要主人拍板时，通知栏「管家需要你决定」直接带最多 3 个选项按钮（点选回传 Hub），无选项时点通知打开 App 的决策卡片
 - 任务页默认筛选：打开「任务」时默认选中「进行中」（APK 与浏览器控制台一致；用户仍可手动切到其它筛选）
@@ -30,6 +31,8 @@ android/
 │  ├─ ButlerNotificationService.java  # 常驻通知前台服务（5s 轮询 Hub）
 │  ├─ TaskNotificationTracker.java    # 任务通知跟踪 + 超时/快照对账清理（0.1.6）
 │  ├─ TaskSound.java                  # 任务提示音：系统通知音 + 免打扰/静音判断 + 去重（0.1.7）
+│  ├─ StuckAlerts.java                # 卡住流程识别 + 通知栏动作按钮（0.1.8）
+│  ├─ StuckActionReceiver.java        # 卡住提醒按钮：取消任务/改派母机/确认目标/稍后提醒
 │  ├─ ReminderScheduler.java    # 提醒缓存（SharedPreferences）+ AlarmManager 排程
 │  ├─ ReminderReceiver.java     # 提醒到点：弹通知 → 推进下次时间 → POST 回写 Hub
 │  ├─ DecisionActionReceiver.java # 决策通知按钮：POST 选择结果到 Hub
@@ -45,7 +48,7 @@ android/
 └─ build/                       # 中间产物（可删除，构建时重建）
 
 dist/
-├─ BattleStar-0.1.7.apk        # 可安装 APK
+├─ BattleStar-0.1.8.apk        # 可安装 APK
 └─ icon-512.png                 # 512×512 商店/展示图
 ```
 
@@ -121,7 +124,7 @@ JDK          : ...\super-butler\toolchain\jdk
 Build-Tools  : ...\super-butler\toolchain\android-sdk\build-tools\36.0.0
 Platform JAR : ...\super-butler\toolchain\android-sdk\platforms\android-36\android.jar
 
-package: name='com.superbutler.app' versionCode='8' versionName='0.1.7' ... compileSdkVersion='36'
+package: name='com.superbutler.app' versionCode='9' versionName='0.1.8' ... compileSdkVersion='36'
 minSdkVersion:'26'
 targetSdkVersion:'36'
 uses-permission: name='android.permission.INTERNET'
@@ -136,11 +139,11 @@ launchable-activity: name='com.superbutler.app.MainActivity'  label='BattleStar'
 Signer #1 certificate DN: CN=Super Butler, OU=Home Lab, O=Super Butler, L=KL, C=MY
 Signer #1 certificate SHA-256 digest: 45658ac253be038ab8dc6da60a99743afc7a3a5ac9c6b04d9f498cb7f914bb5a
 
-APK : dist\BattleStar-0.1.7.apk
-大小: 136115 bytes (0.13 MB)    # 上限目标 5 MB
+APK : dist\BattleStar-0.1.8.apk
+大小: 144309 bytes (0.14 MB)    # 上限目标 5 MB
 ```
 
-APK 关键条目（`jar tf dist/BattleStar-0.1.7.apk`）：
+APK 关键条目（`jar tf dist/BattleStar-0.1.8.apk`）：
 
 ```
 AndroidManifest.xml
@@ -161,22 +164,22 @@ Verified using v2 scheme (APK Signature Scheme v2): true
 Verified using v3 scheme (APK Signature Scheme v3): true
 ```
 
-对齐校验：`zipalign -c -v 4 dist\BattleStar-0.1.7.apk` → `Verification successful`。
+对齐校验：`zipalign -c -v 4 dist\BattleStar-0.1.8.apk` → `Verification successful`。
 
 > 每次重新构建 APK 的 SHA-256 可能不同（zip 时间戳/签名块），以 `build-apk.ps1` 末尾打印的值为准。
 >
-> 清单校验：`aapt2 dump xmltree --file AndroidManifest.xml dist\BattleStar-0.1.7.apk` 中可见
+> 清单校验：`aapt2 dump xmltree --file AndroidManifest.xml dist\BattleStar-0.1.8.apk` 中可见
 > `.ReminderReceiver` 与 `.BootReceiver` 均声明为 `exported="false"`，并带 `BOOT_COMPLETED` /
 > `MY_PACKAGE_REPLACED` intent-filter。
 
 ## 5. 安装与使用
 
-APK 在本目录 `dist/BattleStar-0.1.7.apk`。安装方式（任选其一）：
+APK 在本目录 `dist/BattleStar-0.1.8.apk`。安装方式（任选其一）：
 
 ```powershell
 # 手机开启「开发者选项 → USB 调试」并连接后：
 adb devices
-adb install -r "dist\BattleStar-0.1.7.apk"
+adb install -r "dist\BattleStar-0.1.8.apk"
 ```
 
 - 也可以把 APK 拷到手机（微信/网盘/数据线）直接点击安装，需允许「安装未知来源应用」。
@@ -197,7 +200,7 @@ adb install -r "dist\BattleStar-0.1.7.apk"
 ## 6. 实现要点
 
 - **WebView 配置**：JS、DOM storage、database、宽视口（`useWideViewPort` + `loadWithOverviewMode`）、
-  混合内容 `MIXED_CONTENT_ALWAYS_ALLOW`、自定义 UA 追加 `SuperButlerApp/0.1.7`。
+  混合内容 `MIXED_CONTENT_ALWAYS_ALLOW`、自定义 UA 追加 `SuperButlerApp/0.1.8`。
 - **JS Bridge**（对象名 `ButlerBridge`）：`getConfig` / `saveConfig` / `clearConfig` / `openDashboard` /
   `openSetup` / `appVersion` / `toast` / `testConnection` / `setPersistentNotification` /
   `getNotificationSettings()` / `setTaskSound(boolean)` / `taskProgress(json)` / `taskFinished(json)` /
@@ -305,6 +308,28 @@ adb install -r "dist\BattleStar-0.1.7.apk"
   对应任务已是终态（completed/failed/timeout/cancelled），立即取消该进度通知（不动已发出的完成通知）。
 - 常驻通知（7400）、决策通知（7600）、提醒通知（7500 段）不受影响，仍由各自逻辑管理。
 
+### 任务卡顿提醒（0.1.8）
+
+目标：系统卡在任何流程时主动提醒，而不是等用户自己发现任务卡住。常驻通知服务每轮轮询的
+snapshot 会做「卡住扫描」（每 6 次轮询 ≈ 30 秒额外拉一次 `limit=50` 的快照，避免高频拉大包），
+命中后发一条高优先级通知（渠道 `butler_stuck`），动作按钮直接回写 Hub：
+
+- **任务停住**：
+  - `waiting`（等用户回答）超过 **5 分钟** → 「打开回答 / 取消任务 / 稍后提醒」；
+  - `queued` 超过 **15 分钟**（派发原因显示设备离线/无匹配/等待指定设备时 **5 分钟**）→
+    「改派母机 / 取消任务 / 稍后提醒」；
+  - `assigned`（已派发未执行）超过 **5 分钟** → 「取消任务 / 稍后提醒」；
+  - `running` 进度超过 **20 分钟**没更新 → 「取消任务 / 稍后提醒」；
+  - 已超过任务 `timeoutSec` + 2 分钟 → 「取消任务 / 稍后提醒」；
+  - 执行/派发途中所属设备离线超过 **3 分钟** → 「改派母机 / 取消任务 / 稍后提醒」。
+- **长期目标待确认**：`snapshot.goals[].pendingApproval` 非空 → 「目标跟进待确认」通知，
+  动作「确认（approve）/ 拒绝（reject）/ 稍后提醒」；确认后 Hub 创建跟进任务，拒绝则目标暂停。
+- **Hub 失联**：连续 3 次连接失败 → 「连不上管家 Hub」通知，动作「打开 App / 稍后提醒」；恢复后自动撤掉。
+- **防打扰**：同一任务同类提醒 **45 分钟**内不重复弹（换类别立即弹）；「稍后提醒」30 分钟内不再弹；
+  任务恢复进展/结束/被处理后通知自动取消；通知 id 避开任务通知段（20000 段任务、20500 段目标、20600 Hub），
+  不会覆盖进度/完成通知。系统免打扰开启时 `butler_stuck` 渠道按系统策略自动静音。
+- **通知权限**：Android 13+ 仍需 `POST_NOTIFICATIONS`；拒绝时动作按钮不可见，但任务与目标状态不受影响。
+
 ### 任务提示音（0.1.7）
 
 任务开始（第一次出现进度通知）与任务结束（完成/失败/超时/取消）时，APK 会响一声系统通知音。
@@ -359,6 +384,9 @@ adb install -r "dist\BattleStar-0.1.7.apk"
   静音模式下自动不响，控制台「设置 → 任务提示音」也可一键静音（`taskSoundEnabled`）。若系统未设置
   默认通知音则无声；任务通知渠道（`butler_task_progress` / `butler_task_done_v2`）本身静音，用户对
   渠道的静音设置不影响独立播放的任务提示音，需要静音请用控制台开关或系统免打扰。
+- **卡住提醒依赖常驻通知服务**：0.1.8 起「排队/派发/执行/等待回答/设备离线/目标待确认/Hub 失联」会主动弹提醒，
+  但常驻通知开关关闭、通知权限被拒或 App 被系统强停时不会提醒；「改派母机」按钮需要快照里已识别到主电脑设备
+  （`settings.mainDeviceId` 或设备 tags 含「本机」），首次识别前该按钮可能不出现；PIN/图案锁等仍需人工解锁。
 - **提醒通知依赖系统闹钟调度**：App 被杀、设备重启后仍会生效（`AlarmManager` + `BOOT_COMPLETED` 重排），
   但**精确闹钟权限 `SCHEDULE_EXACT_ALARM` 可被用户/系统撤销**（Android 12+ 默认按应用类别授予），
   撤销后自动回退 `setAndAllowWhileIdle`：Doze 深度休眠下可能延迟数分钟，系统也可能合并相邻闹钟。

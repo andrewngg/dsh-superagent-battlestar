@@ -35,6 +35,8 @@ public class ButlerNotificationService extends Service {
     private static final String DECISION_CHANNEL_ID = "butler_decision";
     private static final int DECISION_NOTIFICATION_ID = 7600;
     private static final long POLL_MS = 5000L;
+    /** 每 6 次轮询（约 30 秒）额外拉一次更大的快照做「卡住流程」扫描，避免每 5 秒拉 50 条。 */
+    private static final int STUCK_SCAN_EVERY = 6;
     private static final String PREFS_NAME = "butler_config";
     private static final String KEY_HUB = "hub_url";
     private static final String KEY_TOKEN = "admin_token";
@@ -47,6 +49,10 @@ public class ButlerNotificationService extends Service {
     private NotificationManager notificationManager;
     /** 上一次已发布的决策问题签名：内容没变就不重复弹通知。 */
     private volatile String lastDecisionSignature = "";
+    /** 轮询计数：用来降低「卡住流程」扫描的抓取频率。 */
+    private int pollCount = 0;
+    /** 连续连接 Hub 失败次数：达到阈值后弹「连不上管家 Hub」提醒。 */
+    private int hubFailures = 0;
 
     @Override
     public void onCreate() {
@@ -91,6 +97,7 @@ public class ButlerNotificationService extends Service {
     public void onDestroy() {
         running = false;
         if (worker != null) worker.interrupt();
+        StuckAlerts.clearAll(this, notificationManager);
         stopForeground(STOP_FOREGROUND_REMOVE);
         if (notificationManager != null) notificationManager.cancel(NOTIFICATION_ID);
         super.onDestroy();
@@ -110,6 +117,8 @@ public class ButlerNotificationService extends Service {
         decision.setDescription("自主大脑需要你决定时提醒，可直接在通知栏点选");
         decision.setShowBadge(true);
         notificationManager.createNotificationChannel(decision);
+        // 卡住流程提醒：高优先级（可横幅/提示音），系统免打扰时自动静音
+        StuckAlerts.ensureChannel(this, notificationManager);
     }
 
     private void startForegroundCompat(Notification notification) {
@@ -133,7 +142,9 @@ public class ButlerNotificationService extends Service {
                 updateFromHub();
             } catch (Exception e) {
                 Log.w(TAG, "poll failed", e);
+                hubFailures += 1;
                 publish("BattleStar", "无法连接 Hub", "点击打开控制台", -1);
+                if (hubFailures >= 3) StuckAlerts.alertHubDown(this, notificationManager);
             }
             try {
                 Thread.sleep(POLL_MS);
@@ -154,8 +165,14 @@ public class ButlerNotificationService extends Service {
 
         JSONObject snapshot = fetchSnapshot(hub, token.trim());
         if (snapshot == null) {
+            hubFailures += 1;
             publish("BattleStar", "无法连接 Hub", hub, -1);
+            if (hubFailures >= 3) StuckAlerts.alertHubDown(this, notificationManager);
             return;
+        }
+        if (hubFailures > 0) {
+            hubFailures = 0;
+            StuckAlerts.clearHubDown(this, notificationManager);
         }
 
         // 后台也遵循 Hub 的「任务提示音」开关：页面没打开时设置依然生效
@@ -166,6 +183,15 @@ public class ButlerNotificationService extends Service {
 
         // 大脑需要主人决定时，发一条可点选的通知
         syncBrainAsk(snapshot);
+
+        // 卡住流程提醒：排队/派发/执行/等待回答/设备离线/目标待确认，直接给动作按钮
+        pollCount += 1;
+        JSONObject stuckSnapshot = snapshot;
+        if (pollCount % STUCK_SCAN_EVERY == 1) {
+            JSONObject full = fetchSnapshot(hub, token.trim(), 50);
+            if (full != null) stuckSnapshot = full;
+        }
+        StuckAlerts.sync(this, notificationManager, stuckSnapshot);
 
         JSONArray tasks = snapshot.optJSONArray("tasks");
         // 任务通知兜底：先清过期/遗留通知，再按 snapshot 修正「任务已结束但通知仍卡在进行中」
@@ -367,9 +393,14 @@ public class ButlerNotificationService extends Service {
     }
 
     private JSONObject fetchSnapshot(String hub, String token) {
+        return fetchSnapshot(hub, token, 10);
+    }
+
+    private JSONObject fetchSnapshot(String hub, String token, int limit) {
         HttpURLConnection conn = null;
         try {
-            URL url = new URL(hub + "/api/snapshot?limit=10");
+            int safeLimit = Math.max(1, Math.min(200, limit));
+            URL url = new URL(hub + "/api/snapshot?limit=" + safeLimit);
             conn = (HttpURLConnection) url.openConnection();
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(8000);
