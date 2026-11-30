@@ -309,6 +309,20 @@ flowchart TD
 - 彻底删除（purge）：`hub.purgeTask(task)` 仅允许回收站中的任务（否则 400「只能彻底删除回收站中的任务」）；删除任务本身、同线程任务与计划子任务；清理长期目标引用（`goal.taskIds` / `goal.runningTaskId` / `goal.lastTaskId`，并广播 `goal.updated`）；尽力删除 `task-records/<date>/<taskId>.md` 并刷新索引；逐个广播 `task.deleted`（`{taskId}`）；返回 `{taskId, deleted:[...]}`。
 - HTTP：`POST /api/tasks/:id/trash|restore|purge` 与 `GET /api/tasks?includeTrashed=1`（均需管理员令牌；任务不存在 → 404「任务不存在」）。控制台任务筛选新增「垃圾桶」chip，失败视图支持「回收全部失败任务」。
 
+### 3.13 自主授权（Policy / Mandate）与注意力收件箱（Attention）
+
+这一节是 P0 的第一个增量：把原型（dsh-superagent-prototype）里「版本化 Policy + Mandate + 只显示需要人处理的事 + Report 七态」四条承诺，后向兼容地接进 BattleStar 已有的 owner 驱动链路。BattleStar 仍然没有 Source/Trigger/Eval/Subscription（那是 P2 才考虑的事件驱动部分），这里的「授权」只约束大脑/目标/续做等**自主发起**的动作，不改变人工指令的语义。
+
+> 与原型逐条对照（概念对照表、18 条一致性清单打分、P0 前后差异、P1/P2 缺口）见 [`SUPERAGENT-DIFF.md`](SUPERAGENT-DIFF.md)。
+
+- **Policy（版本化自主策略，`hub/lib/policy.js`，纯函数零依赖）**：回答「这件事现在允许自动做吗」，与 `brain.js` 的 `BRAIN_ACTIONS`（回答「能做什么」）分开。数据结构 `{ version, updatedAt, mode, rules:[{id,action,enabled,mode,note}], history }`；`mode` 取 `auto`（自动执行）或 `observe`（只记录、不执行），**全局模式是上限**：全局 `observe` 时，即使某条规则是 `auto` 也只观察；规则再按动作收窄。每次真正变化的 `PATCH /api/policy` 才 `version + 1` 并写一条 `history`（`{version,at,by,mode,changed}`），决策与任务授权都记录当时的 `policyVersion`，便于事后审计「当时为什么允许」。
+- **Mandate（自主任务授权，`task.mandate`）**：任务新增 `mandate` 字段，记录这次自主执行的授权来源与强度：`{ origin, action, strength: 'explicit'|'inferred', ruleId, policyVersion, createdAt, hold, holdReason, hand:{policyVersion,ruleId,action,allowedAt,revalidatedAt,bypass} }`。`origin` 取值：`owner`（主人直接在控制台/手机下令）、`goal-approval`（目标跟进=主人批准过）、`brain`（大脑 create_task）、`brain-plan`、`brain-followup`（续做线程）、`brain-consult`（只读咨询）。人工来源记 `explicit`；大脑来源记 `inferred`，必须过 Policy 评估。
+- **授权闸门**：`createTask` 创建时盖章（`_buildMandate` + `_applyMandatePolicy`）；`routeTask` 派发前复核一次（策略可能在排队期间被收紧）；`updatePolicy` 时对**排队中的**自主任务重新裁定（`_applyMandatePolicy`），被扣下的任务置 `hold:true` 并停在 `queued`，`route.reason` 写成「自主授权待确认：…」，任务事件 `mandate.hold`；已派发/执行中的任务不打断（继续按派发时记录的 `hand` 版本执行）。`POST /api/tasks/:id/authorize { allowed }` 是人在收件箱里的明确放行（`hold=false`、`strength='explicit'`、`hand.bypass=true`，事件 `mandate.allowed`）；`allowed:false` 等价取消任务。`observe` 模式下大脑照常评估，只是 `_applyBrainActions` 把动作记成 skipped（`skippedReason` 为策略原因），不会落地。
+- **Report 七态（`hub/lib/attention.js`）**：任务新增 `report: {status,note,at}`，`status ∈ progress|waiting|ready|blocked|failed|dropped`，描述「这件工作结果如何」，与任务状态机分离。Hub 在终态推导（`completed→ready`、`failed/timeout→failed`、`cancelled→dropped`、`waiting→waiting`），设备可以在 `progress`/`result`/`external-result` 里携带显式 `report` 覆盖推导（例如 `blocked`：被上游卡住，不是失败）。原则：Hub 绝不伪造 `progress`，只有能确证的状态才推导。
+- **注意力收件箱**：`GET /api/attention` 聚合五类「需要你」：`approval`（目标到点待批准）、`question`（任务等待回答）、`owner_ask`（管家提问）、`blocked`（策略扣下的自主任务、计划依赖卡住超过 5 分钟、执行者显式报告 blocked）、`failed`（24h 内、重试用尽的顶层任务失败）。条目带稳定的 `id`、`kind`、`title/detail/at`、`taskId/goalId` 与可执行按钮；`POST /api/attention/dismiss {id}` 可暂时忽略，条件消失后自动失效。健康时收件箱为空并整块隐藏，不占首屏。
+- **控制台**：总览首屏顶部是收件箱（有内容才显示）；设置页新增「自主策略」分块（全局模式 + 每个动作的启用/模式，带风险标记与最近历史，保存后立即生效）；任务卡片显示「报告：可验收/失败/卡住了」与「自主执行待授权 / 自主推断授权」标记，并在卡上直接「允许执行」。
+- **与原型的关系**：本增量对齐了原型的 Policy 版本化、Mandate 强度与失效复核、Report 七态、面板只呈现需要人的事；尚未实现的是 Source/Trigger/Eval/Ticket/Assignment/Subscription 那条事件驱动准入链（多设备调度、Goal、soul/skill、提醒、回收站是 BattleStar 自己的增量，不打算抄掉）。
+
 ## 4. 数据模型
 
 ### 4.1 设备（Device）
@@ -510,6 +524,43 @@ flowchart TD
 ```
 
 `GET /api/mind` 返回的 `mind` 是视图对象：除上述三个字段外还带 `defaults:{soul,skill}`、`limits:{soul:6000,skill:12000}`、`soulChars/skillChars` 与 `soulIsDefault/skillIsDefault`。`restoreMind` 对非法 `soul/skill`（非字符串、空文本）回退默认文本、超长截断到上限、非法 `updatedAt` 置 `null`；空文本或超长 `PATCH` 返回 400。
+
+
+### 4.10 自主策略（Policy）、任务授权（Mandate）与报告（Report）
+
+```jsonc
+// state.json 顶层的 policy：GET /api/policy 返回同形状（rules 额外带 label/risk）
+{
+  "version": 3,
+  "updatedAt": "2026-11-30T07:20:11.000Z",
+  "mode": "auto",                 // auto=自动执行；observe=只记录不执行（全局是上限）
+  "rules": [
+    { "id": "brain.create_task", "action": "create_task", "enabled": true, "mode": "auto", "note": "" }
+    // ... 每个 POLICY_ACTIONS 一条，共 7 条
+  ],
+  "history": [{ "version": 3, "at": "2026-11-30T07:20:11.000Z", "by": "owner", "mode": "auto", "changed": ["create_task"] }]
+}
+
+// 任务上的授权与报告字段（taskToJson 一并输出）
+{
+  "mandate": {
+    "origin": "brain",             // owner | goal-approval | brain | brain-plan | brain-followup | brain-consult
+    "action": "create_task",
+    "strength": "inferred",        // explicit=人明确授权；inferred=自主推断，需过策略
+    "ruleId": "brain.create_task",
+    "policyVersion": 3,
+    "createdAt": "2026-11-30T07:21:00.000Z",
+    "hold": false,                 // true=策略扣下，等人在收件箱里授权
+    "holdReason": null,
+    "hand": { "policyVersion": 3, "ruleId": "brain.create_task", "action": "create_task", "allowedAt": "...", "revalidatedAt": "...", "bypass": false }
+  },
+  "report": { "status": "ready", "note": "已整理 12 个文件", "label": "可验收", "at": "2026-11-30T07:25:00.000Z" }
+}
+```
+
+`report.status` 七态：`progress / waiting / ready / blocked / failed / dropped`；界面显示 `label`（进行中/等待中/可验收/卡住了/失败/已放弃）。`state.json` 另存 `attentionDismissed: ["task:task_xxx:failed:2", ...]`（最多 50 条，仅对仍然存在的条目生效）。
+
+`GET /api/attention` 返回 `{ attention: { items: [...], counts: { total, byKind } } }`；单条 `item = { id, kind, severity, title, detail, at, taskId, goalId, actions: [{ id, label, tone?, optionId? }] }`，`kind ∈ approval|question|owner_ask|blocked|failed`。`POST /api/attention/dismiss { id }` 忽略一条；`PATCH /api/policy { mode?, rules?:[{action,enabled?,mode?}] }` 修改策略（非法补丁 400，无实际变化不升版本）；`POST /api/tasks/:id/authorize { allowed }` 明确允许/收回自主任务。
 
 
 ## 5. 安全模型

@@ -136,6 +136,8 @@
 
   /* 多语言：ButlerI18n 由 assets/i18n.js 提供（默认中文时不做任何处理） */
   const I18N = window.ButlerI18n || null;
+  /* 每日复盘分页解析：assets/review-pages.js 提供（纯函数，无 DOM 依赖，可单测） */
+  const ReviewPages = window.ButlerReviewPages || null;
   const tr = (key, vars) => (I18N ? I18N.t(key, vars) : key);
   const currentLang = () => (I18N ? I18N.getLang() : 'zh-CN');
   const trStatus = (status) => {
@@ -337,6 +339,12 @@
     brainError: '',
     brainUnavailable: false,
     brainDecisions: [],
+    // 注意力收件箱（P0-3）与自主策略（P0-1）。
+    attention: null,
+    attentionItems: [],
+    policy: null,
+    policyBusy: false,
+    policyError: '',
     goalDetail: null,
     journal: null,
     journalBusy: false,
@@ -361,6 +369,13 @@
     nightlyReview: null,
     nightlyReviewLoaded: false,
     nightlyReviewBusy: false,
+    /* 每日复盘阅读页：按目标分页，一页一个目标 */
+    reviewOpen: false,
+    reviewPageKey: 'overview',
+    reviewReturnFocus: null,
+    reviewCache: null,
+    reviewCacheSig: '',
+    reviewBusy: false,
     taskFilter: 'active', // 默认筛选「进行中」
     tasksCollapsed: true,
     selectedSkills: new Set(),
@@ -380,7 +395,7 @@
     poll: { timer: 0, inFlight: false },
     snapshotTimer: 0,
     relTimer: 0,
-    sigs: { stats: '', devices: '', tasks: '', composer: '', activity: '', settings: '', goals: '', reminders: '' },
+    sigs: { stats: '', devices: '', tasks: '', composer: '', activity: '', settings: '', goals: '', reminders: '', attention: '', policy: '', nightly: '', review: '' },
     records: { items: [], total: 0, recordDir: '', q: '', status: '', loading: false, error: '', detail: null },
   };
   const taskNotifyState = new Map();
@@ -656,6 +671,7 @@
     startSse();
     const initialTab = currentTabFromHash();
     setTab(initialTab.cat, { scroll: false, brainView: initialTab.brainView });
+    if (initialTab.review) openReviewPage();
     void refreshBrain();
     scrubUrlToken();
     scheduleRelativeRefresh();
@@ -954,6 +970,8 @@
     if (name.startsWith('reminder.')) return onReminderEvent(name, payload);
     if (name === 'nightly.review.updated') return onNightlyReviewUpdated(payload.review);
     if (name === 'brain.updated') return onBrainUpdated(payload);
+    if (name === 'attention.updated') return onAttentionUpdated(payload);
+    if (name === 'policy.updated') return onPolicyUpdated(payload);
     if (name === 'journal.updated') return onJournalUpdated(payload);
     if (name === 'brainstorm.updated') return onBrainstormUpdated(payload);
     if (name === 'settings.updated') return onSettingsUpdated(payload);
@@ -966,7 +984,7 @@
     if (!review || typeof review !== 'object') return;
     state.nightlyReview = review;
     state.nightlyReviewLoaded = true;
-    renderNightlyReview();
+    renderNightlyViews();
   }
 
   function onSettingsUpdated(payload) {
@@ -1012,6 +1030,12 @@
       state.sigs.goals = '';
     }
     if (data.brain && typeof data.brain === 'object') state.brain = data.brain;
+    if (data.policy && typeof data.policy === 'object') state.policy = data.policy;
+    if (data.attention && typeof data.attention === 'object') {
+      state.attention = data.attention;
+      state.attentionItems = arr(data.attention.items);
+      state.sigs.attention = '';
+    }
     if (Array.isArray(data.reminders)) {
       state.reminders = data.reminders.filter((item) => item && item.id);
       sortReminders();
@@ -1640,6 +1664,284 @@
       badge.remove();
     }
   }
+
+  /* ==================================================================
+   * 注意力收件箱（P0-3）：只列需要你处理的事
+   * 原则：健康时不占位置；每一条都能直接处理，处理完自动消失。
+   * ================================================================== */
+  const ATTENTION_META = {
+    approval: { label: '待批准', tone: 'pending', icon: 'target' },
+    question: { label: '待回答', tone: 'waiting', icon: 'tasks' },
+    owner_ask: { label: '等你决定', tone: 'waiting', icon: 'spark' },
+    blocked: { label: '被挡住', tone: 'blocked', icon: 'power' },
+    failed: { label: '失败待处理', tone: 'failed', icon: 'alert' },
+  };
+
+  function onAttentionUpdated(payload) {
+    const attention = payload && payload.attention && typeof payload.attention === 'object' ? payload.attention : null;
+    if (!attention) return;
+    state.attention = attention;
+    state.attentionItems = arr(attention.items);
+    state.sigs.attention = '';
+    renderAttention();
+  }
+
+  function renderAttention() {
+    const panel = $('#attention-panel');
+    const list = $('#attention-list');
+    const sub = $('#attention-sub');
+    if (!panel || !list) return;
+    const items = arr(state.attentionItems);
+    const sig = JSON.stringify(items);
+    if (sig === state.sigs.attention) return;
+    state.sigs.attention = sig;
+    list.replaceChildren();
+    if (!items.length) {
+      panel.hidden = true;
+      if (sub) sub.textContent = '—';
+      return;
+    }
+    panel.hidden = false;
+    if (sub) sub.textContent = `${items.length} 件事在等你处理，处理完会自动消失`;
+    for (const item of items) list.appendChild(attentionItemNode(item));
+  }
+
+  function attentionItemNode(item) {
+    const meta = ATTENTION_META[item.kind] || ATTENTION_META.blocked;
+    const node = el('li', {
+      className: 'attention-item',
+      dataset: { kind: item.kind || 'blocked', tone: meta.tone },
+    });
+    node.appendChild(el('span', { className: 'attention-icon' }, icon(meta.icon)));
+    const head = el('div', { className: 'attention-head' },
+      el('span', { className: 'attention-kind', text: meta.label }),
+      item.at ? el('span', { className: 'attention-time', dataset: { rel: item.at }, text: fmtRel(item.at) }) : null,
+    );
+    const body = el('div', { className: 'attention-body' },
+      head,
+      el('strong', { className: 'attention-title', text: item.title || '' }),
+      item.detail ? el('small', { className: 'attention-detail', text: item.detail }) : null,
+    );
+    node.appendChild(body);
+    const actions = el('div', { className: 'attention-actions' });
+    for (const action of arr(item.actions)) {
+      actions.appendChild(el('button', {
+        type: 'button',
+        className: `btn btn-sm ${action.tone === 'ghost' ? 'btn-ghost' : 'btn-primary'}`,
+        text: action.label,
+        onClick: () => onAttentionAction(item, action),
+      }));
+    }
+    node.appendChild(actions);
+    return node;
+  }
+
+  async function onAttentionAction(item, action) {
+    const kind = action && action.id;
+    if (!item || !kind) return;
+    try {
+      if (kind === 'approve' && item.goalId) return goalApprove(item.goalId);
+      if (kind === 'reject' && item.goalId) return goalReject(item.goalId);
+      if (kind === 'answer' && item.taskId) {
+        setTab('tasks');
+        return openTaskDrawer(item.taskId);
+      }
+      if (kind === 'open' && item.taskId) return openTaskDrawer(item.taskId);
+      if (kind === 'allow' && item.taskId) return authorizeTask(item.taskId, true);
+      if (kind === 'cancel' && item.taskId) {
+        const ok = await confirmDialog({
+          title: '取消这个自主任务？',
+          message: '取消后不会再执行；任务记录仍保留，可在任务列表里找回。',
+          okText: '取消任务',
+        });
+        if (!ok) return;
+        await api(`/api/tasks/${encodeURIComponent(item.taskId)}/cancel`, { method: 'POST', body: {} });
+        toast('已取消任务', 'success');
+        return refreshNow();
+      }
+      if (kind === 'retry' && item.taskId) {
+        await api(`/api/tasks/${encodeURIComponent(item.taskId)}/retry`, { method: 'POST', body: {} });
+        toast('已重新排队', 'success');
+        return refreshNow();
+      }
+      if (kind === 'choose' || kind === 'reply') {
+        setTab('brain');
+        if (kind === 'choose' && action.optionId) {
+          await api('/api/brain/owner-ask/choose', { method: 'POST', body: { optionId: action.optionId } });
+          toast('已把选择告诉管家', 'success');
+        }
+        return;
+      }
+      if (kind === 'dismiss') return dismissAttention(item.id);
+    } catch (err) {
+      toast(err && err.message ? err.message : String(err), 'error');
+    }
+  }
+
+  async function authorizeTask(taskId, allowed = true) {
+    try {
+      const data = await api(`/api/tasks/${encodeURIComponent(taskId)}/authorize`, {
+        method: 'POST',
+        body: { allowed },
+      });
+      if (data && data.attention) onAttentionUpdated({ attention: data.attention });
+      if (data && data.task) upsertTask(data.task);
+      renderTasks();
+      toast(allowed ? '已允许这次执行' : '已收回授权', 'success');
+      return true;
+    } catch (err) {
+      toast(err && err.message ? err.message : String(err), 'error');
+      return false;
+    }
+  }
+
+  async function dismissAttention(itemId) {
+    if (!itemId) return;
+    try {
+      const data = await api('/api/attention/dismiss', { method: 'POST', body: { id: itemId } });
+      if (data && data.attention) onAttentionUpdated({ attention: data.attention });
+    } catch (err) {
+      toast(err && err.message ? err.message : String(err), 'error');
+    }
+  }
+
+  /* ==================================================================
+   * 自主策略（P0-1）：版本化的「现在允许自动做什么」
+   * ================================================================== */
+  let policyDraft = null;
+
+  function onPolicyUpdated(payload) {
+    const policy = payload && payload.policy && typeof payload.policy === 'object' ? payload.policy : null;
+    if (!policy) return;
+    state.policy = policy;
+    state.sigs.policy = '';
+    renderPolicy();
+  }
+
+  function policyDraftOf(policy) {
+    if (policyDraft && policyDraft.version === policy.version) return policyDraft;
+    const rules = new Map();
+    for (const rule of arr(policy.rules)) rules.set(rule.action, { enabled: rule.enabled !== false, mode: rule.mode || 'auto' });
+    policyDraft = { version: policy.version, mode: policy.mode || 'auto', rules };
+    return policyDraft;
+  }
+
+  const POLICY_MODE_LABEL = { auto: '自动执行', observe: '只记录建议' };
+
+  function renderPolicy() {
+    const body = $('#policy-body');
+    const sub = $('#policy-sub');
+    const versionChip = $('#policy-version');
+    if (!body) return;
+    const policy = state.policy;
+    if (!policy || !Array.isArray(policy.rules)) {
+      body.replaceChildren(el('p', { className: 'settings-note', text: '策略尚未加载。' }));
+      return;
+    }
+    const sig = JSON.stringify([policy.version, policy.mode, policy.rules.map((r) => [r.action, r.enabled, r.mode])]);
+    if (sig === state.sigs.policy) return;
+    state.sigs.policy = sig;
+    const draft = policyDraftOf(policy);
+    if (versionChip) {
+      versionChip.hidden = false;
+      versionChip.textContent = `v${policy.version}`;
+      versionChip.title = policy.history && policy.history.length
+        ? `最近一次变更：${policy.history[policy.history.length - 1].at || ''}（${policy.history[policy.history.length - 1].by || 'owner'}）`
+        : '默认策略';
+    }
+    if (sub) sub.textContent = '「自动执行」= 大脑判断后直接动手；「只记录建议」= 仍然判断，但只留记录、不落地。';
+
+    const modeRow = el('label', { className: 'policy-row policy-row-mode' },
+      el('span', { className: 'policy-label', text: '默认模式' }),
+      el('span', { className: 'policy-hint', text: '没有单独设置的动作用这个模式' }),
+    );
+    const modeSelect = el('select', { className: 'policy-select' });
+    for (const mode of ['auto', 'observe']) {
+      modeSelect.appendChild(el('option', { value: mode, text: POLICY_MODE_LABEL[mode] }));
+    }
+    modeSelect.value = draft.mode;
+    modeSelect.addEventListener('change', () => {
+      draft.mode = modeSelect.value;
+    });
+    modeRow.appendChild(modeSelect);
+
+    const rows = [modeRow];
+    for (const rule of arr(policy.rules)) {
+      const current = draft.rules.get(rule.action) || { enabled: true, mode: 'auto' };
+      const row = el('div', { className: 'policy-row', dataset: { risk: rule.risk || 'low' } });
+      const toggle = el('input', { type: 'checkbox', className: 'policy-toggle' });
+      toggle.checked = current.enabled !== false;
+      toggle.addEventListener('change', () => {
+        current.enabled = toggle.checked;
+      });
+      const label = el('label', { className: 'policy-label' }, toggle, el('span', { text: rule.label || rule.action }));
+      const risk = el('span', {
+        className: 'chip chip-risk',
+        dataset: { risk: rule.risk || 'low' },
+        text: rule.risk === 'high' ? '高影响' : '低影响',
+      });
+      const mode = el('select', { className: 'policy-select policy-select-sm' });
+      for (const item of ['auto', 'observe']) {
+        mode.appendChild(el('option', { value: item, text: POLICY_MODE_LABEL[item] }));
+      }
+      mode.value = current.mode || 'auto';
+      mode.addEventListener('change', () => {
+        current.mode = mode.value;
+      });
+      row.append(label, risk, mode);
+      rows.push(row);
+    }
+
+    const history = arr(policy.history).slice(-3).reverse();
+    const save = el('button', {
+      type: 'button',
+      className: 'btn btn-primary btn-sm',
+      id: 'policy-save',
+      text: state.policyBusy ? '保存中…' : '保存策略',
+      disabled: state.policyBusy,
+      onClick: () => savePolicy(),
+    });
+    const footer = el('div', { className: 'policy-footer' },
+      el('span', {
+        className: 'settings-note',
+        text: history.length
+          ? `最近：v${history[0].version} · ${history[0].changed.join('、') || '全局模式'}`
+          : '尚未修改过：当前为默认策略',
+      }),
+      save,
+    );
+    body.replaceChildren(...rows, footer);
+  }
+
+  async function savePolicy() {
+    if (state.policyBusy || !policyDraft) return;
+    state.policyBusy = true;
+    const btn = $('#policy-save');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '保存中…';
+    }
+    try {
+      const rules = [...policyDraft.rules.entries()].map(([action, value]) => ({
+        action,
+        enabled: value.enabled !== false,
+        mode: value.mode || 'auto',
+      }));
+      const data = await api('/api/policy', { method: 'PATCH', body: { mode: policyDraft.mode, rules } });
+      if (data && data.policy) {
+        state.policy = data.policy;
+        state.sigs.policy = '';
+      }
+      policyDraft = null;
+      toast('策略已保存，新版本已生效', 'success');
+    } catch (err) {
+      toast(err && err.message ? err.message : String(err), 'error');
+    } finally {
+      state.policyBusy = false;
+      renderPolicy();
+    }
+  }
+
 
   function scheduleRelativeRefresh() {
     if (state.relTimer) return;
@@ -2465,6 +2767,35 @@
         : null,
     );
     card.appendChild(top);
+    // 执行报告（P0-4）与自主授权（P0-2）状态：卡片上直接可见，不藏进详情抽屉。
+    const reportLabelText = task.report && task.report.label ? task.report.label : '';
+    const mandate = task.mandate && typeof task.mandate === 'object' ? task.mandate : null;
+    if (reportLabelText || (mandate && mandate.hold)) {
+      const metaRow = el('div', { className: 'task-meta-row' });
+      if (reportLabelText) {
+        metaRow.appendChild(el('span', {
+          className: 'chip chip-report',
+          dataset: { tone: task.report.status || '' },
+          text: `报告：${reportLabelText}`,
+          title: task.report.note || '',
+        }));
+      }
+      if (mandate && mandate.hold) {
+        metaRow.appendChild(el('span', { className: 'chip chip-mandate', text: '自主执行待授权' }));
+        metaRow.appendChild(el('button', {
+          type: 'button',
+          className: 'btn btn-primary btn-sm',
+          text: '允许执行',
+          onclick: (event) => {
+            event.stopPropagation();
+            void authorizeTask(task.id, true);
+          },
+        }));
+      } else if (mandate && mandate.strength === 'inferred') {
+        metaRow.appendChild(el('span', { className: 'chip chip-mandate', text: '自主推断授权' }));
+      }
+      card.appendChild(metaRow);
+    }
     card.appendChild(el('p', { className: 'task-instruction', text: task.instruction || '（无指令内容）' }));
     card.appendChild(el('div', { className: 'task-collapsed-meta', text: `创建于 ${fmtDateTime(task.createdAt)}` }));
     // 收起状态下仍保留恢复入口（手机端默认收起，避免看不到子任务 / 无法继续）。
@@ -2912,6 +3243,94 @@
     return review && review.enabled ? `每晚 ${review.time}` : '未启用';
   }
 
+  /* ---------- 每日复盘：分页模型（一页一个目标） ---------- */
+
+  /** 记住上次看到第几页，重新打开时接着看。 */
+  const REVIEW_PAGE_KEY = 'sb.review.page';
+
+  /** 目标列表指纹：昵称/标题变了要重新分页（复盘里的目标小节是按名字匹配的）。 */
+  function reviewGoalsSig() {
+    return state.goals
+      .map((goal) => [str(goal && goal.id), str(goal && goal.nickname), str(goal && goal.title)].join('~'))
+      .join('|');
+  }
+
+  /** 解析后的分页模型（按复盘原文 + 目标列表缓存，避免每次渲染都重新解析长文）。 */
+  function reviewPagesModel() {
+    const review = state.nightlyReview;
+    const summary = str(review && review.summary);
+    if (!summary || !ReviewPages) return null;
+    const sig = summary + '##' + reviewGoalsSig();
+    if (state.reviewCacheSig === sig && state.reviewCache) return state.reviewCache;
+    let model = null;
+    try {
+      model = ReviewPages.buildReviewPages(summary, state.goals);
+    } catch (err) {
+      // 解析失败就退化成全文单页，不能让复盘打不开
+      reportError(err);
+      model = null;
+    }
+    state.reviewCacheSig = sig;
+    state.reviewCache = model;
+    return model;
+  }
+
+  function reviewPagesList() {
+    const model = reviewPagesModel();
+    return model && Array.isArray(model.pages) ? model.pages : [];
+  }
+
+  function reviewRememberedPage() {
+    try {
+      return str(localStorage.getItem(REVIEW_PAGE_KEY));
+    } catch {
+      return '';
+    }
+  }
+
+  function reviewRememberPage(key) {
+    try {
+      if (key) localStorage.setItem(REVIEW_PAGE_KEY, key);
+      else localStorage.removeItem(REVIEW_PAGE_KEY);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function reviewCurrentPageIndex() {
+    const pages = reviewPagesList();
+    const index = pages.findIndex((page) => page.key === state.reviewPageKey);
+    return index >= 0 ? index : 0;
+  }
+
+  function reviewCurrentPage() {
+    const pages = reviewPagesList();
+    if (!pages.length) return null;
+    return pages[reviewCurrentPageIndex()] || pages[0];
+  }
+
+  /** 侧栏摘要：只留一句「本次覆盖了哪几个目标」，全文进阅读页分页看。 */
+  function nightlyPreviewText(model) {
+    if (!model) return '';
+    const covered = (model.goals || []).filter((page) => page.blocks && page.blocks.length);
+    if (!covered.length) return '这份复盘没有按目标分组，点下面按钮可查看全文。';
+    const names = covered.map((page) => page.title);
+    const shown = names.slice(0, 3).join('、');
+    const suffix = names.length > 3 ? ' 等' : '';
+    return `本次覆盖 ${covered.length} 个目标：${shown}${suffix}`;
+  }
+
+  function renderNightlyViews() {
+    renderNightlyReview();
+    if (state.reviewOpen) renderReviewPage();
+  }
+
+  /**
+   * 右侧栏「每日复盘」卡：一句摘要 + 「按目标查看」入口。
+   * 正文不再塞进侧栏的小滚动框（那里滚不动、手机上下拉还会触发刷新），
+   * 改成打开全屏阅读页，一页一个目标。
+   * 带指纹判断：SSE 快照/事件很密时不重建 DOM，避免内容闪动和选区丢失。
+   */
   function renderNightlyReview() {
     const box = $('#nightly-review');
     if (!box) return;
@@ -2922,6 +3341,11 @@
       return;
     }
     const status = str(review.status);
+    const summary = str(review.summary);
+    const model = summary ? reviewPagesModel() : null;
+    const sig = [status, str(review.date), summary, state.nightlyReviewBusy ? '1' : '0'].join('|');
+    if (sig === state.sigs.nightly && box.childElementCount) return;
+    state.sigs.nightly = sig;
     const head = el('div', { className: 'nightly-head' },
       el('div', { className: 'nightly-title' },
         icon('spark'),
@@ -2943,12 +3367,22 @@
       ),
     );
     const body = el('div', { className: 'nightly-body' });
-    if (str(review.summary)) {
-      const article = el('article', { className: 'record-markdown nightly-markdown' });
-      article.innerHTML = renderMarkdownHtml(review.summary);
-      body.appendChild(article);
+    if (summary) {
+      body.appendChild(el('p', { className: 'nightly-preview', text: nightlyPreviewText(model) }));
+      body.appendChild(el('div', { className: 'nightly-cta-row' },
+        el('button', {
+          type: 'button',
+          id: 'nightly-open',
+          className: 'btn btn-primary btn-sm nightly-open',
+          onclick: () => openReviewPage(),
+        },
+        icon('target'),
+        el('span', { text: '按目标查看' }),
+        el('span', { className: 'nightly-open-count', text: `${reviewPagesList().length || 1} 页` }),
+        ),
+      ));
     } else if (status === 'queued' || status === 'assigned' || status === 'running' || status === 'waiting') {
-      body.appendChild(el('p', { className: 'nightly-empty', text: '正在生成今晚的总结，完成后会显示全文…' }));
+      body.appendChild(el('p', { className: 'nightly-empty', text: '正在生成今晚的总结，完成后会自动出现在这里。' }));
     } else {
       body.appendChild(el('p', {
         className: 'nightly-empty',
@@ -2958,6 +3392,241 @@
     box.hidden = false;
     box.replaceChildren(head, body);
   }
+
+  /* ---------- 每日复盘：全屏阅读页（上一页 / 下一页） ---------- */
+
+  function openReviewPage(pageKey = '') {
+    const pages = reviewPagesList();
+    const wanted = str(pageKey) || reviewRememberedPage();
+    const exists = (key) => pages.some((page) => page.key === key);
+    state.reviewOpen = true;
+    state.reviewReturnFocus = document.activeElement;
+    state.reviewPageKey = exists(wanted) ? wanted : (pages.length ? pages[0].key : 'overview');
+    state.sigs.review = '';
+    const root = $('#review-page-root');
+    if (root) root.hidden = false;
+    document.body.classList.add('no-scroll');
+    // 可收藏的深链接：#review
+    try {
+      history.replaceState(null, '', '#review');
+    } catch {
+      /* ignore */
+    }
+    renderReviewPage({ resetScroll: true });
+    const node = $('#review-page');
+    if (node) node.focus({ preventScroll: true });
+    ensureGoalsLoaded();
+  }
+
+  function closeReviewPage() {
+    if (!state.reviewOpen) return;
+    state.reviewOpen = false;
+    const root = $('#review-page-root');
+    if (root) root.hidden = true;
+    // 抽屉也可能占着 body 滚动锁，别把它一起解掉
+    if (!state.drawer.open) document.body.classList.remove('no-scroll');
+    try {
+      history.replaceState(null, '', '#goals');
+    } catch {
+      /* ignore */
+    }
+    state.sigs.review = '';
+    const returnFocus = state.reviewReturnFocus;
+    state.reviewReturnFocus = null;
+    if (returnFocus && typeof returnFocus.focus === 'function' && returnFocus.isConnected) {
+      try {
+        returnFocus.focus({ preventScroll: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function reviewGoto(pageKey) {
+    if (!pageKey) return;
+    const pages = reviewPagesList();
+    if (!pages.some((page) => page.key === pageKey)) return;
+    state.reviewPageKey = pageKey;
+    reviewRememberPage(pageKey);
+    renderReviewPage({ resetScroll: true });
+  }
+
+  function reviewStep(delta) {
+    const pages = reviewPagesList();
+    if (pages.length < 2) return;
+    const index = reviewCurrentPageIndex();
+    const next = Math.min(pages.length - 1, Math.max(0, index + delta));
+    if (next === index) return;
+    reviewGoto(pages[next].key);
+  }
+
+  function reviewPageNode(page) {
+    const card = el('article', { className: 'review-card', dataset: { kind: page.kind } });
+    const head = el('header', { className: 'review-card-head' });
+    head.appendChild(el('h3', { className: 'review-card-title' },
+      icon(page.kind === 'goal' ? 'target' : 'spark'),
+      el('span', { text: page.title }),
+    ));
+    if (page.kind === 'goal') {
+      const goal = page.goal || goalById(page.goalId) || null;
+      if (goal) {
+        const meta = el('div', { className: 'review-card-meta' });
+        meta.appendChild(goalStatusBadge(goal));
+        meta.appendChild(el('span', { className: 'review-card-meta-item', text: `计划：${goalPlanText(goal.schedule)}` }));
+        if (goal.nextCheckAt) {
+          meta.appendChild(el('span', { className: 'review-card-meta-item', text: `下次检查：${fmtRelFuture(goal.nextCheckAt)}` }));
+        }
+        const linked = goal.linkedStats && typeof goal.linkedStats === 'object' ? goal.linkedStats : null;
+        if (linked && num(linked.total) > 0) {
+          meta.appendChild(el('span', {
+            className: 'review-card-meta-item',
+            text: `关联任务 ${num(linked.total)} 个，进行中 ${num(linked.running)} 个`,
+          }));
+        }
+        if (goal.pendingApproval) {
+          meta.appendChild(el('span', { className: 'review-card-meta-item is-warn', text: '有事项等你确认' }));
+        }
+        head.appendChild(meta);
+        head.appendChild(el('button', {
+          type: 'button',
+          className: 'btn btn-ghost btn-sm review-card-open',
+          onclick: () => {
+            const goalId = page.goalId;
+            closeReviewPage();
+            if (goalId) openGoalDrawer(goalId);
+          },
+        }, icon('eye'), el('span', { text: '目标详情' })));
+      }
+      if (page.statusNote) head.appendChild(el('p', { className: 'review-card-note', text: page.statusNote }));
+    } else {
+      head.appendChild(el('p', {
+        className: 'review-card-sub',
+        text: '任务与子任务复盘、需要你确认的事项都在这一页；左右翻页逐个目标细看。',
+      }));
+    }
+    card.appendChild(head);
+    if (!page.blocks.length) {
+      card.appendChild(el('p', {
+        className: 'review-empty',
+        text: page.kind === 'goal'
+          ? '这次复盘没有单独提到这个目标。可以先看目标详情，或等下次复盘。'
+          : '这次复盘没有更多内容。',
+      }));
+      return card;
+    }
+    for (const block of page.blocks) {
+      const section = el('section', { className: 'review-block', dataset: { kind: str(block.kind) } });
+      if (block.label) section.appendChild(el('h4', { className: 'review-block-title', text: block.label }));
+      const md = el('div', { className: 'record-markdown review-markdown' });
+      md.innerHTML = renderMarkdownHtml(block.markdown || '');
+      section.appendChild(md);
+      card.appendChild(section);
+    }
+    return card;
+  }
+
+  function reviewEmptyNode(review) {
+    const status = str(review && review.status);
+    const generating = status === 'queued' || status === 'assigned' || status === 'running' || status === 'waiting';
+    return el('div', { className: 'review-empty-state' },
+      icon('spark'),
+      el('p', {
+        text: generating
+          ? '正在生成今晚的总结，完成后会自动出现在这里。'
+          : `今晚还没有总结。默认每晚 ${str(review && review.time) || '22:00'} 自动生成，也可以点右上角「重新生成」。`,
+      }),
+    );
+  }
+
+  function renderReviewPager(pages, page) {
+    const index = reviewCurrentPageIndex();
+    const chips = $('#review-page-chips');
+    if (chips) {
+      chips.replaceChildren();
+      pages.forEach((item) => {
+        const active = Boolean(page && item.key === page.key);
+        const chip = el('button', {
+          type: 'button',
+          className: 'review-chip',
+          dataset: { reviewPage: item.key, status: item.kind === 'goal' ? (str(item.goal && item.goal.status) || 'active') : 'overview' },
+          attrs: { role: 'tab', 'aria-selected': active ? 'true' : 'false' },
+          onclick: () => reviewGoto(item.key),
+        },
+        item.kind === 'goal' ? icon('target') : icon('spark'),
+        el('span', { text: item.title }));
+        if (active) chip.classList.add('is-active');
+        chips.appendChild(chip);
+      });
+    }
+    setText('#review-page-counter', `${pages.length ? index + 1 : 0} / ${Math.max(pages.length, 1)}`);
+    const prev = ['#review-page-prev', '#review-page-prev2'];
+    const next = ['#review-page-next', '#review-page-next2'];
+    for (const sel of prev) {
+      const node = $(sel);
+      if (node) node.disabled = index <= 0;
+    }
+    for (const sel of next) {
+      const node = $(sel);
+      if (node) node.disabled = index >= pages.length - 1;
+    }
+    const note = $('#review-page-foot-note');
+    if (note) note.textContent = pages.length ? tx(`第 ${index + 1} 页，共 ${pages.length} 页`) : '';
+  }
+
+  function renderReviewPage({ resetScroll = false } = {}) {
+    if (!state.reviewOpen) return;
+    const body = $('#review-page-body');
+    if (!body) return;
+    const review = state.nightlyReview;
+    const pages = reviewPagesList();
+    const page = reviewCurrentPage();
+    setText('#review-page-date', review && review.date ? review.date : '—');
+    const statusNode = $('#review-page-status');
+    if (statusNode) {
+      statusNode.textContent = tx(nightlyStatusLabel(review));
+      statusNode.dataset.status = str(review && review.status) || 'idle';
+    }
+    setText('#review-page-updated', review && review.finishedAt ? `更新于 ${fmtDateTime(review.finishedAt)}` : '');
+    const runBtn = $('#review-page-run');
+    if (runBtn) {
+      runBtn.disabled = state.nightlyReviewBusy;
+      const label = $('span', runBtn);
+      if (label) label.textContent = tx(state.nightlyReviewBusy ? '生成中…' : '重新生成');
+    }
+    const pager = $('#review-page-pager');
+    if (pager) pager.hidden = pages.length < 2;
+    renderReviewPager(pages, page);
+    const sig = [str(review && review.summary), str(review && review.status), page ? page.key : '', reviewGoalsSig(), state.nightlyReviewBusy ? '1' : '0'].join('|');
+    if (sig === state.sigs.review && body.childElementCount) {
+      if (resetScroll) body.scrollTop = 0;
+      return;
+    }
+    state.sigs.review = sig;
+    const prevScroll = body.scrollTop;
+    body.replaceChildren();
+    if (!pages.length) body.appendChild(reviewEmptyNode(review));
+    else if (page) body.appendChild(reviewPageNode(page));
+    body.scrollTop = resetScroll ? 0 : prevScroll;
+  }
+
+  function bindReviewPageEvents() {
+    const root = $('#review-page-root');
+    if (root) {
+      root.addEventListener('click', (event) => {
+        if (event.target.closest('[data-review-close]')) closeReviewPage();
+      });
+    }
+    const on = (selector, handler) => {
+      const node = $(selector);
+      if (node) node.addEventListener('click', handler);
+    };
+    on('#review-page-prev', () => reviewStep(-1));
+    on('#review-page-prev2', () => reviewStep(-1));
+    on('#review-page-next', () => reviewStep(1));
+    on('#review-page-next2', () => reviewStep(1));
+    on('#review-page-run', () => void runNightlyReview());
+  }
+
 
   async function runNightlyReview() {
     if (state.nightlyReviewBusy) return;
@@ -2969,7 +3638,7 @@
     });
     if (!ok) return;
     state.nightlyReviewBusy = true;
-    renderNightlyReview();
+    renderNightlyViews();
     try {
       const res = await api('/api/nightly-review/run', { method: 'POST', timeout: 20000 });
       if (res && res.review) onNightlyReviewUpdated(res.review);
@@ -2988,7 +3657,7 @@
       toast(err.message || '生成每日总结失败', 'error');
     } finally {
       state.nightlyReviewBusy = false;
-      renderNightlyReview();
+      renderNightlyViews();
     }
   }
 
@@ -3022,7 +3691,10 @@
     } finally {
       state.goalsLoading = false;
       state.sigs.goals = '';
+      // 目标昵称/标题参与复盘分页匹配，载入后要重算一次
+      state.sigs.nightly = '';
       renderGoals();
+      if (state.reviewOpen) renderReviewPage();
     }
   }
 
@@ -9007,6 +9679,8 @@
   function currentTabFromHash() {
     const raw = String(window.location.hash || '').replace(/^#/, '').trim().toLowerCase();
     if (!raw) return { cat: DEFAULT_CAT, brainView: 'card' };
+    // 深链接：#review 直接打开「每日复盘」分页阅读页
+    if (raw === 'review') return { cat: 'goals', brainView: 'card', review: true };
     const idx = raw.indexOf(':');
     const head = idx >= 0 ? raw.slice(0, idx) : raw;
     const sub = idx >= 0 ? raw.slice(idx + 1) : '';
@@ -9460,6 +10134,9 @@
     /* 抽屉 */
     $('#drawer-close').addEventListener('click', hideDrawer);
     $('#drawer-backdrop').addEventListener('click', hideDrawer);
+
+    /* 每日复盘阅读页（按目标分页） */
+    bindReviewPageEvents();
 
     /* 任务筛选 */
     $('#task-filters').addEventListener('click', (event) => {
@@ -9925,6 +10602,7 @@
     window.addEventListener('hashchange', () => {
       const parsed = currentTabFromHash();
       setTab(parsed.cat, { scroll: false, brainView: parsed.brainView });
+      if (parsed.review) openReviewPage();
     });
     MOBILE_MQ.addEventListener('change', () => {
       setMobileNav(false);
@@ -9933,6 +10611,23 @@
 
     /* 键盘 */
     document.addEventListener('keydown', (event) => {
+      if (state.reviewOpen) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          closeReviewPage();
+          return;
+        }
+        if (event.key === 'ArrowLeft') {
+          event.preventDefault();
+          reviewStep(-1);
+          return;
+        }
+        if (event.key === 'ArrowRight') {
+          event.preventDefault();
+          reviewStep(1);
+          return;
+        }
+      }
       if (event.key === 'Escape' && state.drawer.open) {
         hideDrawer();
         return;
@@ -9974,6 +10669,7 @@
    * ================================================================== */
   function renderAll() {
     try {
+      renderAttention();
       renderStats();
       renderDevices();
       renderTasks();
@@ -9982,10 +10678,11 @@
       if (state.tab === 'brain' && state.brainView === 'journal') void ensureJournalLoaded();
       if (state.tab === 'brain' && state.brainView === 'brainstorm') ensureBrainstormLoaded();
       renderReminders();
-      renderNightlyReview();
+      renderNightlyViews();
       renderComposerOptions();
       renderActivity();
       renderQuickNav();
+      renderPolicy();
       refreshSettings();
     } catch (err) {
       // 渲染异常不能让整个界面停摆

@@ -29,7 +29,7 @@ node hub/server.js --port 7317
 - `?token=<adminToken>`：自动连接；成功后写入 `localStorage`（`sb.hub.token` / `sb.hub.base`），并清理地址栏中的 token。
 - `?base=<url>`（可选）：指定跨源 Hub 地址；同源（由 Hub 自己提供页面）时留空即可。
 - `?open=device:<deviceId>` / `?open=task:<taskId>` / `?open=reminders:<reminderId>`：连接后自动打开对应详情/编辑抽屉。
-- 分类 hash（桌面分类导航与手机底部 Tab 共用）：`#overview`、`#tasks`、`#brain`、`#goals`、`#reminders`、`#developer`；大脑二级视图写作 `#brain:journal`、`#brain:brainstorm`（`#brain` 等价于 `#brain:card`）。旧 hash（`#status`、`#command`、`#journal`、`#brainstorm`、`#mind`）仍可打开，会自动映射到新分类。
+- 分类 hash（桌面分类导航与手机底部 Tab 共用）：`#overview`、`#tasks`、`#brain`、`#goals`、`#reminders`、`#developer`；大脑二级视图写作 `#brain:journal`、`#brain:brainstorm`（`#brain` 等价于 `#brain:card`）。旧 hash（`#status`、`#command`、`#journal`、`#brainstorm`、`#mind`）仍可打开，会自动映射到新分类。`#review` 直接打开「每日复盘」分页阅读页（可收藏）。
 - 桌面端「设置」不再是平铺在页面里的分类，点右上角齿轮（或 `#settings`）打开设置抽屉；手机端仍在底部 Tab 里打开设置页。
 - 连接页可手动填写 Hub 地址与管理员令牌；设置面板可退出并清除本机令牌。
 
@@ -42,7 +42,7 @@ node hub/server.js --port 7317
 | 概览 `overview` | 总体指标、设备列表、「快速入口」（任务 / 大脑 / 目标 / 提醒，带进行中任务数、上次思考时间、未完成目标数、启用提醒数）、实时动态 |
 | 任务 `tasks` | 任务筛选与任务列表（主列）+ 发指令表单（右栏；手机端把发指令排到最前） |
 | 大脑 `brain` | 二级切换：自主大脑卡片 / 心路 journal / 头脑风暴 brainstorm |
-| 目标 `goals` | 长期目标列表（主列）+ 每日复盘（右栏） |
+| 目标 `goals` | 长期目标列表（主列）+ 每日复盘摘要（右栏，点「按目标查看」打开全屏分页阅读页） |
 | 提醒 `reminders` | 提醒列表与增删改查 |
 | 开发 `developer` | Developer Mode（与右上角终端按钮一致） |
 | 设置 `settings` | 仅手机端底部 Tab；桌面端改为右上角设置抽屉 |
@@ -52,6 +52,16 @@ node hub/server.js --port 7317
 - 手机端「大脑」的二级切换栏（自主大脑 / 心路 / 头脑风暴）吸顶，长内容下无需滚回顶部切换。
 - 手机端「心路」每条记录与每日复盘默认折叠，只留标题栏（类型 / 时间 / 标题）；点标题栏或右侧箭头展开，展开状态在重新渲染后保留。
 - 面板内的业务逻辑（SSE、懒加载、抽屉）不变：目标/提醒/心路/头脑风暴仍按进入分类时懒加载，大脑卡片仍由 `/api/brain` 驱动。
+
+## 每日复盘（按目标分页）
+
+复盘正文原来塞在「目标」右栏的 320px 小滚动框里（`.nightly-markdown`），而且每次 SSE 快照都会整体重建 DOM，读长文时页面一直在动、也不容易停在某一处。现在改为：
+
+- 右栏只留摘要（本次覆盖几个目标）+「按目标查看」按钮，不再内嵌全文；摘要卡带渲染指纹（`state.sigs.nightly`），内容没变就不重建 DOM，快照再多也不闪。
+- 点「按目标查看」（或在地址栏用 `#review`）打开全屏阅读页：一页一个目标，页内只有 **一个** 滚动容器，`overscroll-behavior: contain`，不会再把滚动传给页面触发下拉刷新。
+- 顶部胶囊分页器列出「总览 + 每个目标」，默认落在总览；左右箭头 / 底部「上一页 / 下一页」/ 键盘 ← → 翻页，Esc 关闭，页码显示「第 X 页，共 N 页」，上次看的那页记在 `localStorage`（`sb.review.page`）。
+- 每个目标页把复盘的「目标进度 / 明天的工作方向 / 目标下一步细节」三段按目标归并成一个页面，并带上目标状态、计划、下次检查、关联任务数、待确认标记和「目标详情」入口（关掉阅读页后打开目标抽屉）。解析在 `hub/web/assets/review-pages.js`（`buildReviewPages`），单测见 `hub/test/review-pages.test.js`：先按 `goal_xxx` ID 匹配，再按目标名归一化匹配，剩余数量一致时才按顺序回填，匹配不上的小节退回总览页，绝不丢内容。
+- 复盘格式不按目标分组时自动退化成单页全文，不会因为格式变化把内容藏起来。
 
 ## 已实现交互
 

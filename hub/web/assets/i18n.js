@@ -1143,6 +1143,28 @@
       '新建目标': 'New goal',
       '编辑目标': 'Edit goal',
       '目标': 'Goals',
+      /* ---------- 每日复盘（按目标分页） ---------- */
+      '按目标查看': 'View by goal',
+      '返回': 'Back',
+      '上一页': 'Previous',
+      '下一页': 'Next',
+      '重新生成': 'Regenerate',
+      '复盘分页': 'Review pages',
+      '关闭复盘': 'Close review',
+      '总览': 'Overview',
+      '更新于': 'Updated',
+      '任务与子任务复盘、需要你确认的事项都在这一页；左右翻页逐个目标细看。':
+        'Task review and items awaiting your decision live here; use the pager to go goal by goal.',
+      '这次复盘没有单独提到这个目标。可以先看目标详情，或等下次复盘。':
+        'This review did not cover this goal separately. Open the goal or wait for the next review.',
+      '这次复盘没有更多内容。': 'This review has no further content.',
+      '正在生成今晚的总结，完成后会自动出现在这里。':
+        'Tonight’s summary is being generated; it will appear here automatically.',
+      '这份复盘没有按目标分组，点下面按钮可查看全文。':
+        'This review is not grouped by goal; open it to read the full text.',
+      '有事项等你确认': 'Waiting for your decision',
+      '本次覆盖': 'Covered',
+      '个目标': 'goals',
       /* ---------- 提醒 ---------- */
       '提醒': 'Reminders',
       '新建提醒': 'New reminder',

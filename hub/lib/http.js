@@ -20,7 +20,7 @@ const { toHttpError, unauthorized, forbidden, notFound, badRequest } = errors;
 const { LIMITS } = protocol;
 
 const TASK_ACTION_RE = /^tasks\/([^/]+)\/(ack|progress|result)$/;
-const TASK_ADMIN_RE = /^\/api\/tasks\/([^/]+)(?:\/(cancel|retry|archive|unarchive|trash|restore|purge))?$/;
+const TASK_ADMIN_RE = /^\/api\/tasks\/([^/]+)(?:\/(cancel|retry|authorize|archive|unarchive|trash|restore|purge))?$/;
 const TASK_FOLLOW_RE = /^\/api\/tasks\/([^/]+)\/follow-up$/;
 const TASK_ANSWER_RE = /^\/api\/tasks\/([^/]+)\/answer$/;
 const TASK_EXTERNAL_RE = /^\/api\/tasks\/([^/]+)\/external-result$/;
@@ -396,6 +396,43 @@ async function handleRequest(hub, req, res) {
       return sendJson(res, 200, { settings, hubTime: protocol.nowIso() });
     }
     throw notFound('接口不存在');
+  }
+
+  // ---------------------------------------------------------------- 自主策略（P0-1）
+  // 策略 = 版本化的「现在允许自动做哪些动作」，与大脑动作白名单分开：白名单管能力，策略管授权。
+  if (pathname === '/api/policy') {
+    requireAdmin(hub, req, url);
+    if (method === 'GET') {
+      return sendJson(res, 200, { policy: hub.getPolicy(), hubTime: protocol.nowIso() });
+    }
+    if (method === 'PATCH' || method === 'PUT') {
+      const body = await readJsonBody(req);
+      const policy = hub.updatePolicy(body);
+      return sendJson(res, 200, { policy, hubTime: protocol.nowIso() });
+    }
+    throw notFound('接口不存在');
+  }
+
+  // ---------------------------------------------------------------- 注意力收件箱（P0-3）
+  // 聚合所有「需要人处理」的事：待批准、待回答、自主授权待确认、阻塞、失败。
+  if (pathname === '/api/attention') {
+    requireAdmin(hub, req, url);
+    if (method === 'GET') {
+      return sendJson(res, 200, { attention: hub.attention(), hubTime: protocol.nowIso() });
+    }
+    throw notFound('接口不存在');
+  }
+
+  if (pathname === '/api/attention/dismiss') {
+    requireAdmin(hub, req, url);
+    if (method !== 'POST') throw notFound('接口不存在');
+    const body = await readJsonBody(req);
+    const itemId = util.str(body && body.id, 120);
+    if (!itemId) throw badRequest('缺少要忽略的条目 id');
+    return sendJson(res, 200, {
+      attention: hub.dismissAttention(itemId),
+      hubTime: protocol.nowIso(),
+    });
   }
 
   // ---------------------------------------------------------------- 自主大脑
@@ -967,6 +1004,17 @@ async function handleRequest(hub, req, res) {
       await readJsonBody(req);
       const task = hub.retryTask(hub._requireTask(taskId));
       return sendJson(res, 200, { task: hub.taskToJson(task) });
+    }
+    // 自主授权（P0-2）：主人在收件箱里明确允许 / 收回某个自主任务的执行授权。
+    if (action === 'authorize' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const allowed = !(body && body.allowed === false);
+      const task = hub.setTaskMandateAllowed(taskId, allowed);
+      return sendJson(res, 200, {
+        task: hub.taskToJson(task),
+        attention: hub.attention(),
+        hubTime: protocol.nowIso(),
+      });
     }
     if (action === 'archive' && method === 'POST') {
       await readJsonBody(req);

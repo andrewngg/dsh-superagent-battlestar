@@ -119,6 +119,18 @@ const {
   reminderToJson,
   restoreReminder,
 } = require('./reminders');
+const {
+  applyPolicyPatch,
+  evaluateAction,
+  policyToJson,
+  restorePolicy,
+  validatePolicyPatch,
+} = require('./policy');
+const {
+  buildAttention,
+  normalizeReport,
+  reportLabel,
+} = require('./attention');
 const util = require('./util');
 
 const { LIMITS, TASK_STATUS } = protocol;
@@ -145,6 +157,74 @@ const TASK_MESSAGES = {
   timeout: '任务超时',
   cancelled: '任务已取消',
 };
+
+/**
+ * 自主任务授权（Mandate，P0-2）。
+ *
+ * 原型把「谁授权了这件事」变成不可变对象 Mandate：只有评估通过才产生，
+ * 记录授权时的策略版本、强度与命中规则；授权失效时要逐项复核（revalidate）。
+ * BattleStar 原来只有一个 admin token：所有任务都算「主人授权」，
+ * 大脑自主创建的任务与用户手写任务在数据上无法区分，策略收紧时也无从追溯。
+ *
+ * 这里给任务挂一份轻量 Mandate：
+ *   { origin, action, strength, ruleId, policyVersion, createdAt, hold, holdReason, hand }
+ * - origin：owner（用户指令）/ goal-approval（用户批准的目标跟进）/ brain*（自主）；
+ * - action：该授权对应的策略动作（create_task / resume_thread / consult_worker）；
+ * - hand：策略放行时记录「由哪个策略版本放行」，用于版本变更后的复核；
+ * - hold：策略观察模式下被扣下，需要人在收件箱里明确允许；
+ * - 用户在收件箱放了 hand.bypass 后，不再被后续策略变更打回。
+ */
+const AUTONOMOUS_MANDATE_ACTIONS = new Map([
+  ['brain', 'create_task'],
+  ['brain-plan', 'create_task'],
+  ['brain-followup', 'resume_thread'],
+  ['brain-consult', 'consult_worker'],
+]);
+
+function isAutonomousMandate(mandate) {
+  return util.isPlainObject(mandate) && AUTONOMOUS_MANDATE_ACTIONS.has(mandate.origin);
+}
+
+function normalizeMandate(raw) {
+  if (!util.isPlainObject(raw)) return null;
+  const origin = util.str(raw.origin, 40) || 'owner';
+  const hand = util.isPlainObject(raw.hand)
+    ? {
+        policyVersion: Number.isFinite(Number(raw.hand.policyVersion)) ? Math.trunc(Number(raw.hand.policyVersion)) : null,
+        ruleId: util.str(raw.hand.ruleId, 80) || null,
+        action: util.str(raw.hand.action, 40) || null,
+        allowedAt: util.str(raw.hand.allowedAt, 40) || null,
+        revalidatedAt: util.str(raw.hand.revalidatedAt, 40) || null,
+        bypass: raw.hand.bypass === true,
+      }
+    : null;
+  return {
+    origin,
+    action: util.str(raw.action, 40) || AUTONOMOUS_MANDATE_ACTIONS.get(origin) || 'create_task',
+    strength: raw.strength === 'explicit' ? 'explicit' : 'inferred',
+    ruleId: util.str(raw.ruleId, 80) || null,
+    policyVersion: Number.isFinite(Number(raw.policyVersion)) ? Math.trunc(Number(raw.policyVersion)) : null,
+    createdAt: util.str(raw.createdAt, 40) || new Date().toISOString(),
+    hold: raw.hold === true,
+    holdReason: util.str(raw.holdReason, 300) || null,
+    hand,
+  };
+}
+
+function mandateToJson(mandate) {
+  if (!util.isPlainObject(mandate)) return null;
+  return {
+    origin: mandate.origin,
+    action: mandate.action,
+    strength: mandate.strength,
+    ruleId: mandate.ruleId || null,
+    policyVersion: mandate.policyVersion,
+    createdAt: mandate.createdAt || null,
+    hold: mandate.hold === true,
+    holdReason: mandate.holdReason || null,
+    hand: mandate.hand ? { ...mandate.hand } : null,
+  };
+}
 
 /** 计划执行方式的中文标签，用于进度/任务记录展示。 */
 function planExecutionLabel(execution) {
@@ -350,6 +430,12 @@ class Hub {
     // 心智：灵魂（个性/价值观）与工作流程（Skill），每轮思考注入提示词。
     this.mind = restoreMind(options.mind);
 
+    // 版本化自主策略：决定大脑动作「现在是否允许自动执行」（auto / observe），
+    // 与代码里的动作白名单是两件事：白名单回答「能做什么」，策略回答「现在允许自动做吗」。
+    this.policy = restorePolicy(options.policy);
+    // 注意力收件箱里被用户 dismiss 的条目 id；条件消失后自动失效。
+    this.attentionDismissed = [];
+
     this.adminToken =
       util.str(options.adminToken, 300) || util.str(process.env.BUTLER_ADMIN_TOKEN, 300) || null;
     this.joinCode = util.str(options.joinCode, 100) || util.str(process.env.BUTLER_JOIN_CODE, 100) || null;
@@ -453,6 +539,11 @@ class Hub {
 
     // 心智：恢复灵魂与工作流程（缺失时用默认内容）。
     if (savedObj.mind) this.mind = restoreMind(savedObj.mind);
+
+    // 版本化自主策略：恢复策略版本与规则（缺失时用默认：全部 auto）。
+    if (savedObj.policy) this.policy = restorePolicy(savedObj.policy);
+    // 注意力收件箱：恢复用户 dismiss 过的条目 id（条件消失后自动失效）。
+    this.attentionDismissed = util.arr(savedObj.attentionDismissed).filter((id) => typeof id === 'string');
 
     // 系统设置：优先读取持久化文件；文件不存在时写入默认值（默认中文）。
     const storedSettings = readSettings(this.dataDir);
@@ -692,6 +783,8 @@ class Hub {
       },
       goals: [...this.goals.values()].map((goal) => goalToJson(goal)),
       brain: this._brainStateForPersist(),
+      policy: policyToJson(this.policy),
+      attentionDismissed: [...this.attentionDismissed],
       journal: this._journalStateForPersist(),
       brainstorm: this._brainstormStateForPersist(),
       mind: {
@@ -852,6 +945,8 @@ class Hub {
             }
           : null,
       _avoidDeviceIds: [],
+      report: normalizeReport(raw.report),
+      mandate: normalizeMandate(raw.mandate),
     };
   }
 
@@ -927,6 +1022,10 @@ class Hub {
       // 派发亲和：首次派发到哪台主机，后续重试继续粘在同一台（避免丢失项目上下文）。
       affinity: task.affinity ? { ...task.affinity } : null,
       consult: task.consult ? { ...task.consult } : null,
+      // 执行报告七态（progress/waiting/ready/blocked/failed/dropped）：工作结果如何的声明。
+      report: task.report ? { ...task.report, label: reportLabel(task.report.status) } : null,
+      // 自主任务授权：origin/strength/policyVersion/hold，便于面板回答「谁授权了这件事」。
+      mandate: mandateToJson(task.mandate),
       route: {
         reason: task.route.reason,
         candidates: task.route.candidates.map((c) => ({ ...c })),
@@ -982,6 +1081,9 @@ class Hub {
       tasks,
       goals: this.listGoals(),
       brain: this.getBrain(),
+      policy: this.getPolicy(),
+      // 注意力收件箱：只列「需要你处理」的事（批准/回答/授权/卡点/失败）。
+      attention: this.attention(),
       reminders: this.listReminders(),
       nightlyReview: this.getNightlyReview(),
       events: this.events.slice(-safeLimit).map((event) => ({ ...event })),
@@ -1064,6 +1166,168 @@ class Hub {
     this.broadcast('joinCode.updated', { joinCode: this.joinCode, hubTime: protocol.nowIso() }, { record: false });
     this.log('info', `设备加入码已轮换：${this.joinCode}（在线设备将在下一次心跳自动同步）`);
     return this.joinCode;
+  }
+
+  // ---------------------------------------------------------------- 自主策略 / 注意力
+
+  /** 当前版本化自主策略（含每条规则的可读标签与风险级别）。 */
+  getPolicy() {
+    return policyToJson(this.policy);
+  }
+
+  /**
+   * 更新自主策略（mode / rules）。策略变更是「温和传播」的：
+   * - 已完成的决定与任务不变，不取消执行中的任务；
+   * - 受影响的自主任务立即按新策略复核授权，被扣下的进注意力收件箱；
+   * - 策略版本 +1，历史保留最近 20 条，决策记录里带当时的 policyVersion。
+   * @param {{mode?:string, rules?:Array<{action:string, enabled?:boolean, mode?:string, note?:string}>}} patch
+   * @returns {object} 更新后的策略
+   */
+  updatePolicy(patch = {}) {
+    const { ok, errors, value } = validatePolicyPatch(patch);
+    if (!ok) throw badRequest(errors.join('；'));
+    const result = applyPolicyPatch(this.policy, value, { now: protocol.nowIso(), by: 'owner' });
+    if (!result.changed) return this.getPolicy();
+    this.policy = result.policy;
+    // 复核受影响的自主任务：只动「还没开始执行」的排队任务；已派发/执行中的不打断，
+    // 它们继续按派发时记录的 hand 版本执行（与原型「策略变更不取消在途工作」一致）。
+    const released = [];
+    for (const task of this.tasks.values()) {
+      if (!isAutonomousMandate(task.mandate)) continue;
+      if (TERMINAL_TASK_STATUSES.has(task.status)) continue;
+      if (task.status !== TASK_STATUS.QUEUED) continue;
+      const wasHold = task.mandate.hold === true;
+      const verdict = this._applyMandatePolicy(task);
+      const nowHold = task.mandate.hold === true;
+      if (wasHold === nowHold) continue;
+      task.updatedAt = protocol.nowIso();
+      this._pushTaskEvent(
+        task,
+        nowHold ? 'mandate.hold' : 'mandate.resume',
+        nowHold ? `策略更新，自主授权待确认：${task.mandate.holdReason || ''}` : '策略更新，自主授权恢复',
+      );
+      this.broadcast('task.updated', { task: this.taskToJson(task) });
+      if (!nowHold && task.status === TASK_STATUS.QUEUED) released.push(task.id);
+      if (verdict.changed) this.schedulePersist();
+    }
+    if (released.length) this.retryQueuedTasks('policy changed', 0);
+    this.broadcast('policy.updated', { policy: this.getPolicy(), at: protocol.nowIso() });
+    this.broadcast('attention.updated', { attention: this.attention(), at: protocol.nowIso() });
+    this.log(
+      'info',
+      `自主策略更新到 v${this.policy.version}：mode=${this.policy.mode}，变更 ${result.changedActions.join('、') || '(无)'}`,
+    );
+    this.schedulePersist();
+    return this.getPolicy();
+  }
+
+  /** 注意力收件箱：只列「需要你处理」的事（与原型「面板只呈现需要人的事」一致）。 */
+  attention() {
+    return buildAttention({
+      goals: this.goals,
+      tasks: this.tasks,
+      brain: this.brain,
+      dismissed: this.attentionDismissed,
+      nowMs: Date.now(),
+    });
+  }
+
+  /** 把收件箱里的一条「知道了」；条件消失后条目自然消失，id 列表最多保留 50 条。 */
+  dismissAttention(itemId) {
+    const id = util.str(itemId, 200);
+    if (!id) throw badRequest('缺少条目 id');
+    this.attentionDismissed = [...this.attentionDismissed.filter((entry) => entry !== id), id].slice(-50);
+    this.broadcast('attention.updated', { attention: this.attention(), at: protocol.nowIso() });
+    this.schedulePersist();
+    return this.attention();
+  }
+
+  /** 构造一份自主任务授权（Mandate）。brain* 为推断强度，人工为明确强度。 */
+  _buildMandate(origin, extra = {}) {
+    const normalizedOrigin = util.str(origin, 40) || 'owner';
+    return normalizeMandate({
+      origin: normalizedOrigin,
+      action: AUTONOMOUS_MANDATE_ACTIONS.get(normalizedOrigin) || 'create_task',
+      strength: normalizedOrigin.startsWith('brain') ? 'inferred' : 'explicit',
+      policyVersion: this.policy ? this.policy.version : null,
+      createdAt: protocol.nowIso(),
+      ...extra,
+    });
+  }
+
+  /**
+   * 用当前策略复核一条任务的自主授权：
+   * - 非自主任务（owner / goal）直接放行——人工已批准；
+   * - 主人明确允许过的任务（hand.bypass）不再被后续策略版本打回；
+   * - 策略不允许时置 hold，任务停在排队态，进入注意力收件箱等主人决定；
+   * - 策略允许时把「哪个版本放行」记进 hand，便于版本变更后复核。
+   * @returns {{changed:boolean, allowed:boolean, reason:string}}
+   */
+  _applyMandatePolicy(task) {
+    if (!task || !isAutonomousMandate(task.mandate)) return { changed: false, allowed: true, reason: '' };
+    const mandate = task.mandate;
+    if (mandate.hand && mandate.hand.bypass === true) {
+      const changed = mandate.hold === true;
+      mandate.hold = false;
+      mandate.holdReason = null;
+      return { changed, allowed: true, reason: '主人已明确允许这次执行' };
+    }
+    const verdict = evaluateAction(this.policy, mandate.action || 'create_task');
+    if (!verdict.allowed) {
+      const changed = mandate.hold !== true || mandate.holdReason !== verdict.reason;
+      mandate.hold = true;
+      mandate.holdReason = verdict.reason;
+      mandate.policyVersion = verdict.policyVersion;
+      return { changed, allowed: false, reason: verdict.reason };
+    }
+    const changed =
+      mandate.hold === true || !mandate.hand || mandate.hand.policyVersion !== verdict.policyVersion;
+    mandate.hold = false;
+    mandate.holdReason = null;
+    mandate.policyVersion = verdict.policyVersion;
+    mandate.hand = {
+      policyVersion: verdict.policyVersion,
+      ruleId: verdict.ruleId,
+      action: mandate.action,
+      allowedAt: (mandate.hand && mandate.hand.allowedAt) || protocol.nowIso(),
+      revalidatedAt: protocol.nowIso(),
+      bypass: false,
+    };
+    return { changed, allowed: true, reason: verdict.reason };
+  }
+
+  /**
+   * 收件箱动作：主人明确允许 / 不允许一次被策略扣下的自主任务。
+   * 允许后写入 bypass 授权（不再被策略版本变更打回）；不允许则取消任务。
+   */
+  setTaskMandateAllowed(taskId, allowed = true) {
+    const task = this._requireTask(taskId);
+    if (!isAutonomousMandate(task.mandate)) throw badRequest('该任务不是自主任务，无需授权');
+    if (allowed === false) {
+      this.cancelTask(task, {});
+      return this.taskToJson(this._requireTask(taskId));
+    }
+    const verdict = evaluateAction(this.policy, task.mandate.action || 'create_task');
+    task.mandate.hold = false;
+    task.mandate.holdReason = null;
+    task.mandate.strength = 'explicit';
+    task.mandate.policyVersion = verdict.policyVersion;
+    task.mandate.hand = {
+      policyVersion: verdict.policyVersion,
+      ruleId: verdict.ruleId,
+      action: task.mandate.action,
+      allowedAt: protocol.nowIso(),
+      revalidatedAt: protocol.nowIso(),
+      bypass: true,
+    };
+    task.updatedAt = protocol.nowIso();
+    this._pushTaskEvent(task, 'mandate.allowed', '主人已允许这次自主执行');
+    this.broadcast('task.updated', { task: this.taskToJson(task) });
+    this.broadcast('attention.updated', { attention: this.attention(), at: protocol.nowIso() });
+    this.log('info', `自主任务 ${task.id} 已获主人明确授权`);
+    this.schedulePersist();
+    if (task.status === TASK_STATUS.QUEUED) this.routeTask(task);
+    return this.taskToJson(this._requireTask(taskId));
   }
 
   // ---------------------------------------------------------------- 长期目标
@@ -1585,6 +1849,9 @@ class Hub {
         goalTitle: goalDisplayName(goal),
         trigger: manual ? 'manual' : 'schedule',
       },
+    }, {
+      // 目标跟进是人工批准的：授权强度为明确，策略不需要也不应该拦住它。
+      mandate: this._buildMandate('goal-approval'),
     });
     const now = protocol.nowIso();
     goal.runningTaskId = task.id;
@@ -2904,8 +3171,18 @@ class Hub {
         record.skippedReason = 'low-confidence';
         continue;
       }
+      // 策略闸门（P0-1）：动作白名单只回答「能不能做」，版本化策略回答「现在是否允许自动做」。
+      // observe 模式下动作照常被评估，但只记 skippedReason（等价于原型的 “would accept”）。
+      const verdict = evaluateAction(this.policy, action.action);
+      record.policyVersion = verdict.policyVersion;
+      record.policyMode = verdict.mode;
+      record.policyRuleId = verdict.ruleId || null;
+      if (!verdict.allowed) {
+        record.skippedReason = verdict.reason;
+        continue;
+      }
       try {
-        const outcome = this._applyBrainAction(action);
+        const outcome = this._applyBrainAction(action, verdict);
         if (outcome && outcome.skippedReason) record.skippedReason = outcome.skippedReason;
         if (outcome && outcome.taskId) record.taskId = outcome.taskId;
         if (outcome && outcome.goalId) record.goalId = outcome.goalId;
@@ -2918,7 +3195,7 @@ class Hub {
     }
   }
 
-  _applyBrainAction(action) {
+  _applyBrainAction(action, verdict = null) {
     switch (action.action) {
       case 'retry_task': {
         if (!action.taskId) return { skippedReason: '缺少 taskId' };
@@ -2956,7 +3233,7 @@ class Hub {
         if (!task) return { skippedReason: 'task-not-found' };
         if (!TERMINAL_TASK_STATUSES.has(task.status)) return { skippedReason: '任务尚未结束' };
         const instruction = action.instruction || '继续此任务并推进下一步';
-        const followUp = this.createFollowUp(task, { instruction });
+        const followUp = this.createFollowUp(task, { instruction }, { autonomous: true });
         return { taskId: followUp.id };
       }
       case 'update_task': {
@@ -3022,6 +3299,9 @@ class Hub {
           timeoutSec: Number.isFinite(action.timeoutSec) ? action.timeoutSec : 600,
           ...(requirements ? { requirements } : {}),
           context: { brain: true, reason: action.reason || '' },
+        }, {
+          // 自主任务的授权来源：推断强度 + 命中规则 + 当时的策略版本，便于审计与复核。
+          mandate: this._buildMandate('brain', { ruleId: verdict && verdict.ruleId, strength: 'inferred' }),
         });
         return { taskId: created.id, goalId: created.goalId };
       }
@@ -3053,6 +3333,8 @@ class Hub {
           timeoutSec: 300,
           requirements: { deviceId: targetId, ...(project ? { project } : {}) },
           context: { brain: true, consult: true, reason: action.reason || '' },
+        }, {
+          mandate: this._buildMandate('brain-consult', { ruleId: verdict && verdict.ruleId, strength: 'inferred' }),
         });
         created.consult = { question, deviceId: targetId, project };
         this.broadcast('task.updated', { task: this.taskToJson(created) });
@@ -4684,6 +4966,10 @@ class Hub {
       consult: null,
       events: [{ at: now, type: 'created', message: '任务已创建' }],
       _avoidDeviceIds: [],
+      // 执行报告七态：执行者（设备/规划器）可显式上报；未上报时由 Hub 在终态推导。
+      report: normalizeReport(input.report),
+      // 自主任务授权（Mandate）：owner/目标跟进=明确授权，brain* = 推断授权（受策略约束）。
+      mandate: normalizeMandate(internal.mandate) || this._buildMandate('owner'),
     };
     // 指令点名设备（昵称/名称/标签/id）：优先于下拉选择器以及跟进继承来的 deviceId。
     // 用户写「用 mika 工作机」时，不应该被界面上一次选择或源任务的硬 pin 带偏。
@@ -4788,6 +5074,16 @@ class Hub {
     const planFloor = this._planSubtaskTimeoutFloor(task);
     if (planFloor) task.timeoutSec = Math.max(task.timeoutSec, planFloor);
     this.tasks.set(task.id, task);
+    // 自主任务先按当前策略定授权状态：策略不允许时扣在排队态等主人决定（不派发）。
+    if (task.mandate) {
+      const mandateVerdict = this._applyMandatePolicy(task);
+      if (!mandateVerdict.allowed) {
+        task.route = { reason: `自主授权待确认：${mandateVerdict.reason}`, candidates: [], excluded: [] };
+        this._pushTaskEvent(task, 'mandate.hold', mandateVerdict.reason);
+      } else if (mandateVerdict.changed) {
+        this._pushTaskEvent(task, 'mandate.allowed', mandateVerdict.reason);
+      }
+    }
     this.broadcast('task.created', { task: this.taskToJson(task) });
     this.log('info', `任务创建：${task.id}「${util.truncate(task.instruction, 40)}」`);
     this._scheduleTaskRecord(task.id, 0);
@@ -4799,7 +5095,7 @@ class Hub {
     return task;
   }
 
-  createFollowUp(source, input = {}) {
+  createFollowUp(source, input = {}, internal = {}) {
     if (!source) throw notFound('源任务不存在');
     if (!TERMINAL_TASK_STATUSES.has(source.status)) {
       throw conflict('只能对已完成/失败/超时/已取消的任务继续');
@@ -4868,6 +5164,8 @@ class Hub {
       {
         // 指令点名设备或用户显式改设备时，不再沿用源任务的预检/指派依据。
         routingAdvice: value.requirements.deviceId || mention ? null : source.routingAdvice,
+        // 续做任务的授权来源：大脑续做=推断授权（受策略约束），人点续做=明确授权。
+        mandate: internal.mandate || (internal.autonomous ? this._buildMandate('brain-followup') : this._buildMandate('owner')),
       },
     );
   }
@@ -4988,6 +5286,9 @@ class Hub {
         { at: now, type: 'plan', message: `Agnes 拆分为 ${plan.subtasks.length} 个子任务（${executionLabel}）` },
       ],
       _avoidDeviceIds: [],
+      report: null,
+      // 拆分父任务不是设备执行单元，但照样记录授权来源（谁要求做这件事）。
+      mandate: normalizeMandate(input.mandate) || this._buildMandate('owner'),
     };
     if (routingAdvice && routingAdvice.preflight && routingAdvice.preflight.reason) {
       parent.events.push({ at: now, type: 'preflight', message: routingAdvice.preflight.reason });
@@ -5096,6 +5397,10 @@ class Hub {
           routingAdvice: Object.keys(childAdvice).length ? childAdvice : null,
           deferRoute: true,
           preserveDeviceId: Boolean(childRequirements.deviceId),
+          // 子任务继承父任务的授权来源：父任务由谁授权，子任务就属于同一份授权。
+          mandate: this._buildMandate(parent.mandate ? parent.mandate.origin : 'owner', {
+            action: parent.mandate ? parent.mandate.action : 'create_task',
+          }),
         },
       );
       child.planStep = planIndex + 1;
@@ -5616,6 +5921,27 @@ class Hub {
         error: `dispatch budget exhausted (${task.attempts}/${task.maxAttempts})`,
         eventMessage: '派发次数已达上限',
       });
+      return task;
+    }
+    // 自主授权闸门（P0-2 Mandate）：执行前按当前策略复核授权。
+    // 策略收紧为观察模式时，任务停在排队态并进入注意力收件箱，等主人明确允许才继续。
+    const mandateVerdict = this._applyMandatePolicy(task);
+    if (mandateVerdict.changed) {
+      task.updatedAt = protocol.nowIso();
+      this._pushTaskEvent(
+        task,
+        mandateVerdict.allowed ? 'mandate.allowed' : 'mandate.hold',
+        mandateVerdict.allowed ? `自主授权复核通过：${mandateVerdict.reason}` : `自主授权待确认：${mandateVerdict.reason}`,
+      );
+      this.broadcast('task.updated', { task: this.taskToJson(task) });
+      this.broadcast('attention.updated', { attention: this.attention(), at: protocol.nowIso() });
+      this.schedulePersist();
+    }
+    if (!mandateVerdict.allowed) {
+      task.status = TASK_STATUS.QUEUED;
+      task.assignedDeviceId = null;
+      task.assignedDeviceName = null;
+      task.route = { reason: `自主授权待确认：${mandateVerdict.reason}`, candidates: [], excluded: [] };
       return task;
     }
     // 拆分计划：依赖未满足的子任务先排队，不能提前派发。
@@ -6385,6 +6711,20 @@ class Hub {
     task.updatedAt = task.finishedAt;
     if (output !== undefined) task.output = output;
     if (error !== undefined) task.error = error;
+    // 执行报告（P0-4）：终态若执行者没有显式上报，由 Hub 推导 ready/failed/dropped，
+    // 让「工作结果如何」成为一等字段（而不是只散落在 error 文本里）。
+    if (!util.isPlainObject(task.report)) {
+      task.report = {
+        status:
+          status === TASK_STATUS.COMPLETED
+            ? 'ready'
+            : status === TASK_STATUS.CANCELLED
+              ? 'dropped'
+              : 'failed',
+        note: util.str(task.error || TASK_MESSAGES[status] || '', 500).trim(),
+        at: task.finishedAt,
+      };
+    }
     if (wasActive) this._adjustLoad(task.assignedDeviceId, -1);
     if (status === TASK_STATUS.COMPLETED) {
       task.progress = { message: '任务完成', percent: 100, logs: [], at: task.finishedAt };
@@ -6411,6 +6751,8 @@ class Hub {
           ? 'task.updated'
           : 'task.failed';
     this.broadcast(eventName, { task: this.taskToJson(task) });
+    // 报告/失败状态可能改变「需要你处理」的条目：同步刷新收件箱。
+    this.broadcast('attention.updated', { attention: this.attention(), at: protocol.nowIso() });
     this.log(
       status === TASK_STATUS.COMPLETED ? 'info' : 'warn',
       `${TASK_MESSAGES[status] || `状态 ${status}`}：${task.id}`,
@@ -6482,6 +6824,9 @@ class Hub {
     const text = util.str(input.text, 200000);
     if (!text) throw badRequest('外部结果不能为空');
     const failed = input.status === 'failed';
+    // 外部结果可以携带执行者报告（P0-4）：由执行者声明的语义优先于 Hub 推导。
+    const explicitReport = normalizeReport(input.report);
+    if (explicitReport) task.report = explicitReport;
     this._finishTask(task, failed ? TASK_STATUS.FAILED : TASK_STATUS.COMPLETED, {
       output: {
         text,
@@ -6521,6 +6866,9 @@ class Hub {
       mikaTaskId: util.str(input.mikaTaskId, 120),
       at: protocol.nowIso(),
     };
+    // 执行者报告（P0-4）：progress 阶段也可以声明 blocked/waiting/ready 等工作语义。
+    const progressReport = normalizeReport(input.report);
+    if (progressReport) task.report = progressReport;
     task.updatedAt = task.progress.at;
     this._pushTaskEvent(task, 'progress', message || (waiting ? '等待回答' : `进度 ${task.progress.percent == null ? '' : `${task.progress.percent}%`}`.trim()));
     this.broadcast('task.updated', { task: this.taskToJson(task) });
@@ -6564,6 +6912,9 @@ class Hub {
     }
     const ok = input.ok !== false;
     const output = normalizeOutput(input.output);
+    // 执行者显式报告（P0-4）：例如 report.status='blocked' 表示被外部条件卡住，不是失败。
+    const explicitReport = normalizeReport(input.report);
+    if (explicitReport) task.report = explicitReport;
     if (ok) {
       this._finishTask(task, TASK_STATUS.COMPLETED, { output, error: null, eventMessage: '任务完成' });
     } else {
