@@ -110,7 +110,7 @@ flowchart LR
   HUB -->|"Mika CLI / ADB 或 Wi-Fi"| MIKA
 ```
 
-详细设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，接口契约见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
+详细设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，接口契约见 [docs/PROTOCOL.md](docs/PROTOCOL.md)，与 dsh-superagent-prototype 的架构差异对照见 [docs/SUPERAGENT-DIFF.md](docs/SUPERAGENT-DIFF.md)。
 
 ### 任务怎么被派到某台设备
 
