@@ -15,6 +15,8 @@
     "test": "node --test hub/test device-agent/test shared/test",
     "test:isolated": "node --test --test-isolation=none hub/test device-agent/test shared/test",
     "smoke": "node scripts/smoke-test.js",
+    "screenshot": "node scripts/screenshot.js",
+    "screenshot:acceptance": "node scripts/screenshot-acceptance.js",
     "build:apk": "powershell -NoProfile -ExecutionPolicy Bypass -File android/build-apk.ps1"
   }
 }

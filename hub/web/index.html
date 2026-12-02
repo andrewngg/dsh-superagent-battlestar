@@ -11,7 +11,7 @@
   <title>BattleStar · 控制台</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="assets/vendor/select2.min.css">
-  <link rel="stylesheet" href="assets/style.css?v=20261130a">
+  <link rel="stylesheet" href="assets/style.css?v=20261130b">
 </head>
 <body>
   <!-- 静态图标库（仅常量路径，不承载用户数据） -->
@@ -247,6 +247,7 @@
                     <button type="button" class="filter-chip" data-filter="archived">已归档</button>
                   </div>
                   <div class="panel-head-actions">
+                    <button type="button" class="btn btn-ghost btn-sm" id="tasks-clear-failed" hidden title="把失败任务全部移到垃圾桶（进行中的计划会先取消），可在垃圾桶恢复">清空失败任务</button>
                     <button type="button" class="btn btn-ghost btn-sm" id="tasks-collapse-all" title="收起所有任务，只显示指令和时间">全部收起</button>
                     <button type="button" class="btn btn-ghost btn-sm" id="tasks-expand-all" title="展开所有任务，恢复完整卡片">全部展开</button>
                   </div>
@@ -728,8 +729,8 @@
 
   <script src="assets/vendor/jquery.min.js" defer></script>
   <script src="assets/vendor/select2.min.js" defer></script>
-  <script src="assets/i18n.js?v=20261130a" defer></script>
-  <script src="assets/review-pages.js?v=20261130a" defer></script>
-  <script src="assets/app.js?v=20261130a" defer></script>
+  <script src="assets/i18n.js?v=20261130b" defer></script>
+  <script src="assets/review-pages.js?v=20261130b" defer></script>
+  <script src="assets/app.js?v=20261130b" defer></script>
 </body>
 </html>

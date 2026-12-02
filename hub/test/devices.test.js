@@ -339,3 +339,139 @@ test('设备昵称：可设置/清除、超长拒绝、设备重报 manifest 不
   });
   assert.equal(fallback.assignedDeviceName, '改名后的自报机器名');
 });
+
+test('设备来源 IP 与网页服务：注册记录 IP，PATCH 保存服务并持久化，非法服务 400', async (t) => {
+  const env = await startTestHub(t);
+  const device = await registerDevice(env, makeManifest());
+  const admin = adminHeaders(env);
+
+  const got = await request(env.base, 'GET', `/api/devices/${device.deviceId}`, { headers: admin });
+  assert.equal(got.status, 200);
+  // 本机注册：::1/::ffff:127.0.0.1 都归一化成 127.0.0.1
+  assert.equal(got.json.device.remoteAddress, '127.0.0.1');
+  assert.deepEqual(got.json.device.services, []);
+
+  const saved = await request(env.base, 'PATCH', `/api/devices/${device.deviceId}`, {
+    headers: admin,
+    body: {
+      services: [
+        { name: 'DSH Web', port: 53032 },
+        { name: 'ComfyUI', port: 8188, path: 'ui' },
+      ],
+    },
+  });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.json.device.services, [
+    { name: 'DSH Web', port: 53032, scheme: 'http', path: '', source: 'manual' },
+    { name: 'ComfyUI', port: 8188, scheme: 'http', path: '/ui', source: 'manual' },
+  ]);
+
+  const snap = await snapshot(env);
+  assert.equal(snap.devices[0].remoteAddress, '127.0.0.1');
+  assert.deepEqual(snap.devices[0].services.map((service) => service.name), ['DSH Web', 'ComfyUI']);
+
+  // 序列化（写盘）与恢复（重启）都保留两个字段
+  const persisted = env.hub.serializeState();
+  assert.equal(persisted.devices[0].remoteAddress, '127.0.0.1');
+  assert.deepEqual(persisted.devices[0].services.map((service) => service.name), ['DSH Web', 'ComfyUI']);
+  const restored = env.hub._restoreDevice(persisted.devices[0]);
+  assert.equal(restored.remoteAddress, '127.0.0.1');
+  assert.deepEqual(restored.services, [
+    { name: 'DSH Web', port: 53032, scheme: 'http', path: '' },
+    { name: 'ComfyUI', port: 8188, scheme: 'http', path: '/ui' },
+  ]);
+
+  const invalid = [
+    { services: 'nope' },
+    { services: [{ name: '', port: 80 }] },
+    { services: [{ name: 'x', port: 0 }] },
+    { services: [{ name: 'x', port: 65536 }] },
+    { services: [{ name: 'x', port: 80, scheme: 'ftp' }] },
+    { services: Array.from({ length: 13 }, (_, index) => ({ name: `s${index}`, port: 8000 + index })) },
+  ];
+  for (const body of invalid) {
+    const res = await request(env.base, 'PATCH', `/api/devices/${device.deviceId}`, { headers: admin, body });
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+
+  // 非法请求不能破坏已保存的服务
+  const after = await request(env.base, 'GET', `/api/devices/${device.deviceId}`, { headers: admin });
+  assert.deepEqual(after.json.device.services.map((service) => service.name), ['DSH Web', 'ComfyUI']);
+});
+
+test('设备自动申报网页服务：心跳 webServices 与手动清单合并，自动项只读、重启保留', async (t) => {
+  const env = await startTestHub(t);
+  const device = await registerDevice(env, makeManifest({ name: '母机' }));
+  const admin = adminHeaders(env);
+
+  const patched = await request(env.base, 'PATCH', `/api/devices/${device.deviceId}`, {
+    headers: admin,
+    body: { services: [{ name: 'DSH Web', port: 53032 }] },
+  });
+  assert.equal(patched.status, 200);
+
+  // 心跳上报自动发现结果：非法条目丢弃，与手动项按 scheme:port 去重（手动优先）
+  const hb = await heartbeat(env, device, {
+    status: 'idle',
+    webServices: [
+      { name: 'DSH Web（自动）', port: 53032 },
+      { name: 'ComfyUI', port: 8188, path: 'ui' },
+      { name: 'bad port', port: 70000 },
+      { name: '', port: 1234 },
+    ],
+  });
+  assert.equal(hb.status, 200);
+
+  const got = await request(env.base, 'GET', `/api/devices/${device.deviceId}`, { headers: admin });
+  assert.deepEqual(got.json.device.services, [
+    { name: 'DSH Web', port: 53032, scheme: 'http', path: '', source: 'manual' },
+    { name: 'ComfyUI', port: 8188, scheme: 'http', path: '/ui', source: 'auto' },
+  ]);
+
+  // 清空手动清单不能影响自动申报项
+  const cleared = await request(env.base, 'PATCH', `/api/devices/${device.deviceId}`, {
+    headers: admin,
+    body: { services: [] },
+  });
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(
+    cleared.json.device.services.map((service) => [service.name, service.source]),
+    [['DSH Web（自动）', 'auto'], ['ComfyUI', 'auto']],
+  );
+
+  // 写盘与重启恢复都保留自动清单
+  const persisted = env.hub.serializeState();
+  assert.deepEqual(
+    persisted.devices[0].autoServices.map((service) => service.name),
+    ['DSH Web（自动）', 'ComfyUI'],
+  );
+  const restored = env.hub._restoreDevice(persisted.devices[0]);
+  assert.deepEqual(restored.autoServices.map((service) => service.name), ['DSH Web（自动）', 'ComfyUI']);
+
+  // 老设备/未发现时心跳不带 webServices：保留已有自动项，而不是清空
+  await heartbeat(env, device, { status: 'idle' });
+  const after = await request(env.base, 'GET', `/api/devices/${device.deviceId}`, { headers: admin });
+  assert.deepEqual(after.json.device.services.map((service) => service.source), ['auto', 'auto']);
+});
+
+test('设备自动申报网页服务：手机等非桌面设备不接受，桥接代理不会把母机服务算到手机上', async (t) => {
+  const env = await startTestHub(t);
+  const phone = await registerDevice(env, makeManifest({ name: 'Mika手机', platform: 'android' }));
+  const admin = adminHeaders(env);
+
+  const hb = await heartbeat(env, phone, {
+    status: 'idle',
+    webServices: [{ name: 'DSH Web', port: 53032 }, { name: 'ComfyUI', port: 8188, path: 'ui' }],
+  });
+  assert.equal(hb.status, 200);
+  const got = await request(env.base, 'GET', `/api/devices/${phone.deviceId}`, { headers: admin });
+  assert.deepEqual(got.json.device.services, []);
+
+  // 旧数据里残留的自动项也要在非桌面设备心跳后清掉
+  env.hub.devices.get(phone.deviceId).autoServices = [
+    { name: '残留服务', port: 8080, scheme: 'http', path: '' },
+  ];
+  await heartbeat(env, phone, { status: 'idle' });
+  const after = await request(env.base, 'GET', `/api/devices/${phone.deviceId}`, { headers: admin });
+  assert.deepEqual(after.json.device.services, []);
+});

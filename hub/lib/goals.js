@@ -12,6 +12,7 @@
 
 const protocol = require('../../shared/protocol.js');
 const util = require('./util');
+const { buildGoalReviewNotesLines } = require('./review-notes');
 
 const GOAL_STATUSES = ['active', 'paused', 'stopped', 'completed'];
 const GOAL_STATUS_SET = new Set(GOAL_STATUSES);
@@ -345,8 +346,9 @@ function goalDisplayName(goal) {
  * 生成跟进任务指令：让设备检查目标进展并给出建议（中文 Markdown）。
  * @param {object} goal
  * @param {string|null} [deviceLabel] 固定工作机的展示名（由 Hub 按设备表解析）
+ * @param {Array<object>} [notes] 该目标未处理的老板批注（最多注入 6 条）
  */
-function buildGoalCheckInstruction(goal, deviceLabel = null) {
+function buildGoalCheckInstruction(goal, deviceLabel = null, notes = []) {
   const scheduleText =
     goal.schedule && goal.schedule.type === 'interval'
       ? `每 ${goal.schedule.minutes} 分钟`
@@ -361,6 +363,7 @@ function buildGoalCheckInstruction(goal, deviceLabel = null) {
     .slice(-6)
     .map((entry) => `- ${entry.createdAt}：${util.truncate(entry.text, 300)}`)
     .join('\n');
+  const reviewNoteLines = buildGoalReviewNotesLines(notes);
   const lines = [
     '【长期目标跟进】',
     `目标：${goalDisplayName(goal)}`,
@@ -370,6 +373,7 @@ function buildGoalCheckInstruction(goal, deviceLabel = null) {
       ? `固定工作机（硬性规矩）：${pinnedLabel}（${pinnedDeviceId}）——本次跟进必须在该设备上执行，不要改用其它设备。`
       : '',
     guidance ? `用户指导（按时间顺序，越靠后越新；请优先遵守）：\n${guidance}` : '',
+    ...reviewNoteLines,
     `计划：${scheduleText}`,
     `上次检查：${goal.lastCheckAt || '尚未检查'}（${goal.lastCheckStatus || '无'}）`,
     goal.lastSummary ? `上次建议：\n${goal.lastSummary}` : '上次建议：无',

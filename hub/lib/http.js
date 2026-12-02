@@ -26,6 +26,7 @@ const TASK_ANSWER_RE = /^\/api\/tasks\/([^/]+)\/answer$/;
 const TASK_EXTERNAL_RE = /^\/api\/tasks\/([^/]+)\/external-result$/;
 const GOAL_ADMIN_RE = /^\/api\/goals\/([^/]+)(?:\/(check|link|unlink|approve|reject|skip|guidance))?$/;
 const REMINDER_ADMIN_RE = /^\/api\/reminders\/([^/]+)(?:\/(fire))?$/;
+const REVIEW_NOTE_RE = /^\/api\/review-notes\/([^/]+)$/;
 const RECORD_RE = /^\/api\/records\/([^/]+)$/;
 const DSH_JOB_RE = /^\/api\/dsh\/job\/([^/]+)$/;
 // DSH 的 Web 端口每次启动都可能变化（桌面版默认随机端口），因此 bridge 地址是可运行时
@@ -772,6 +773,40 @@ async function handleRequest(hub, req, res) {
     throw notFound('接口不存在');
   }
 
+  if (pathname === '/api/review-notes') {
+    requireAdmin(hub, req, url);
+    if (method === 'GET') {
+      return sendJson(res, 200, { notes: hub.listReviewNotes(), hubTime: protocol.nowIso() });
+    }
+    if (method === 'POST') {
+      const body = await readJsonBody(req);
+      const note = hub.createReviewNote(body);
+      return sendJson(res, 200, { note: hub.getReviewNote(note.id), hubTime: protocol.nowIso() });
+    }
+    throw notFound('接口不存在');
+  }
+
+  const reviewNoteMatch = REVIEW_NOTE_RE.exec(pathname);
+  if (reviewNoteMatch) {
+    requireAdmin(hub, req, url);
+    let noteId;
+    try {
+      noteId = decodeURIComponent(reviewNoteMatch[1]);
+    } catch {
+      throw notFound('批注不存在');
+    }
+    if (method === 'PATCH' || method === 'PUT') {
+      const body = await readJsonBody(req);
+      const note = hub.updateReviewNote(noteId, body);
+      return sendJson(res, 200, { note: hub.getReviewNote(note.id), hubTime: protocol.nowIso() });
+    }
+    if (method === 'DELETE') {
+      const note = hub.deleteReviewNote(noteId);
+      return sendJson(res, 200, { deleted: true, noteId: note.id, hubTime: protocol.nowIso() });
+    }
+    throw notFound('接口不存在');
+  }
+
   if (pathname === '/api/approvals') {
     requireAdmin(hub, req, url);
     if (method !== 'GET') throw notFound('接口不存在');
@@ -1050,6 +1085,12 @@ async function handleRequest(hub, req, res) {
   if (!served) throw notFound('页面不存在');
 }
 
+function peerAddress(req) {
+  const socket = req && req.socket;
+  const address = socket && typeof socket.remoteAddress === 'string' ? socket.remoteAddress.trim() : '';
+  return address;
+}
+
 async function handleRegister(hub, req, res) {
   const body = await readJsonBody(req);
   const joinCode = headerValue(req, 'x-butler-join-code');
@@ -1075,13 +1116,13 @@ async function handleRegister(hub, req, res) {
     if (!device) throw notFound('设备不存在，请使用加入码重新注册');
     if (!deviceToken) throw unauthorized('缺少设备令牌');
     if (!hub.verifyDeviceToken(device, deviceToken)) throw forbidden('设备令牌无效');
-    hub.updateDeviceManifest(device, body);
+    hub.updateDeviceManifest(device, body, peerAddress(req));
     return respond(device);
   }
 
   if (!joinCode) throw unauthorized('缺少加入码');
   if (!hub.isValidJoinCode(joinCode)) throw forbidden('加入码无效');
-  const device = hub.registerDevice(body);
+  const device = hub.registerDevice(body, peerAddress(req));
   return respond(device);
 }
 
@@ -1109,7 +1150,7 @@ async function handleDeviceScoped(hub, req, res, url, method, deviceId, rest) {
   if (rest === 'heartbeat') {
     if (method !== 'POST') throw notFound('接口不存在');
     const body = await readJsonBody(req);
-    const result = hub.handleHeartbeat(device, body);
+    const result = hub.handleHeartbeat(device, body, peerAddress(req));
     return sendJson(res, 200, {
       ok: true,
       hubTime: protocol.nowIso(),
@@ -1124,7 +1165,7 @@ async function handleDeviceScoped(hub, req, res, url, method, deviceId, rest) {
   if (rest === 'manifest') {
     if (method !== 'POST') throw notFound('接口不存在');
     const body = await readJsonBody(req);
-    hub.updateDeviceManifest(device, body);
+    hub.updateDeviceManifest(device, body, peerAddress(req));
     return sendJson(res, 200, { ok: true, device: hub.deviceToJson(device), joinCode: hub.joinCode });
   }
 

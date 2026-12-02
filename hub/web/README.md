@@ -63,11 +63,22 @@ node hub/server.js --port 7317
 - 每个目标页把复盘的「目标进度 / 明天的工作方向 / 目标下一步细节」三段按目标归并成一个页面，并带上目标状态、计划、下次检查、关联任务数、待确认标记和「目标详情」入口（关掉阅读页后打开目标抽屉）。解析在 `hub/web/assets/review-pages.js`（`buildReviewPages`），单测见 `hub/test/review-pages.test.js`：先按 `goal_xxx` ID 匹配，再按目标名归一化匹配，剩余数量一致时才按顺序回填，匹配不上的小节退回总览页，绝不丢内容。
 - 复盘格式不按目标分组时自动退化成单页全文，不会因为格式变化把内容藏起来。
 
+### 老板批注（评价 → 自主大脑）
+
+复盘页每页底部有「老板批注」区，可以对当前目标（或总览）写评价；每个小节标题右侧还有「评价」，点一下会把批注挂到该要点（`blockKind` + `blockLabel`）。
+
+- 一条批注 = 一段话（1–2000 字）+ 归属（目标或总览）+ 可选要点 + 复盘日期；状态有「待处理 / 已处理」，可编辑、删除、标为已处理。列表按时间倒序，已处理的半透明显示。
+- 保存后 **立刻** 进入自主大脑的上下文：`POST /api/review-notes` 会把 `brain.nextThinkAt` 置为当前时间，并算作「新信号」，大脑下一轮思考（≤30s）必须针对批注给出调整（提示词里的「## 老板的批注」段 + system 要求）。
+- 同时注入两处周期性任务：夜间复盘指令会要求「逐条回应批注（采纳/不采纳 + 对应调整）」，目标跟进指令会带上该目标未处理的批注（最近 6 条）。
+- 端点：`GET/POST /api/review-notes`、`PATCH/DELETE /api/review-notes/:id`（Admin）；快照里带最近 20 条（正文截 400 字 + `truncated`），打开阅读页时再 `GET` 全量。存储上限 100 条，超出先丢最旧的已处理批注。
+
 ## 已实现交互
 
 - 顶部：品牌、在线/总数、运行/排队、SSE 连接状态（绿点）、刷新、设置、退出。
 - 统计卡：在线设备、运行任务、排队任务、已完成、失败/超时。
 - 设备卡：在线圆点与状态、平台/kind/tags、负载条 `running/max`、最后心跳相对时间、models/profiles/gateways/skills chips（折叠 `+N`）；点击打开详情抽屉（完整能力清单、resources、metrics、endpoint、最近任务、禁用/删除）。
+- 设备详情默认折叠：昵称、运行状态、能力清单、资源与限制、最近任务、连接信息、网络与网页服务每个模块都收成一个可点击标题，点开才展开；本次会话内保持展开状态，信息多时不至于一屏堆叠。
+- 设备详情「网络与网页服务」：显示 Hub 从连接推导的设备 IP（回环时提示「与 Hub 同机」），并列出网页服务（名称 + `scheme://IP:端口/路径` 可点击链接、打开、复制、删除）。服务分两类：`自动`（母机设备代理通过心跳 `webServices` 自动申报的本机 HTTP 服务，只读；只有 `platform` 为 windows/macos/linux 的桌面设备会申报，手机桥接代理不会把电脑服务算到手机上）与手动登记（在抽屉里填写名称/端口/路径/协议后「添加」再「保存服务」，`PATCH /api/devices/:id { services }`，最多 12 项，保存在 Hub `state.json`，重启后仍在）。链接主机用设备 IP；IP 为回环时自动改用当前页面 hostname，手机/其他电脑打开才不会指回自己。
 - 指令区：大输入框 + 模型/目标设备下拉 + 技能多选 chips + 优先级/超时；发送后展示路由结果（选中设备、候选分数、excluded 原因），无匹配时明确提示「已排队，等待设备上线」。指令里点名设备（昵称/名称/标签/id，如「用 mika 工作机」「交给手机跑」）会覆盖下拉选择器与跟进任务继承的设备：Hub 自动锁定到该设备并写一条「指令点名」路由事件；点名设备离线时任务排队并写明「等待指定设备上线」。
 - 项目归属：指令区新增「项目（可选）」输入（项目名或绝对路径），随 `requirements.project` 下发；决定本机 Hermes CLI 任务归入哪个 Hermes 项目（留空则用设备默认项目/设备名），任务详情 requirements chips 会显示「项目 …」。
 - 任务区：最新在上、状态徽章与颜色、设备、耗时、进度条（含 indeterminate）、实时执行步骤（运行中显示「子任务：… / 正在执行：工具 / 执行步骤：…」，来源于设备侧 `progress` 事件）、输出 Markdown 渲染（GFM 表格：对齐、表头、斑马纹、横向滚动，窄屏转卡片式；任务输出可切「渲染 / 原文」）、错误、事件时间线展开、取消/重试、任务详情抽屉。
@@ -155,26 +166,21 @@ node hub/server.js --port 7317
 - 静态校验脚本 `tmp/check-brain-reply.mjs`（临时，不入库）：回复表单/回显/CSS/i18n 7 个 key/后端路由与提示词小节/新测试用例、版本号一致，全部通过；`node hub/test/brain-hub.test.js` 20/20、`node hub/test/brain.test.js` 23/23、`node hub/test/static.test.js` 2/2。
 - 真实 Hub（7317，已重启加载新后端）：`/` 含 `brain-tell-form` 与 `brain-ask-detail` 且版本 `v=20261117g`；`POST /api/brain/owner-ask/reply` 空文本带 token → 400「缺少回复内容」，无 token → 401；`/m`、`/assets/style.css?v=20261117g`、`/assets/i18n.js?v=20261117g` 均 200。
 
-## 截图命令（在有可用 Chrome 的环境执行）
+## 截图命令（2026-11-30 起改用有界截屏工具）
+
+> 上面各条历史验证记录里的「沙箱禁止 Chrome headless」只适用于当时的环境；当前环境 Chrome headless 可用。
+> 不要再手写 `chrome --headless ... --virtual-time-budget ... --screenshot`：本页会建立常开 SSE（`/api/events`），
+> 虚拟时间不会推进，`--screenshot` 永不落盘且进程不退出（2026-11-30 真实故障，PID 13168 悬挂 219 分钟）。
+> 统一使用 `scripts/screenshot.js`：CDP 控制 Chrome、20s 硬超时、进程树清理、唯一临时 profile、产物校验、
+> 同名任务单实例；只用 Chrome，传 Edge 会被拒绝。详见 `screenshots/README.md`。
 
 ```powershell
 # 先启动 mock dev-server（端口 7399，若已运行可跳过）
 node hub/web/dev-server.js
 
-& "C:\Program Files\Google\Chrome\Application\chrome.exe" --headless=new --disable-gpu --hide-scrollbars `
-  --window-size=1440,900 --virtual-time-budget=5000 `
-  --screenshot="screenshots\desktop.png" `
-  "http://127.0.0.1:7399/?token=demo"
-
-& "C:\Program Files\Google\Chrome\Application\chrome.exe" --headless=new --disable-gpu --hide-scrollbars `
-  --window-size=390,844 --virtual-time-budget=5000 `
-  --screenshot="screenshots\mobile.png" `
-  "http://127.0.0.1:7399/m?token=demo"
-
-& "C:\Program Files\Google\Chrome\Application\chrome.exe" --headless=new --disable-gpu --hide-scrollbars `
-  --window-size=390,844 --virtual-time-budget=5000 `
-  --screenshot="screenshots\mobile-tasks.png" `
-  "http://127.0.0.1:7399/m?token=demo#tasks"
+node scripts/screenshot.js --url "http://127.0.0.1:7399/?token=demo" --out screenshots/desktop.png --width 1440 --height 900
+node scripts/screenshot.js --url "http://127.0.0.1:7399/m?token=demo#status" --out screenshots/mobile.png --width 390 --height 844
+node scripts/screenshot.js --url "http://127.0.0.1:7399/m?token=demo#tasks" --out screenshots/mobile-tasks.png --width 390 --height 844
 ```
 
 ## 已知限制

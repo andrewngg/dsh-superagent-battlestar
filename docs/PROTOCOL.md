@@ -41,6 +41,9 @@
   "kind": "dsh",                    // dsh | ollama | openai-gateway | multi | custom
   "agentVersion": "0.1.0",
   "endpoint": "http://192.168.1.20:7788",  // 可选，设备本地服务地址（供展示/直连）
+  // 注意：remoteAddress / services 不是设备 manifest 上报字段。
+  // remoteAddress 由 Hub 从注册/心跳连接的对端 IP 推导；services 是「网页服务」合并视图，
+  // 手动项由 Web 控制台 PATCH /api/devices/:id 维护，自动项来自心跳 webServices（母机代理发现）。
   "tags": ["书房", "夜间可跑"],       // 可选
   "models": [                       // 可用模型（决定任务能否路由到这里）
     { "id": "deepseek-chat", "provider": "deepseek", "contextWindow": 128000,
@@ -66,6 +69,7 @@
 - 数组字段缺省为 `[]`；`models[].available` 缺省 `true`；`limits.maxConcurrentTasks` 缺省 `1`（1-8）。
 - `id` 全局唯一（同一设备内）；重复项去重，保留先出现的。
 - Hub 会补 `deviceId`、`registeredAt`、`lastSeenAt`、`online`、`status` 等运行字段，**不回写**设备申报内容。
+- Hub 还会补 `remoteAddress`（从注册/心跳连接推导的来源 IP，`::ffff:` 前缀与 `::1` 会归一化）与 `services`（手动登记 + 自动申报合并的网页服务清单，每项带 `source`），两者都不来自设备 manifest。
 - `models[].id` 与 `skills[].id` 是任务路由键；`profiles[].id`、`gateways[].id` 同理。
 
 ## 4. 生命周期
@@ -102,8 +106,10 @@ Resp: `{ deviceId, deviceToken, heartbeatIntervalMs:10000, ttlSec:30, joinCode, 
 ### 5.3 设备运行时（设备令牌）
 
 `POST /api/devices/:id/heartbeat`
-Body: `{ status, load:{ running, max }, metrics:{ cpuPct?, memPct?, uptimeSec? }, taskIds?:[] }`
+Body: `{ status, load:{ running, max }, metrics:{ cpuPct?, memPct?, uptimeSec? }, taskIds?:[], webServices?:[] }`
 Resp: `{ ok:true, hubTime, heartbeatIntervalMs, ttlSec, joinCode, commands:[Command] }`（把待执行命令顺带下发，减少延迟；`joinCode` 为加入码同步通道——母机轮换后设备下一次心跳即可更新）
+
+- `webServices`（可选）：母机设备代理自动发现的「本机正在运行的网页服务」，每项 `{ name, port, scheme?:'http'|'https', path?:string }`，最多 12 项。Hub 容错解析（非法项丢弃），单独保存为设备的自动清单，**不会覆盖**控制台手动登记的服务；心跳不带该字段（老版本设备）时保留已有自动项。只有 `platform` 为 `windows`/`macos`/`linux` 的桌面设备会上报并被接受（手机桥接代理运行在电脑上，不能把母机服务算到手机头上；非桌面设备的历史自动项会在心跳时清空）。`GET/snapshot` 返回的 `services` 是「手动 + 自动」合并视图，按 `scheme:port` 去重（手动优先），每项带 `source:'manual'|'auto'`。
 
 `POST /api/devices/:id/manifest` → `{ ok:true, device, joinCode }`
 
@@ -128,7 +134,8 @@ Body: `{ ok:true|false, output?:{ text?, markdown?, artifacts?:[{name,url?,path?
 
 ### 5.4 手机/控制台（管理员令牌）
 
-- `GET /api/snapshot?limit=50` → `{ server:{version,uptimeSec,hubTime}, settings:{language,mainDeviceId,taskSoundEnabled}, joinCode, stats:{...}, devices:[Device], tasks:[Task], goals:[Goal], reminders:[Reminder], events:[Event] }`
+- `GET /api/snapshot?limit=50` → `{ server:{version,uptimeSec,hubTime}, settings:{language,mainDeviceId,taskSoundEnabled}, joinCode, stats:{...}, devices:[Device], tasks:[Task], goals:[Goal], reminders:[Reminder], reviewNotes:[ReviewNote], events:[Event] }`
+  - `reviewNotes` 只含最新 20 条（最新在前），`text` 截断到 400 字并带 `truncated:boolean`；完整列表走 `GET /api/review-notes`。
 - `GET /api/settings` → `{ settings:{ language, mainDeviceId, taskSoundEnabled }, supportedLanguages:['zh-CN','en'], joinCode, hubTime }`
 - `PATCH|PUT /api/settings` body `{ language?:'zh-CN'|'en', mainDeviceId?:string, taskSoundEnabled?:boolean }` → `{ settings, hubTime }`；`mainDeviceId` 为空字符串表示「本机自动识别」，非空必须是已注册设备 id（否则 400「主设备不存在：…」），最长 120 字符；`taskSoundEnabled` 必须为布尔值（否则 400），false 表示 APK 任务提示音静音（系统免打扰模式仍会自动静音）；持久化到 `<dataDir>/settings.json`，并广播 SSE `settings.updated`。
 - `GET /api/admin/join-code` → `{ joinCode, hubTime }`；`POST /api/admin/join-code`（管理员令牌，不需要 body）→ `{ joinCode, hubTime }`：轮换设备加入码并持久化到 `state.json`，同时广播 SSE `joinCode.updated`（`record:false`，不写进事件历史）。在线设备在下一次心跳自动同步；已注册设备令牌不受影响。
@@ -162,12 +169,21 @@ Body: `{ ok:true|false, output?:{ text?, markdown?, artifacts?:[{name,url?,path?
 - `PATCH|PUT /api/reminders/:id` body 为上面的部分字段 → `{ reminder, hubTime }`；改 `dueAt` 只更新数据，不补发错过的提醒。
 - `DELETE /api/reminders/:id` → `{ deleted:true, reminderId, hubTime }`
 - `POST /api/reminders/:id/fire` body `{ firedAt?:ISO }` → `{ reminder, hubTime }`：手机 APK 到点回写；`lastFiredAt` 用 Hub 服务器时间 ISO 写入、`fireCount` +1；`repeat=none` 时 `enabled=false`，`daily/weekly` 时以 `max(firedAt, 当前时间)` 计算并把 `dueAt` 推进到下一次（保证 > 当前时间）且保持启用。`firedAt` 可选，只用于计算下一次（避免手机时钟偏差），Hub 不做提醒轮询、不补发，通知完全由 APK 原生闹钟负责。
+- `GET /api/review-notes` → `{ notes:[ReviewNote], hubTime }`：老板批注列表，最新在前，最多 100 条。
+- `POST /api/review-notes` body `{ scope?, goalId?, blockKind?, blockLabel?, reviewDate?, text }` → `{ note:ReviewNote, hubTime }`
+  - `text`: trim 后 1–2000 字；空文本或超长返回 400。
+  - `scope`: `goal | overview`，缺省由 `goalId` 推断（有目标 → `goal`，否则 `overview`）。`scope='goal'` 必须给已存在的 `goalId`（目标不存在返回 400「目标不存在：…」）。
+  - `goalId`: 目标 id；`scope='overview'` 时忽略。`blockKind`: `progress | plan | detail | approve | tasks | other`，可选；`blockLabel` 是复盘卡片上的定位文字（≤120 字），`reviewDate` 是复盘日期字符串（如 `2026-11-30`），两者均可选。
+  - 创建后 `status='open'`；广播 SSE `review.note.created`，若自主大脑启用则立即把 `nextThinkAt` 设为当前时间（下一轮优先响应主人修正）。
+- `PATCH|PUT /api/review-notes/:id` body `{ text?, status? }` → `{ note:ReviewNote, hubTime }`：局部更新；`status` 只能 `open | handled`，改为 `handled` 时写入 `handledAt`（ISO），改回 `open` 时清空；更新广播 `review.note.updated`。
+- `DELETE /api/review-notes/:id` → `{ deleted:true, noteId, hubTime }`；广播 `review.note.deleted`。
 - `GET /api/records?q=&status=&limit=&offset=` → `{ records:[{ taskId,status,createdAt,durationMs,device,summary,error,hasFile,size,updatedAt,file,parentTaskId,isPlan,archived }], total, limit, offset, recordDir }`
 - `GET /api/records/:taskId` → `{ record:{ taskId, file, markdown, size, updatedAt, task? } }`；`?format=md` 直接返回 `text/markdown`（附件下载）。
 - `GET /api/devices` → `{ devices:[Device], hubTime }`
 - `GET /api/devices/:id` → `{ device:Device }`
-- `PATCH /api/devices/:id` body `{ name?, nickname?, tags?, disabled? }` → `{ device }`
+- `PATCH /api/devices/:id` body `{ name?, nickname?, tags?, disabled?, services? }` → `{ device }`
   - `nickname`: 用户在 Hub 侧给设备起的用途昵称（≤40 字，保存在 Hub 的 state.json）；传空字符串可清除。设备重报 manifest 只更新 `name`，不会覆盖 `nickname`。控制台与任务展示优先用昵称，没有昵称时回退到 `name`。
+  - `services`: 网页服务清单（最多 12 项），用于在设备详情里一键打开对应前端；整体替换、不是增量合并。每项 `{ name: 1-40 字, port: 1-65535 整数, scheme: 'http'|'https'（缺省 http）, path?: 以 / 开头（≤200 字，缺省空） }`。任何非法项返回 400，且不会破坏已保存的清单；传 `[]` 清空。清单随 `state.json` 持久化，Hub 重启后仍在。
 - `DELETE /api/devices/:id` → `{ ok:true }`
 - `POST /api/tasks` body `{ instruction, requirements?, priority?, timeoutSec?, maxAttempts? }` → `{ task }`
   - `requirements`: `{ model?, skills?:[], profile?, gateway?, project?, tags?:[], deviceId? }`，全部可选；`deviceId` 显式指定设备（仍须在线）；`project` 为 Hermes 项目归属（项目名或绝对路径，原样下发设备，由 `cli` 执行器解析并登记到 `$HERMES_HOME/projects.db`）。
@@ -211,6 +227,8 @@ Body: `{ ok:true|false, output?:{ text?, markdown?, artifacts?:[{name,url?,path?
 | `goal.deleted` | `{ goalId, at }` |
 | `reminder.created` / `reminder.updated` / `reminder.fired` | `{ reminder, at }` |
 | `reminder.deleted` | `{ reminderId, at }` |
+| `review.note.created` / `review.note.updated` | `{ note }` |
+| `review.note.deleted` | `{ noteId, at }` |
 | `log` | `{ level, message, at }` |
 | `ping` | `{ hubTime }`（每 15s，防代理断流） |
 
@@ -229,6 +247,10 @@ Body: `{ ok:true|false, output?:{ text?, markdown?, artifacts?:[{name,url?,path?
 {
   "id":"dev_ab12cd34", "name":"书房工作站", "nickname":"书房主力机（写代码）", "platform":"windows", "kind":"dsh",
   "agentVersion":"0.1.0", "endpoint":"http://192.168.1.20:7788",
+  "remoteAddress":"192.168.1.20",       // Hub 从注册/心跳连接推导的来源 IP（回环统一为 127.0.0.1）
+  "services":[                          // 手动登记 + 自动申报的网页服务清单；链接 = scheme://<remoteAddress>:port+path
+    { "name":"DSH Web", "port":53032, "scheme":"http", "path":"/", "source":"manual" }
+  ],
   "tags":["书房"], "autoTags":["简历自动化"], "online":true, "status":"idle",
   "registeredAt":"2026-11-05T08:00:00.000Z", "lastSeenAt":"2026-11-05T08:00:10.000Z",
   "disabled":false,
@@ -242,6 +264,8 @@ Body: `{ ok:true|false, output?:{ text?, markdown?, artifacts?:[{name,url?,path?
 ```
 
 `autoTags` 是 Hub 推导的自动标签（该设备成功执行过的项目名 + 项目别名），仅用于路由匹配与展示，设备上报 manifest 时不需要填；`autoTags` 与 `tags` 一起参与 `requirements.tags` 匹配。
+
+`remoteAddress` 是设备连接 Hub 时的对端 IP（只用于展示与拼接网页服务地址，不参与路由）；`services` 是合并视图：`source:"manual"` 为控制台通过 `PATCH /api/devices/:id` 维护的清单（随 `state.json` 持久化），`source:"auto"` 为母机代理在心跳 `webServices` 里自动申报的发现结果（同样持久化，只读、不参与 PATCH 保存）。
 
 ### Task
 
@@ -319,6 +343,28 @@ Body: `{ ok:true|false, output?:{ text?, markdown?, artifacts?:[{name,url?,path?
 - `notifyStyle` 只影响 APK 的通知方式：`gentle` 走通知渠道 `butler_reminders`（普通系统提示音），`alarm` 走 `butler_reminders_alarm`（`USAGE_ALARM` 闹钟音 + 长震动）；Web 控制台仅展示与编辑该字段，不弹通知。
 - 排序按 `dueAt` 升序；`enabled=false` 的提醒不排程。
 - `repeat=none` 的提醒触发后自动 `enabled=false`；`daily/weekly` 触发后 Hub 把 `dueAt` 推进到下一次。
+
+### ReviewNote（老板批注）
+
+```jsonc
+{
+  "id":"rn_a1b2c3d4",
+  "scope":"goal",                          // goal（针对某个目标） | overview（针对全局方向）
+  "goalId":"goal_a1b2c3",                  // scope='overview' 时为 null
+  "goalName":"持续跟进求职进展",            // 创建时按目标快照，便于目标改名/删除后仍可读
+  "blockKind":"progress",                  // progress | plan | detail | approve | tasks | other | null
+  "blockLabel":"今日进展",                  // 复盘卡片上的定位文字，可空
+  "reviewDate":"2026-11-30",               // 所属复盘日期，可空
+  "text":"今天投得太散，先聚焦三家公司",     // 1–2000 字
+  "status":"open",                         // open | handled
+  "createdAt":"2026-11-30T12:00:00.000Z",
+  "updatedAt":"2026-11-30T12:00:00.000Z",
+  "handledAt":null                         // status='handled' 时写入 ISO，改回 open 清空
+}
+```
+
+- 批注是主人对管家判断的修正：`_brainSnapshot` 只喂 `open` 批注（最新 8 条、文本 ≤300 字），大脑提示词里必须有对应调整；夜间复盘要求逐条回应（采纳/不采纳 + 对应调整）；目标跟进指令会带上该目标的 `open` 批注（≤6 条）。
+- 上限 100 条：超出时先丢最旧的 `handled`，再丢最旧的。
 
 ### Command（下发给设备）
 

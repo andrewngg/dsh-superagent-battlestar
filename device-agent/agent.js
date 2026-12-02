@@ -30,6 +30,7 @@ const { normalizeBaseUrl } = require('./lib/http');
 const { discoverHub, hubPortFromUrl } = require('./lib/hub-discovery');
 const { resolveStateDir, resolveStateFile, loadState, saveState } = require('./lib/state');
 const { createMetricsSampler } = require('./lib/metrics');
+const { discoverWebServices } = require('./lib/web-services');
 const { normalizeManifest } = require('../shared/protocol.js');
 
 const DEFAULTS = Object.freeze({
@@ -194,6 +195,10 @@ class Agent {
     this.failures = 0;
     this.heartbeatLoopPromise = null;
     this.pollLoopPromise = null;
+    // 母机网页服务自动发现：后台循环更新，随心跳上报给 Hub。
+    this.webServiceLoopPromise = null;
+    this.webServices = null;
+    this._webServicesSig = '';
     this.sleepers = new Set();
     this.pollAbort = new AbortController();
 
@@ -578,6 +583,8 @@ class Agent {
       metrics: this._sampleMetrics(),
       taskIds: [...this.running.keys()],
     };
+    // 只在至少完成过一次发现后上报，避免刚启动时用空清单把 Hub 已有的自动项清掉。
+    if (Array.isArray(this.webServices)) payload.webServices = this.webServices;
     const res = await this.client.heartbeat(payload);
     const body = (res.json && typeof res.json === 'object' && res.json) || {};
     this.stats.heartbeats += 1;
@@ -608,6 +615,48 @@ class Agent {
       }
     })().catch((err) => {
       if (!this.stopped) this.log.error(`心跳循环异常退出：${err && err.message}`);
+    });
+  }
+
+  /**
+   * 网页服务自动发现循环：扫描本机监听的 HTTP 端口，把结果交给心跳上报。
+   * 仅 Windows 母机启用；SUPER_BUTLER_WEB_SERVICES=0 可关闭，
+   * SUPER_BUTLER_WEB_SERVICES_MS 调整间隔（默认 60s，最小 15s）。
+   */
+  _startWebServiceLoop() {
+    if (process.platform !== 'win32') return;
+    // 只有本机就是 Windows 工作机时才扫描：phone-mika 桥接代理虽然跑在 Windows 上，
+    // 但它代表的是手机设备，不能把电脑上的网页服务申报成手机的。
+    const devicePlatform = this.manifest && this.manifest.platform;
+    if (devicePlatform && devicePlatform !== 'windows') return;
+    if (String(process.env.SUPER_BUTLER_WEB_SERVICES || '').trim() === '0') return;
+    const intervalMs = clampInt(
+      Number(process.env.SUPER_BUTLER_WEB_SERVICES_MS),
+      60000,
+      15000,
+      600000,
+    );
+    this.webServiceLoopPromise = (async () => {
+      while (!this.stopped) {
+        try {
+          const services = await discoverWebServices();
+          if (!this.stopped) {
+            this.webServices = services;
+            const sig = services.map((service) => `${service.port}:${service.name}`).join('|');
+            if (sig !== this._webServicesSig) {
+              this._webServicesSig = sig;
+              if (services.length) {
+                this.log.info(`本机网页服务 ${services.length} 个：${services.map((s) => `${s.name}(:${s.port})`).join('、')}`);
+              }
+            }
+          }
+        } catch (err) {
+          this.log.warn(`网页服务自动发现失败：${err && err.message ? err.message : err}`);
+        }
+        await this._sleep(intervalMs);
+      }
+    })().catch((err) => {
+      if (!this.stopped) this.log.error(`网页服务发现循环异常退出：${err && err.message}`);
     });
   }
 
@@ -1212,6 +1261,7 @@ class Agent {
       }
     }
     this._startHeartbeatLoop();
+    this._startWebServiceLoop();
     this._startPollLoop();
     this._startQueueKeepalive();
     this.log.info(
@@ -1275,7 +1325,7 @@ class Agent {
       record.controller.abort('cancelled');
     }
 
-    const waiters = [this.heartbeatLoopPromise, this.pollLoopPromise, ...[...this.executions]].filter(Boolean);
+    const waiters = [this.heartbeatLoopPromise, this.webServiceLoopPromise, this.pollLoopPromise, ...[...this.executions]].filter(Boolean);
     await Promise.race([Promise.allSettled(waiters), this._wait(Math.max(50, this.stopTimeoutMs))]);
 
     if (unregister && this.client && this._currentDeviceId()) {

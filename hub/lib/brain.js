@@ -14,6 +14,7 @@
 const protocol = require('../../shared/protocol.js');
 const util = require('./util');
 const { MAX_SKILL_CHARS, MAX_SOUL_CHARS } = require('./soul');
+const { buildBrainReviewNotesLines } = require('./review-notes');
 
 const BRAIN_MODES = ['auto', 'suggest'];
 const BRAIN_ACTIONS = [
@@ -566,6 +567,7 @@ function buildBrainPrompt(snapshot, options = {}) {
     '队列健康：如果「任务」里有排队超过 2 小时的任务，本轮不要 create_task；先 update_task 补 requirements（deviceId/skills/project）或 retry_task 重派，实在推进不了才考虑取消。',
     '排队中的计划子任务若「依赖」里的前置任务未完成，不要对它 retry（会一直等待）；应先推进前置任务，或选择 none 观察。',
     '六步要求：assessment 六项都要认真填，即使没有变化也要写清结论；ownerAsk 只在确实需要主人做决策/授权/偏好选择/确认方向时填写，否则留空；myMove 要与 actions 一致。',
+    '有未处理批注（下面「老板的批注」段）时必须给出对应调整：写进 assessment.improvement 与 myMove；能落地就 create_task / resume_thread，把调整点写清楚，不要无视主人的修正。',
     'ownerAsk 禁止询问机器可查的事实：文件/目录/脚本/简历的路径、文件是否存在、版本号、密码、设备在线状态、任务 id 等。任务因路径缺失或路径不对而失败时，先看下面的「路径核查」：有候选路径就把候选路径写进自包含的 create_task（指定有文件能力的设备）去处理；确认不存在就创建定位/重规划任务，不要问主人。',
     '输出要精简：assessment 每项尽量 ≤120 字，summary ≤120 字，动作 instruction ≤400 字；避免 JSON 过长被输出上限截断而导致整轮作废。',
     'ownerAsk 带 options 时：2–4 个互斥选项，label ≤20 字且指向明确动作；每个选项必须给 detail：具体做什么、大概多久/什么代价、成功与失败分别会怎样（≤100 字，用人话写，主人要能只看这几行就做决定）；detail 里不要写任务 id、文件路径这类机器细节，也不要写「其他」「你自己决定」。ownerAsk.text 也要自带背景（发生了什么、为什么需要主人拍板），让主人不用翻历史就能判断。同一问题若已在「最近决策」的「当轮提问」里出现过，不要重复问。',
@@ -629,6 +631,10 @@ function buildBrainPrompt(snapshot, options = {}) {
       }
     }
   });
+
+  // 老板的批注：主人对管家判断的修正，放在目标之后、任务之前，提示模型优先响应。
+  const reviewNoteLines = buildBrainReviewNotesLines(util.arr(snap.reviewNotes));
+  if (reviewNoteLines.length) lines.push(...reviewNoteLines);
 
   const tasks = util.arr(snap.tasks);
   lines.push(`\n## 任务（${tasks.length} 条：进行中 / 排队 / 失败 / 等待回答 + 最近完成）`);
