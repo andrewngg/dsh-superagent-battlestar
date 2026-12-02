@@ -13,7 +13,7 @@
 - 接入/配置/发任务： [MIKA-PHONE.md](MIKA-PHONE.md)
 
 实测环境（2026-11-18）：Windows 11 + Windows PowerShell 5.1 / pwsh 7，adb 37.0.1，Node v24.4.0，
-Python 3.14.6，手机（OPPO / ColorOS / Android 12 一类的国内 ROM），Mika APK `server_version=0.1.37`。
+Python 3.14.6，手机（Android 12 实机，ColorOS 系 ROM），Mika APK `server_version=0.1.37`。
 
 ---
 
@@ -427,7 +427,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\restore-mika-p
 
 ## 13. 验证记录
 
-2026-11-18 在本机真机（OPPO / ColorOS / Android 12）逐项验过：
+2026-11-18 在本机真机（Android 12、ColorOS 系 ROM）逐项验过：
 
 - `node scripts/mika-phone-recovery.js --check`：健康时 8/8 `[ OK ]`、exit 0；人为制造故障时正确报 `[FAIL]`、exit 2
 - 杀助手 → `--repair` 自动拉起（`helper-launch-1` → `helper-start-1` → `helper-verify` pid=5298）
