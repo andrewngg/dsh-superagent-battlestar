@@ -12,7 +12,7 @@ const source = fs.readFileSync(clientFile, 'utf8')
 // 测试内把内部组件暴露出来，做一次无 DOM 的渲染冒烟测试。
 const annotated = source.replace(
   '    return {\n      inject:',
-  '    globalThis.__dshClientInternals = { DeviceCard, ConsoleTab, GuideTab, MindTab, Panel, SettingsTab }\n    return {\n      inject:',
+  '    globalThis.__dshClientInternals = { DeviceCard, ConsoleTab, GuideTab, MindTab, Panel, SettingsTab, pluginTranslate }\n    return {\n      inject:',
 )
 
 function flatten(children, out = []) {
@@ -267,6 +267,37 @@ test('SettingsTab warns that keys fall back to the local file when credentials a
     ...props, credentials: { available: true, storage: 'harness' },
   }))
   assert.doesNotMatch(harness, /credentialsFallback/, 'no warning while the credentials service is available')
+})
+
+test('SettingsTab offers a panel-only language switch with an English option', () => {
+  const { React, render, collect, internals } = loadInternals()
+  const applied = []
+  const tree = React.createElement(internals.SettingsTab, {
+    settings: {}, secrets: [], status: { hub: { running: true, joinCode: 'join_x' } },
+    t, onSave: async () => null, busy: false, message: '',
+    language: 'auto', onLanguageChange: (value) => applied.push(value),
+  })
+  const html = render(tree)
+  assert.match(html, /uiLanguage/, 'the language card is labelled')
+  assert.match(html, /uiLanguageHint/, 'the language card explains the panel-only scope')
+  const selects = collect(tree, (node) => node.type === 'select')
+  assert.equal(selects.length, 1, 'settings tab renders exactly one language select')
+  assert.equal(selects[0].props.value, 'auto', 'the default follows the DSH language')
+  const options = collect(selects[0], (node) => node.type === 'option')
+  assert.deepEqual(options.map((node) => node.props.value), ['auto', 'zh', 'en'])
+  assert.equal(options[1].props.children, '中文')
+  assert.equal(options[2].props.children, 'English')
+  selects[0].props.onChange({ target: { value: 'en' } })
+  assert.deepEqual(applied, ['en'], 'picking English updates the plugin language immediately')
+})
+
+test('pluginTranslate prefers the chosen plugin dictionary and falls back to the DSH translator', () => {
+  const { internals } = loadInternals()
+  const dshT = (key) => `dsh:${key}`
+  assert.equal(internals.pluginTranslate('en', dshT, 'uiLanguage'), 'Interface language')
+  assert.equal(internals.pluginTranslate('zh', dshT, 'uiLanguage'), '界面语言')
+  assert.equal(internals.pluginTranslate('auto', dshT, 'uiLanguage'), 'dsh:uiLanguage', 'auto follows DSH')
+  assert.equal(internals.pluginTranslate('en', dshT, 'notARealKey'), 'dsh:notARealKey', 'missing keys fall back')
 })
 
 test('ConsoleTab reports the stopped hub and still exposes the browser console link', () => {

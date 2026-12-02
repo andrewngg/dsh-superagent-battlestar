@@ -123,6 +123,9 @@ window.__ModuleLoader__.load({
       mindUpdatedAt: '最后更新', mindNeverUpdated: '尚未修改（使用默认内容）',
       mindLoadFailed: '加载心智失败',
       mindLoadNeedsRestart: '插件 Host 尚未加载心智接口（Host 代码不热更新，需完全重启 DSH 才会注册 /api/mind）。心智数据保存在 Hub，没有丢失；请完全退出并重新打开 DeepSeek Harness 后重试。',
+      uiLanguage: '界面语言',
+      uiLanguageHint: '只切换 BattleStar 插件面板的语言，不影响 DSH 其他界面；「跟随 DSH」使用 DSH 的全局界面语言。',
+      followDsh: '跟随 DSH',
     }
     const en = {
       panel: 'BattleStar', title: 'BattleStar', subtitle: 'Multi-device AI butler · console and keys',
@@ -233,6 +236,9 @@ window.__ModuleLoader__.load({
       mindUpdatedAt: 'Last updated', mindNeverUpdated: 'Not modified yet (using defaults)',
       mindLoadFailed: 'Failed to load mind',
       mindLoadNeedsRestart: 'The plugin host has not loaded the mind route yet (host code does not hot-reload; DSH must be fully restarted to register /api/mind). The mind data lives in the Hub and is not lost — quit DeepSeek Harness completely, reopen it, then retry.',
+      uiLanguage: 'Interface language',
+      uiLanguageHint: 'Switches the language of the BattleStar plugin panel only; the rest of DSH is unaffected. "Follow DSH" uses the DSH global interface language.',
+      followDsh: 'Follow DSH',
     }
 
     const COLORS = {
@@ -568,7 +574,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function SettingsTab({ settings, secrets, status, credentials, t, onSave, busy, message }) {
+    function SettingsTab({ settings, secrets, status, credentials, t, onSave, busy, message, language, onLanguageChange }) {
       const s = settings || {}
       const hub = status && status.hub ? status.hub : {}
       const [form, setForm] = useState({
@@ -639,7 +645,22 @@ window.__ModuleLoader__.load({
         }
       }
       const secretMap = Object.fromEntries((secrets || []).map((x) => [x.key, x]))
+      const languageValue = language || 'auto'
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16 } },
+        h('section', { style: card },
+          h('h3', { style: { fontSize: 14, margin: '0 0 6px' } }, t('uiLanguage')),
+          h('div', { style: { ...muted, marginBottom: 12, lineHeight: 1.6 } }, t('uiLanguageHint')),
+          h('select', {
+            'data-setting': 'language',
+            value: languageValue,
+            onChange: (e) => { if (typeof onLanguageChange === 'function') onLanguageChange(e.target.value) },
+            style: { ...inputStyle, maxWidth: 280, cursor: 'pointer' },
+          },
+            h('option', { value: 'auto' }, t('followDsh')),
+            h('option', { value: 'zh' }, '中文'),
+            h('option', { value: 'en' }, 'English'),
+          ),
+        ),
         h('section', { style: card },
           h('h3', { style: { fontSize: 14, margin: '0 0 12px' } }, t('hubSettings')),
           h('div', { style: { ...muted, marginBottom: 8 } }, t('devWorkspaceHint')),
@@ -843,8 +864,54 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // ---- 插件界面语言：只覆盖 BattleStar 面板，不改 DSH 全局语言 ----
+    // DSH 的全局语言由 Harness 的 locale 服务管理；这里给插件留一个独立选项，
+    // 便于只把插件面板切成英文/中文而不影响 DSH 其他界面。选择存在浏览器 localStorage。
+    const LANGUAGE_STORAGE_KEY = 'battlestar.language'
+    const LANGUAGE_IDS = ['zh', 'en']
+    const LANGUAGE_DICTS = { zh, en }
+
+    function readLanguagePreference() {
+      try {
+        const stored = window.localStorage ? window.localStorage.getItem(LANGUAGE_STORAGE_KEY) : null
+        return LANGUAGE_IDS.indexOf(stored) >= 0 ? stored : 'auto'
+      } catch {
+        return 'auto'
+      }
+    }
+
+    // 强制语言时用本插件词典；'auto' 或词典缺键时回落到 DSH 的翻译函数。
+    function pluginTranslate(language, fallback, key) {
+      const dict = LANGUAGE_DICTS[language]
+      if (dict && Object.prototype.hasOwnProperty.call(dict, key)) return dict[key]
+      return fallback(key)
+    }
+
+    function usePluginLanguage(ctx) {
+      const dshT = ctx.locale.bind(NS)
+      const [preference, setPreference] = useState(readLanguagePreference)
+      const [, bumpRevision] = useState(0)
+      // 'auto'（跟随 DSH）时，DSH 全局语言变化需要重新渲染；强制语言时这次订阅只是多发一次渲染。
+      useEffect(() => {
+        if (!ctx.locale || typeof ctx.locale.subscribe !== 'function') return undefined
+        return ctx.locale.subscribe(() => bumpRevision((value) => value + 1))
+      }, [ctx])
+      const t = useCallback((key) => pluginTranslate(preference, dshT, key), [preference, dshT])
+      const setLanguage = useCallback((next) => {
+        const value = LANGUAGE_IDS.indexOf(next) >= 0 ? next : 'auto'
+        setPreference(value)
+        try {
+          if (value === 'auto') window.localStorage.removeItem(LANGUAGE_STORAGE_KEY)
+          else window.localStorage.setItem(LANGUAGE_STORAGE_KEY, value)
+        } catch {
+          /* localStorage 不可用时仅在本次会话内生效 */
+        }
+      }, [])
+      return [t, preference, setLanguage]
+    }
+
     function Panel({ ctx }) {
-      const t = ctx.locale.bind(NS)
+      const [t, languagePreference, setLanguagePreference] = usePluginLanguage(ctx)
       const [tab, setTab] = useState('console')
       const [status, setStatus] = useState(null)
       const [snapshot, setSnapshot] = useState(null)
@@ -983,6 +1050,7 @@ window.__ModuleLoader__.load({
                     settings: settingsData && settingsData.settings, secrets: settingsData && settingsData.secrets,
                     credentials: settingsData && settingsData.credentials,
                     status, t, busy, message, onSave,
+                    language: languagePreference, onLanguageChange: setLanguagePreference,
                   }),
           ),
         ),

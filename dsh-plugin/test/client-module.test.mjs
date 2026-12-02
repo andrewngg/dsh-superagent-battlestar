@@ -87,9 +87,17 @@ test('module factory and apply register dictionaries, main panel and sidebar ent
   assert.equal(localeRegistrations.length, 1)
   assert.equal(localeRegistrations[0].namespace, 'superButler')
   const { zh, en } = localeRegistrations[0].dictionaries
-  for (const key of ['taskId', 'manualStatus', 'markCompleted', 'markFailed', 'statusUpdated', 'followUpHint', 'statusRouteNeedsRestart', 'overwriteHint', 'planStatusHint', 'inputRequired', 'dashboard', 'openConsole', 'openConsoleHint', 'recentTasks', 'guide', 'addPc', 'addPhoneWorker', 'phoneControl', 'guideTrouble', 'devTools', 'gitPush', 'gitPushing', 'gitPushOk', 'gitPushFailed', 'gitPushNeedsRestart', 'restartNeedsRestart', 'gitRepo', 'gitUpstream', 'gitNoUpstream', 'credentialsFallback', 'credentialsLocalBadge']) {
+  for (const key of ['taskId', 'manualStatus', 'markCompleted', 'markFailed', 'statusUpdated', 'followUpHint', 'statusRouteNeedsRestart', 'overwriteHint', 'planStatusHint', 'inputRequired', 'dashboard', 'openConsole', 'openConsoleHint', 'recentTasks', 'guide', 'addPc', 'addPhoneWorker', 'phoneControl', 'guideTrouble', 'devTools', 'gitPush', 'gitPushing', 'gitPushOk', 'gitPushFailed', 'gitPushNeedsRestart', 'restartNeedsRestart', 'gitRepo', 'gitUpstream', 'gitNoUpstream', 'credentialsFallback', 'credentialsLocalBadge', 'uiLanguage', 'uiLanguageHint', 'followDsh']) {
     assert.ok(zh[key], `zh dictionary is missing ${key}`)
     assert.ok(en[key], `en dictionary is missing ${key}`)
+  }
+  assert.deepEqual(
+    Object.keys(zh).sort(),
+    Object.keys(en).sort(),
+    'zh and en dictionaries must expose the same keys so the panel can switch languages',
+  )
+  for (const [key, value] of Object.entries(en)) {
+    assert.doesNotMatch(String(value), /[\u3400-\u9fff]/, `en dictionary value for ${key} must be English`)
   }
 
   const main = slotRegistrations.find((item) => item.options.name === 'main')

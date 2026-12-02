@@ -9,6 +9,19 @@ the Harness credential service.
 - Client: sidebar icon + full page with live device/task status, command composer and a settings form.
 - Install: `plugin_manager` → `install_bundle` with this directory as target.
 
+## Interface language
+
+The **设置 (Settings)** tab starts with an **界面语言 / Interface language** switch that changes the
+BattleStar panel only:
+
+- **Follow DSH** (default) keeps following the Harness global language.
+- **中文** / **English** force the plugin's built-in dictionary.
+
+The choice applies immediately (no save button, no DSH restart) and is stored in the browser under
+`localStorage["battlestar.language"]` (`auto` = follow DSH). DSH's own interface language is never modified —
+pick it in DSH *Settings → General → Language* if the whole app should switch. Missing keys fall back to the
+DSH translation, and both dictionaries are kept key-for-key in sync (enforced by the client tests).
+
 ## Task console
 
 Click a task title, its ▸ arrow, or the **详情** button to expand the detail panel. The collapsed row and the
