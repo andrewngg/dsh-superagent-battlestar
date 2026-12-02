@@ -16,7 +16,7 @@ function makeDevices() {
     },
     {
       id: 'dev_mika',
-      name: '手机工作机 · OPPO PDCM00',
+      name: '手机工作机 · Phone X',
       nickname: 'Mika手机',
       platform: 'android',
       tags: ['手机', 'Mika', '随身'],

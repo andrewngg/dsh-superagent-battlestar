@@ -141,7 +141,7 @@ test('计划执行：Mika 单并发时并行子任务排队，前一个结束后
   const device = await registerDevice(
     env,
     makeManifest({
-      name: '手机工作机 · OPPO',
+      name: '手机工作机 · Phone X',
       platform: 'android',
       tags: ['手机', 'Mika'],
       limits: { maxConcurrentTasks: 1 },
