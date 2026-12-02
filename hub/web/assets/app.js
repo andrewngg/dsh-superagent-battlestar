@@ -311,6 +311,10 @@
    * 声明放在模块顶部，避免早期异步回调里访问到 TDZ。
    */
   let deviceNicknameDraft = null;
+  /** 设备网页服务草稿：和昵称一样，防止快照轮询重建抽屉时把未保存的地址覆盖掉。 */
+  let deviceServicesDraft = null;
+  /** 设备抽屉各模块的展开状态：默认全部收起，用户点开过的模块在本次会话里保持展开。 */
+  const deviceSectionsOpen = new Map();
   let taskRecoveryBusy = false;
   /** 上一次渲染设备抽屉时设备数据的指纹：没变化就不重建，避免无谓闪动。 */
   let deviceDrawerSig = '';
@@ -376,6 +380,14 @@
     reviewCache: null,
     reviewCacheSig: '',
     reviewBusy: false,
+    /* 老板批注：对某个目标/要点的评价，保存后进入自主大脑的上下文 */
+    reviewNotes: [],
+    reviewNotesLoaded: false,
+    reviewNotesLoading: false,
+    reviewNotesSupported: false,
+    reviewNoteDraft: { text: '', blockKind: null, blockLabel: null },
+    reviewNoteBusy: '',
+    reviewNoteEditingId: '',
     taskFilter: 'active', // 默认筛选「进行中」
     tasksCollapsed: true,
     selectedSkills: new Set(),
@@ -395,7 +407,7 @@
     poll: { timer: 0, inFlight: false },
     snapshotTimer: 0,
     relTimer: 0,
-    sigs: { stats: '', devices: '', tasks: '', composer: '', activity: '', settings: '', goals: '', reminders: '', attention: '', policy: '', nightly: '', review: '' },
+    sigs: { stats: '', devices: '', tasks: '', composer: '', activity: '', settings: '', goals: '', reminders: '', attention: '', policy: '', nightly: '', review: '', reviewNotes: '' },
     records: { items: [], total: 0, recordDir: '', q: '', status: '', loading: false, error: '', detail: null },
   };
   const taskNotifyState = new Map();
@@ -861,6 +873,7 @@
       'task.created', 'task.updated', 'task.completed', 'task.failed', 'task.deleted',
       'goal.created', 'goal.updated', 'goal.deleted', 'goal.approval',
       'nightly.review.updated', 'brain.updated', 'journal.updated', 'brainstorm.updated',
+      'review.note.created', 'review.note.updated', 'review.note.deleted',
       'log', 'ping',
     ];
     for (const name of named) {
@@ -969,6 +982,7 @@
     if (name.startsWith('goal.')) return onGoalEvent(name, payload);
     if (name.startsWith('reminder.')) return onReminderEvent(name, payload);
     if (name === 'nightly.review.updated') return onNightlyReviewUpdated(payload.review);
+    if (name.startsWith('review.note.')) return onReviewNoteEvent(name, payload);
     if (name === 'brain.updated') return onBrainUpdated(payload);
     if (name === 'attention.updated') return onAttentionUpdated(payload);
     if (name === 'policy.updated') return onPolicyUpdated(payload);
@@ -1047,6 +1061,11 @@
     if (data.nightlyReview && typeof data.nightlyReview === 'object') {
       state.nightlyReview = data.nightlyReview;
       state.nightlyReviewLoaded = true;
+    }
+    if (Array.isArray(data.reviewNotes)) {
+      mergeReviewNotes(data.reviewNotes);
+      state.reviewNotesSupported = true;
+      state.reviewNotesLoaded = true;
     }
     if (!state.health || !state.health.version) {
       state.health = {
@@ -2412,6 +2431,21 @@
     return state.tasks.filter((task) => isRootTask(task) && isTrashed(task));
   }
 
+  /**
+   * 失败筛选视图涉及的根任务：自身、同线程或直接子任务中存在失败/超时/取消。
+   * 用于「一键清空失败任务」，避免计划任务只有子任务失败时入口消失。
+   */
+  function failedRootTasks() {
+    const roots = state.tasks.filter((task) => isRootTask(task) && !isTrashed(task) && !task.archived);
+    return roots.filter((root) => state.tasks.some((task) => {
+      if (isTrashed(task)) return false;
+      const related = task.id === root.id
+        || task.parentTaskId === root.id
+        || Boolean(root.threadId && task.threadId === root.threadId);
+      return related && RETRYABLE_STATUS.has(normStatus(task.status));
+    }));
+  }
+
   function filteredTasks() {
     const filter = state.taskFilter;
     const roots = state.tasks.filter((task) => !task.parentTaskId && !task.replyToTaskId);
@@ -2968,6 +3002,12 @@
   function renderRecoveryHint() {
     const host = $('#task-recovery-hint');
     if (!host) return;
+    const clearBtn = $('#tasks-clear-failed');
+    if (clearBtn) {
+      const clearable = state.taskFilter === 'failed' ? failedRootTasks() : [];
+      clearBtn.hidden = !clearable.length;
+      clearBtn.textContent = clearable.length ? `清空失败任务（${clearable.length}）` : '清空失败任务';
+    }
     const failedRoots = state.tasks.filter(
       (item) => isRootTask(item) && !isTrashed(item) && !item.archived && RETRYABLE_STATUS.has(normStatus(item.status)),
     );
@@ -2979,13 +3019,9 @@
       return;
     }
     if (inFailedView) {
-      const trashAll = el('button', { type: 'button', className: 'btn btn-ghost btn-sm trash-bulk-btn' },
-        icon('trash'), el('span', { text: tr('trash.bulkTrash') }));
-      trashAll.addEventListener('click', () => void trashAllFailedTasks());
       host.replaceChildren(
         icon('alert'),
-        el('span', { className: 'recovery-hint-text', text: `${failedRoots.length} 个失败任务` }),
-        trashAll,
+        el('span', { className: 'recovery-hint-text', text: `${failedRoots.length} 个失败任务待清理，可用右上角「清空失败任务」一键移入垃圾桶。` }),
       );
       return;
     }
@@ -3005,6 +3041,7 @@
 
   function renderTasks() {
     const list = $('#task-list');
+    list.classList.toggle('is-expanded', state.taskFilter === 'failed');
     const tasks = filteredTasks();
     const sig = JSON.stringify({
       filter: state.taskFilter,
@@ -3343,7 +3380,7 @@
     const status = str(review.status);
     const summary = str(review.summary);
     const model = summary ? reviewPagesModel() : null;
-    const sig = [status, str(review.date), summary, state.nightlyReviewBusy ? '1' : '0'].join('|');
+    const sig = [status, str(review.date), summary, state.nightlyReviewBusy ? '1' : '0', openReviewNotesCount()].join('|');
     if (sig === state.sigs.nightly && box.childElementCount) return;
     state.sigs.nightly = sig;
     const head = el('div', { className: 'nightly-head' },
@@ -3369,6 +3406,7 @@
     const body = el('div', { className: 'nightly-body' });
     if (summary) {
       body.appendChild(el('p', { className: 'nightly-preview', text: nightlyPreviewText(model) }));
+      const openNotes = openReviewNotesCount();
       body.appendChild(el('div', { className: 'nightly-cta-row' },
         el('button', {
           type: 'button',
@@ -3381,6 +3419,13 @@
         el('span', { className: 'nightly-open-count', text: `${reviewPagesList().length || 1} 页` }),
         ),
       ));
+      if (openNotes) {
+        body.appendChild(el('p', {
+          className: 'nightly-notes-hint',
+          text: `你有 ${openNotes} 条批注待处理，大脑会按它们调整。`,
+          onclick: () => openReviewPage(),
+        }));
+      }
     } else if (status === 'queued' || status === 'assigned' || status === 'running' || status === 'waiting') {
       body.appendChild(el('p', { className: 'nightly-empty', text: '正在生成今晚的总结，完成后会自动出现在这里。' }));
     } else {
@@ -3416,6 +3461,7 @@
     const node = $('#review-page');
     if (node) node.focus({ preventScroll: true });
     ensureGoalsLoaded();
+    void loadReviewNotes({ silent: true });
   }
 
   function closeReviewPage() {
@@ -3448,6 +3494,10 @@
     if (!pages.some((page) => page.key === pageKey)) return;
     state.reviewPageKey = pageKey;
     reviewRememberPage(pageKey);
+    // 换页后「针对某要点」的评价目标失效，避免把评价挂到别的页上
+    state.reviewNoteDraft = { ...(state.reviewNoteDraft || {}), blockKind: null, blockLabel: null };
+    state.reviewNoteEditingId = '';
+    state.sigs.reviewNotes = '';
     renderReviewPage({ resetScroll: true });
   }
 
@@ -3516,7 +3566,22 @@
     }
     for (const block of page.blocks) {
       const section = el('section', { className: 'review-block', dataset: { kind: str(block.kind) } });
-      if (block.label) section.appendChild(el('h4', { className: 'review-block-title', text: block.label }));
+      if (block.label) {
+        const headWrap = el('div', { className: 'review-block-head' },
+          el('h4', { className: 'review-block-title', text: block.label }),
+        );
+        headWrap.appendChild(el('button', {
+          type: 'button',
+          className: 'btn btn-ghost btn-sm review-block-eval',
+          dataset: {
+            noteAction: 'eval',
+            blockKind: str(block.kind),
+            blockLabel: str(block.label),
+          },
+          attrs: { title: '针对这一节写批注' },
+        }, icon('edit'), el('span', { text: '评价' })));
+        section.appendChild(headWrap);
+      }
       const md = el('div', { className: 'record-markdown review-markdown' });
       md.innerHTML = renderMarkdownHtml(block.markdown || '');
       section.appendChild(md);
@@ -3605,15 +3670,31 @@
     const prevScroll = body.scrollTop;
     body.replaceChildren();
     if (!pages.length) body.appendChild(reviewEmptyNode(review));
-    else if (page) body.appendChild(reviewPageNode(page));
+    else if (page) {
+      body.appendChild(reviewPageNode(page));
+      body.appendChild(el('div', { id: 'review-notes-slot', className: 'review-notes-slot' }));
+    }
     body.scrollTop = resetScroll ? 0 : prevScroll;
+    state.sigs.reviewNotes = '';
+    if (page) renderReviewNotesForPage();
   }
 
   function bindReviewPageEvents() {
     const root = $('#review-page-root');
     if (root) {
       root.addEventListener('click', (event) => {
-        if (event.target.closest('[data-review-close]')) closeReviewPage();
+        if (event.target.closest('[data-review-close]')) {
+          closeReviewPage();
+          return;
+        }
+        const noteBtn = event.target.closest('[data-note-action]');
+        if (noteBtn) {
+          handleReviewNoteAction(
+            str(noteBtn.dataset && noteBtn.dataset.noteAction),
+            str(noteBtn.dataset && noteBtn.dataset.noteId),
+            noteBtn.dataset,
+          );
+        }
       });
     }
     const on = (selector, handler) => {
@@ -3627,6 +3708,434 @@
     on('#review-page-run', () => void runNightlyReview());
   }
 
+
+  /* ---------- 老板批注：复盘页评价 → 自主大脑 ---------- */
+
+  /** 合并批注列表：已有全文时别被快照里的截断版覆盖。 */
+  function mergeReviewNotes(list) {
+    const byId = new Map();
+    for (const note of state.reviewNotes) {
+      if (note && note.id) byId.set(note.id, note);
+    }
+    let changed = false;
+    for (const item of arr(list)) {
+      if (!item || !item.id) continue;
+      const prev = byId.get(item.id);
+      if (
+        prev
+        && prev.truncated === false
+        && item.truncated === true
+        && str(prev.updatedAt) === str(item.updatedAt)
+      ) {
+        continue;
+      }
+      const merged = { ...(prev || {}), ...item };
+      if (
+        !prev
+        || str(prev.status) !== str(merged.status)
+        || str(prev.text) !== str(merged.text)
+        || str(prev.updatedAt) !== str(merged.updatedAt)
+      ) {
+        changed = true;
+      }
+      byId.set(item.id, merged);
+    }
+    if (!changed) return;
+    state.reviewNotes = [...byId.values()].sort((a, b) => (parseIso(b.createdAt) || 0) - (parseIso(a.createdAt) || 0));
+    state.sigs.reviewNotes = '';
+    state.sigs.nightly = '';
+  }
+
+  function onReviewNoteEvent(name, payload) {
+    const note = payload && payload.note;
+    if (name === 'review.note.deleted') {
+      const noteId = str(payload && payload.noteId);
+      if (noteId) {
+        state.reviewNotes = state.reviewNotes.filter((item) => item && item.id !== noteId);
+        state.sigs.reviewNotes = '';
+        state.sigs.nightly = '';
+      }
+    } else if (note && note.id) {
+      mergeReviewNotes([note]);
+    }
+    renderReviewNotesForPage();
+    renderNightlyReview();
+  }
+
+  /** 拉全量批注（快照里的 text 会截断，编辑/展开要用全文）。 */
+  async function loadReviewNotes({ silent = true } = {}) {
+    if (!state.connected || state.reviewNotesLoading) return;
+    state.reviewNotesLoading = true;
+    try {
+      const res = await api('/api/review-notes', { timeout: 12000 });
+      state.reviewNotes = arr(res && res.notes).filter((note) => note && note.id);
+      state.reviewNotesLoaded = true;
+      state.reviewNotesSupported = true;
+      state.sigs.reviewNotes = '';
+      state.sigs.nightly = '';
+      renderReviewNotesForPage();
+      renderNightlyReview();
+    } catch (err) {
+      if (err.status === 401) {
+        handleAuthLost(err.message);
+        return;
+      }
+      if (err.status === 404) {
+        // 老版本 Hub 还没有批注接口：安静降级
+        state.reviewNotesSupported = false;
+        return;
+      }
+      if (!silent) toast(err.message || '加载批注失败', 'error');
+    } finally {
+      state.reviewNotesLoading = false;
+    }
+  }
+
+  function reviewNotesForPage(page) {
+    if (!page) return [];
+    const scope = page.kind === 'goal' ? 'goal' : 'overview';
+    return state.reviewNotes.filter((note) => {
+      if (!note || !note.id) return false;
+      if (str(note.scope) !== scope) return false;
+      if (scope === 'goal') return str(note.goalId) === str(page.goalId);
+      return true;
+    });
+  }
+
+  function openReviewNotesCount() {
+    return state.reviewNotes.filter((note) => note && note.status === 'open').length;
+  }
+
+  function reviewNoteTargetText(note) {
+    const parts = [];
+    if (note.goalName) parts.push(note.goalName);
+    else if (note.scope === 'goal' && note.goalId) parts.push(goalDisplayName(goalById(note.goalId) || { id: note.goalId }));
+    if (note.blockLabel) parts.push(shorten(note.blockLabel, 28));
+    return parts.join(' · ');
+  }
+
+  function reviewNoteNode(note) {
+    const editing = state.reviewNoteEditingId && state.reviewNoteEditingId === note.id;
+    const open = str(note.status) !== 'handled';
+    const node = el('article', { className: 'review-note', dataset: { status: open ? 'open' : 'handled' } });
+    const head = el('header', { className: 'review-note-head' });
+    const target = reviewNoteTargetText(note);
+    head.appendChild(el('span', { className: 'review-note-target', text: target || (note.scope === 'goal' ? '目标批注' : '总览批注') }));
+    head.appendChild(el('span', { className: 'review-note-time', text: fmtDateTime(note.createdAt) }));
+    head.appendChild(el('span', { className: 'review-note-flag', text: open ? '待处理' : '已处理' }));
+    node.appendChild(head);
+    if (editing) {
+      const input = el('textarea', { className: 'review-note-input review-note-edit', attrs: { rows: '3', maxlength: '2000' } });
+      input.value = str(note.text);
+      node.appendChild(input);
+      node.appendChild(el('footer', { className: 'review-note-actions' },
+        el('button', {
+          type: 'button',
+          className: 'btn btn-primary btn-sm',
+          dataset: { noteAction: 'save-edit', noteId: note.id },
+          text: '保存',
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-ghost btn-sm',
+          dataset: { noteAction: 'cancel-edit', noteId: note.id },
+          text: '取消',
+        }),
+      ));
+      return node;
+    }
+    node.appendChild(el('p', { className: 'review-note-text', text: str(note.text) }));
+    node.appendChild(el('footer', { className: 'review-note-actions' },
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        dataset: { noteAction: open ? 'handle' : 'reopen', noteId: note.id },
+        text: open ? '标为已处理' : '重新打开',
+      }),
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        dataset: { noteAction: 'edit', noteId: note.id },
+        text: '编辑',
+      }),
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm review-note-delete',
+        dataset: { noteAction: 'delete', noteId: note.id },
+        text: '删除',
+      }),
+    ));
+    return node;
+  }
+
+  function renderReviewNotesForPage({ force = false } = {}) {
+    if (!state.reviewOpen) return;
+    const slot = $('#review-notes-slot');
+    if (!slot) return;
+    const page = reviewCurrentPage();
+    if (!page) {
+      slot.replaceChildren();
+      return;
+    }
+    const notes = reviewNotesForPage(page);
+    const draft = state.reviewNoteDraft || { text: '', blockKind: null, blockLabel: null };
+    // 正在输入时不重建，避免 SSE 把光标和草稿冲掉（显式操作除外）
+    const active = document.activeElement;
+    if (!force && active && active.classList && active.classList.contains('review-note-input')) return;
+    const listSig = notes
+      .map((note) => [note.id, note.status, note.updatedAt, str(note.text).length].join(':'))
+      .join(',');
+    const sig = [page.key, str(draft.blockKind), str(draft.blockLabel), listSig, state.reviewNoteBusy, state.reviewNoteEditingId].join('|');
+    if (sig === state.sigs.reviewNotes && slot.childElementCount) return;
+    state.sigs.reviewNotes = sig;
+
+    const panel = el('section', { className: 'review-notes', dataset: { scope: page.kind === 'goal' ? 'goal' : 'overview' } });
+    const openCount = notes.filter((note) => note && note.status === 'open').length;
+    const head = el('header', { className: 'review-notes-head' },
+      el('h4', { className: 'review-notes-title' }, icon('edit'), el('span', { text: '老板批注' })),
+      el('span', {
+        className: 'review-notes-sub',
+        text: notes.length
+          ? `${notes.length} 条${openCount ? `，${openCount} 条待处理` : '，都已处理'}`
+          : '还没有批注',
+      }),
+    );
+    panel.appendChild(head);
+    if (notes.length) {
+      const list = el('div', { className: 'review-notes-list' });
+      for (const note of notes) list.appendChild(reviewNoteNode(note));
+      panel.appendChild(list);
+    }
+    const form = el('form', { className: 'review-note-form' });
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      void saveReviewNote();
+    });
+    const targetRow = el('div', { className: 'review-note-target-row' });
+    if (draft.blockKind && draft.blockLabel) {
+      targetRow.appendChild(el('span', { className: 'review-note-target-chip', text: `针对：${draft.blockLabel}` }));
+      targetRow.appendChild(el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        dataset: { noteAction: 'clear-target' },
+        text: '清除',
+      }));
+    } else {
+      targetRow.appendChild(el('span', {
+        className: 'review-note-target-hint',
+        text: page.kind === 'goal' ? '这条批注会挂在当前目标上' : '这条批注会挂在总览上',
+      }));
+    }
+    form.appendChild(targetRow);
+    const input = el('textarea', {
+      className: 'review-note-input',
+      attrs: {
+        rows: '3',
+        maxlength: '2000',
+        placeholder: page.kind === 'goal'
+          ? '对这个目标的评价、判断或修正（例如：别再巡检了，直接推进 0.2.0 的第一个功能）'
+          : '对这次复盘总览的评价，或某个瓶颈的判断',
+      },
+    });
+    input.value = str(draft.text);
+    input.addEventListener('input', () => {
+      state.reviewNoteDraft = { ...(state.reviewNoteDraft || {}), text: input.value };
+    });
+    input.addEventListener('keydown', (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        void saveReviewNote();
+      }
+    });
+    form.appendChild(input);
+    form.appendChild(el('div', { className: 'review-note-form-foot' },
+      el('span', {
+        className: 'review-note-hint',
+        text: '保存后会进入自主大脑的上下文，下一轮思考会按你的评价调整。',
+      }),
+      el('button', {
+        type: 'submit',
+        className: 'btn btn-primary btn-sm review-note-submit',
+        attrs: { disabled: state.reviewNoteBusy === 'save' ? 'disabled' : null },
+        text: state.reviewNoteBusy === 'save' ? '保存中…' : '保存批注',
+      }),
+    ));
+    panel.appendChild(form);
+    slot.replaceChildren(panel);
+  }
+
+  async function saveReviewNote() {
+    if (state.reviewNoteBusy) return;
+    const page = reviewCurrentPage();
+    if (!page) return;
+    const draft = state.reviewNoteDraft || {};
+    const text = str(draft.text).trim();
+    if (!text) {
+      toast('先写点内容再保存', 'warn');
+      return;
+    }
+    state.reviewNoteBusy = 'save';
+    state.sigs.reviewNotes = '';
+    renderReviewNotesForPage({ force: true });
+    let saved = false;
+    try {
+      const res = await api('/api/review-notes', {
+        method: 'POST',
+        timeout: 15000,
+        body: {
+          scope: page.kind === 'goal' ? 'goal' : 'overview',
+          goalId: page.kind === 'goal' ? page.goalId : null,
+          blockKind: draft.blockKind || null,
+          blockLabel: draft.blockLabel || null,
+          reviewDate: str(state.nightlyReview && state.nightlyReview.date) || null,
+          text,
+        },
+      });
+      if (res && res.note) mergeReviewNotes([res.note]);
+      state.reviewNoteDraft = { text: '', blockKind: null, blockLabel: null };
+      state.reviewNotesLoaded = true;
+      state.sigs.reviewNotes = '';
+      saved = true;
+      toast('批注已保存，下一轮思考会带上它', 'success');
+    } catch (err) {
+      if (err.status === 401) {
+        handleAuthLost(err.message);
+        return;
+      }
+      if (err.status === 404) toast('当前 Hub 版本还不支持批注，请升级后重启 Hub', 'warn');
+      else toast(err.message || '保存批注失败', 'error');
+    } finally {
+      state.reviewNoteBusy = '';
+      state.sigs.reviewNotes = '';
+      renderReviewNotesForPage({ force: true });
+      const input = $('.review-note-form .review-note-input');
+      if (saved && input) input.focus({ preventScroll: true });
+    }
+  }
+
+  async function patchReviewNote(noteId, patch) {
+    if (!noteId || state.reviewNoteBusy) return;
+    state.reviewNoteBusy = noteId;
+    state.sigs.reviewNotes = '';
+    renderReviewNotesForPage();
+    try {
+      const res = await api(`/api/review-notes/${encodeURIComponent(noteId)}`, {
+        method: 'PATCH',
+        timeout: 15000,
+        body: patch,
+      });
+      if (res && res.note) mergeReviewNotes([res.note]);
+      state.reviewNoteEditingId = '';
+      toast(str(patch.status) === 'handled' ? '已标为已处理' : '批注已更新', 'success');
+    } catch (err) {
+      if (err.status === 401) {
+        handleAuthLost(err.message);
+        return;
+      }
+      toast(err.message || '更新批注失败', 'error');
+    } finally {
+      state.reviewNoteBusy = '';
+      state.sigs.reviewNotes = '';
+      renderReviewNotesForPage({ force: true });
+    }
+  }
+
+  async function deleteReviewNote(noteId) {
+    if (!noteId || state.reviewNoteBusy) return;
+    const ok = await confirmDialog({
+      title: '删除批注',
+      message: '删除后这条评价不会再生效，大脑也不会再看到它。',
+      okText: '删除',
+      danger: true,
+    });
+    if (!ok) return;
+    state.reviewNoteBusy = noteId;
+    state.sigs.reviewNotes = '';
+    renderReviewNotesForPage();
+    try {
+      await api(`/api/review-notes/${encodeURIComponent(noteId)}`, { method: 'DELETE', timeout: 15000 });
+      state.reviewNotes = state.reviewNotes.filter((item) => !item || item.id !== noteId);
+      toast('批注已删除', 'success');
+    } catch (err) {
+      if (err.status === 401) {
+        handleAuthLost(err.message);
+        return;
+      }
+      toast(err.message || '删除批注失败', 'error');
+    } finally {
+      state.reviewNoteBusy = '';
+      state.sigs.reviewNotes = '';
+      renderReviewNotesForPage({ force: true });
+    }
+  }
+
+  function handleReviewNoteAction(action, noteId, dataset) {
+    if (!action) return;
+    if (action === 'handle') {
+      void patchReviewNote(noteId, { status: 'handled' });
+      return;
+    }
+    if (action === 'reopen') {
+      void patchReviewNote(noteId, { status: 'open' });
+      return;
+    }
+    if (action === 'delete') {
+      void deleteReviewNote(noteId);
+      return;
+    }
+    if (action === 'edit') {
+      state.reviewNoteEditingId = noteId;
+      state.sigs.reviewNotes = '';
+      renderReviewNotesForPage();
+      const editor = $('.review-note-edit');
+      if (editor) editor.focus({ preventScroll: true });
+      return;
+    }
+    if (action === 'cancel-edit') {
+      state.reviewNoteEditingId = '';
+      state.sigs.reviewNotes = '';
+      renderReviewNotesForPage();
+      return;
+    }
+    if (action === 'save-edit') {
+      const note = state.reviewNotes.find((item) => item && item.id === noteId);
+      const editor = $('.review-note-edit');
+      const text = str(editor && editor.value).trim();
+      if (!text) {
+        toast('批注内容不能为空', 'warn');
+        return;
+      }
+      if (note && note.truncated && str(note.text) === text) {
+        toast('这是截断显示的内容，请先把加载全文完成再编辑', 'warn');
+        return;
+      }
+      void patchReviewNote(noteId, { text });
+      return;
+    }
+    if (action === 'clear-target') {
+      state.reviewNoteDraft = { ...(state.reviewNoteDraft || {}), blockKind: null, blockLabel: null };
+      state.sigs.reviewNotes = '';
+      renderReviewNotesForPage();
+      return;
+    }
+    if (action === 'eval') {
+      startReviewNoteDraft(dataset ? dataset.blockKind : '', dataset ? dataset.blockLabel : '');
+    }
+  }
+
+  function startReviewNoteDraft(blockKind, blockLabel) {
+    state.reviewNoteDraft = {
+      ...(state.reviewNoteDraft || {}),
+      blockKind: str(blockKind) || null,
+      blockLabel: str(blockLabel) || null,
+    };
+    state.sigs.reviewNotes = '';
+    renderReviewNotesForPage();
+    const panel = $('.review-notes');
+    if (panel) panel.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    const input = $('.review-note-input');
+    if (input && !input.classList.contains('review-note-edit')) input.focus({ preventScroll: true });
+  }
 
   async function runNightlyReview() {
     if (state.nightlyReviewBusy) return;
@@ -8712,10 +9221,207 @@
     );
     body.appendChild(infoSection);
 
+    /* 网络与网页服务：显示来源 IP，并登记/打开设备上的各服务前端 */
+    const services = currentDeviceServices(device);
+    const autoServices = autoServicesOf(device);
+    const netHost = networkHostFor(device);
+    const ip = String(device.remoteAddress || '').trim();
+    const loopbackIp = ip === '127.0.0.1' || ip === '::1';
+    const netSection = el('section', { className: 'detail-section' },
+      el('div', { className: 'detail-section-head' },
+        el('h3', { text: '网络与网页服务' }),
+        el('span', { className: 'muted', style: { fontSize: '10.5px' }, text: '点地址即可在本机浏览器打开前端' }),
+      ),
+    );
+    netSection.appendChild(el('div', { className: 'detail-kv-grid' },
+      kv('设备 IP', ip || '尚未上报', true),
+      kv('访问方式', !ip ? '等待心跳上报' : (loopbackIp ? `与 Hub 同机，用 ${netHost} 访问` : `局域网内用 ${ip} 访问`)),
+    ));
+    if (!ip) {
+      netSection.appendChild(el('div', { className: 'detail-empty', text: '设备还没上报来源 IP：保持在线，下一次心跳后会自动记录。' }));
+    }
+    if (!services.length && !autoServices.length) {
+      netSection.appendChild(el('div', { className: 'detail-empty', text: '还没有发现网页服务。母机会自动申报本机运行的服务；也可以手动添加，例如 DSH Web 53032、ComfyUI 8188。' }));
+    }
+    if (autoServices.length) {
+      netSection.appendChild(el('div', { className: 'device-net-subtitle', text: '母机自动申报（只读）' }));
+      const autoList = el('div', { className: 'device-net-list' });
+      for (const service of autoServices) {
+        const url = serviceUrl(netHost, service);
+        autoList.appendChild(el('div', { className: 'device-net-row' },
+          el('div', { className: 'device-net-main' },
+            el('div', { className: 'device-net-title' },
+              el('span', { className: 'device-net-badge', text: '自动' }),
+              el('span', { text: service.name }),
+              el('span', { className: 'device-net-port', text: `:${service.port}` }),
+            ),
+            el('a', { className: 'device-net-link', attrs: { href: url, target: '_blank', rel: 'noopener noreferrer' }, text: url }),
+          ),
+          el('div', { className: 'device-net-actions' },
+            el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: '打开', onclick: () => window.open(url, '_blank', 'noopener') }),
+            el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: '复制', onclick: () => copyText(url, '服务地址已复制') }),
+          ),
+        ));
+      }
+      netSection.appendChild(autoList);
+    }
+    if (services.length) {
+      netSection.appendChild(el('div', { className: 'device-net-subtitle', text: '手动登记' }));
+      const list = el('div', { className: 'device-net-list' });
+      for (const service of services) {
+        const url = serviceUrl(netHost, service);
+        list.appendChild(el('div', { className: 'device-net-row' },
+          el('div', { className: 'device-net-main' },
+            el('div', { className: 'device-net-title' },
+              el('span', { text: service.name }),
+              el('span', { className: 'device-net-port', text: `:${service.port}` }),
+            ),
+            el('a', { className: 'device-net-link', attrs: { href: url, target: '_blank', rel: 'noopener noreferrer' }, text: url }),
+          ),
+          el('div', { className: 'device-net-actions' },
+            el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: '打开', onclick: () => window.open(url, '_blank', 'noopener') }),
+            el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: '复制', onclick: () => copyText(url, '服务地址已复制') }),
+            el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: '删除', onclick: () => removeDeviceService(device, service) }),
+          ),
+        ));
+      }
+      netSection.appendChild(list);
+    }
+    const serviceForm = el('div', { className: 'device-net-form' },
+      el('input', { type: 'text', className: 'device-net-input', dataset: { role: 'service-name' }, attrs: { 'aria-label': '服务名称', maxlength: '40', placeholder: '名称，如 DSH Web' } }),
+      el('input', { type: 'number', className: 'device-net-input device-net-num', dataset: { role: 'service-port' }, attrs: { 'aria-label': '端口', min: '1', max: '65535', placeholder: '端口 53032' } }),
+      el('input', { type: 'text', className: 'device-net-input device-net-path-input', dataset: { role: 'service-path' }, attrs: { 'aria-label': '路径', maxlength: '200', placeholder: '路径（可选）' } }),
+      el('select', { className: 'device-net-input device-net-scheme', dataset: { role: 'service-scheme' }, attrs: { 'aria-label': '协议' } },
+        el('option', { value: 'http', text: 'http' }),
+        el('option', { value: 'https', text: 'https' }),
+      ),
+      el('button', { type: 'button', className: 'btn btn-primary btn-sm', text: '添加', onclick: () => addDeviceService(device, serviceForm) }),
+    );
+    netSection.appendChild(serviceForm);
+    netSection.appendChild(el('div', { className: 'device-net-foot' },
+      el('span', { className: 'muted', style: { fontSize: '10.5px' }, text: '服务清单保存在 Hub，重启后仍在' }),
+      el('button', { type: 'button', className: 'btn btn-primary btn-sm', text: '保存服务', onclick: () => { void saveDeviceServices(device.id, currentDeviceServices(device)); } }),
+    ));
+    body.appendChild(netSection);
+
+    /* 详情页信息多：每个模块默认收起，点开才看，减少一屏堆叠 */
+    collapseDeviceSections(body, device);
+
     if (device.disabled) {
       body.prepend(el('div', { className: 'detail-empty', text: '该设备已被禁用：不会参与任务路由，但保留注册信息。' }));
     }
     return body;
+  }
+
+  const DEVICE_SECTION_KEYS = ['nickname', 'status', 'capabilities', 'resources', 'tasks', 'connection', 'network'];
+
+  function deviceSectionOpenSet(deviceId) {
+    let set = deviceSectionsOpen.get(deviceId);
+    if (!set) {
+      set = new Set();
+      deviceSectionsOpen.set(deviceId, set);
+    }
+    return set;
+  }
+
+  /** 把 buildDeviceBody 生成的 <section class="detail-section"> 全部换成可折叠的 <details>。 */
+  function collapseDeviceSections(body, device) {
+    const sections = [...body.children].filter(
+      (node) => node.tagName === 'SECTION' && node.classList.contains('detail-section'),
+    );
+    const openSet = deviceSectionOpenSet(device.id);
+    sections.forEach((section, index) => {
+      const key = DEVICE_SECTION_KEYS[index] || `section-${index}`;
+      const details = el('details', { className: 'detail-section device-fold', dataset: { fold: key } });
+      const summary = el('summary', { className: 'detail-section-head' });
+      const head = section.querySelector('.detail-section-head');
+      if (head) {
+        while (head.firstChild) summary.appendChild(head.firstChild);
+        head.remove();
+      }
+      details.appendChild(summary);
+      const content = el('div', { className: 'device-fold-body' });
+      while (section.firstChild) content.appendChild(section.firstChild);
+      details.appendChild(content);
+      details.open = openSet.has(key);
+      details.addEventListener('toggle', () => {
+        if (details.open) openSet.add(key);
+        else openSet.delete(key);
+      });
+      body.replaceChild(details, section);
+    });
+  }
+
+  function addDeviceService(device, form) {
+    const nameInput = form.querySelector('[data-role="service-name"]');
+    const portInput = form.querySelector('[data-role="service-port"]');
+    const pathInput = form.querySelector('[data-role="service-path"]');
+    const schemeSelect = form.querySelector('[data-role="service-scheme"]');
+    const name = nameInput ? nameInput.value.trim() : '';
+    const port = portInput ? Number(portInput.value) : NaN;
+    const path = pathInput ? pathInput.value.trim() : '';
+    const scheme = schemeSelect && schemeSelect.value === 'https' ? 'https' : 'http';
+    if (!name) {
+      toast('请填写服务名称', 'warn');
+      return;
+    }
+    if (name.length > 40) {
+      toast('服务名称最多 40 个字符', 'warn');
+      return;
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      toast('端口必须是 1-65535 的整数', 'warn');
+      return;
+    }
+    const services = currentDeviceServices(device);
+    if (services.length >= DEVICE_SERVICES_MAX) {
+      toast(`最多登记 ${DEVICE_SERVICES_MAX} 个网页服务`, 'warn');
+      return;
+    }
+    if (services.some((item) => item.port === port && item.path === path && item.scheme === scheme)) {
+      toast('这个地址已经添加过了', 'warn');
+      return;
+    }
+    services.push({ name, port, scheme, path });
+    setDeviceServicesDraft(device, services);
+    renderDeviceDrawer(device, true);
+  }
+
+  function removeDeviceService(device, target) {
+    const services = currentDeviceServices(device).filter((service) => !(
+      service.name === target.name
+      && service.port === target.port
+      && service.path === target.path
+      && service.scheme === target.scheme
+    ));
+    setDeviceServicesDraft(device, services);
+    renderDeviceDrawer(device, true);
+  }
+
+  async function saveDeviceServices(id, services) {
+    const device = state.devices.get(id);
+    if (!device) return;
+    try {
+      const res = await api(`/api/devices/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: { services },
+        timeout: 10000,
+      });
+      const updated = (res && res.device) || null;
+      if (!updated || !Array.isArray(updated.services)) {
+        /* 旧版 Hub 不认识 services，会 200 返回原设备：不要谎报成功 */
+        toast('网页服务未保存：Hub 需要重启后才能保存', 'warn', 6000);
+        return;
+      }
+      state.devices.set(id, { ...device, ...updated });
+      deviceServicesDraft = null;
+      state.sigs.devices = '';
+      toast('网页服务已保存', 'success');
+      refreshDeviceDrawer(id, true);
+    } catch (err) {
+      if (err.status === 401) return handleAuthLost(err.message);
+      toast(err.message || '保存网页服务失败', 'error');
+    }
   }
 
   function metricBox(label, value, sub, percent, status) {
@@ -8786,6 +9492,67 @@
     return String(draft.value || '').trim() !== String((device && device.nickname) || '');
   }
 
+  const DEVICE_SERVICES_MAX = 12;
+
+  function deviceServiceEntriesOf(device) {
+    const list = device && Array.isArray(device.services) ? device.services : [];
+    return list
+      .map((service) => ({
+        name: String((service && service.name) || '').trim(),
+        port: Number(service && service.port),
+        scheme: service && service.scheme === 'https' ? 'https' : 'http',
+        path: String((service && service.path) || '').trim(),
+        source: service && service.source === 'auto' ? 'auto' : 'manual',
+      }))
+      .filter((service) => service.name && Number.isInteger(service.port) && service.port > 0)
+      .slice(0, DEVICE_SERVICES_MAX * 2);
+  }
+
+  /** 手动登记的服务：可编辑/删除/保存；自动申报项不在其中。 */
+  function deviceServicesOf(device) {
+    return deviceServiceEntriesOf(device)
+      .filter((service) => service.source !== 'auto')
+      .map(({ source, ...service }) => service)
+      .slice(0, DEVICE_SERVICES_MAX);
+  }
+
+  /** 母机自动申报的服务：只读展示（点开/复制），不参与保存。 */
+  function autoServicesOf(device) {
+    return deviceServiceEntriesOf(device)
+      .filter((service) => service.source === 'auto')
+      .map(({ source, ...service }) => service);
+  }
+
+  /** 当前展示的服务列表：有未保存草稿时优先生效，避免轮询把编辑中的地址冲掉。 */
+  function currentDeviceServices(device) {
+    if (deviceServicesDraft && deviceServicesDraft.deviceId === device.id) {
+      return deviceServicesDraft.services.map((service) => ({ ...service }));
+    }
+    return deviceServicesOf(device);
+  }
+
+  function setDeviceServicesDraft(device, services) {
+    deviceServicesDraft = { deviceId: device.id, services: services.map((service) => ({ ...service })) };
+  }
+
+  function deviceServicesBusy(id) {
+    if (!deviceServicesDraft || deviceServicesDraft.deviceId !== id) return false;
+    const device = state.devices.get(id);
+    return JSON.stringify(deviceServicesDraft.services) !== JSON.stringify(deviceServicesOf(device));
+  }
+
+  /** 链接使用的主机：设备 IP 是回环（本机）时改用当前页面的 hostname，手机/其他电脑访问才不会指回自己。 */
+  function networkHostFor(device) {
+    const ip = String((device && device.remoteAddress) || '').trim();
+    if (!ip || ip === '127.0.0.1' || ip === '::1' || ip === 'localhost') return location.hostname || '127.0.0.1';
+    return ip;
+  }
+
+  function serviceUrl(host, service) {
+    const path = service.path ? (service.path.startsWith('/') ? service.path : `/${service.path}`) : '/';
+    return `${service.scheme === 'https' ? 'https' : 'http'}://${host}:${service.port}${path}`;
+  }
+
   function renderDeviceDrawer(device, preserveScroll) {
     const bodyEl = $('#drawer-body');
     const scroll = preserveScroll ? bodyEl.scrollTop : 0;
@@ -8830,6 +9597,7 @@
       return;
     }
     deviceNicknameDraft = null;
+    deviceServicesDraft = null;
     openDrawer({
       kind: 'device',
       id,
@@ -8845,6 +9613,7 @@
     if (!state.drawer.open || state.drawer.kind !== 'device' || state.drawer.id !== id) return;
     /* 用户正在输入或还有未保存的昵称时不要重建抽屉：重建会打断输入法组合（中文昵称）并让输入框闪空 */
     if (!force && deviceNicknameBusy(id)) return;
+    if (!force && deviceServicesBusy(id)) return;
     const device = state.devices.get(id);
     if (!device) {
       hideDrawer();
@@ -9497,11 +10266,9 @@
     }
   }
 
-  /** 失败筛选视图：把当前筛出的失败/超时/取消根任务逐个回收。 */
+  /** 失败筛选视图：把筛出的失败根任务（含仅子任务失败的计划/线程）逐个回收。 */
   async function trashAllFailedTasks() {
-    const failedRoots = state.tasks.filter(
-      (item) => isRootTask(item) && !isTrashed(item) && !item.archived && RETRYABLE_STATUS.has(normStatus(item.status)),
-    );
+    const failedRoots = failedRootTasks();
     if (!failedRoots.length) return;
     const ok = await confirmDialog({
       title: tr('trash.bulkTitle'),
@@ -9514,6 +10281,10 @@
     let failed = 0;
     for (const item of failedRoots) {
       try {
+        // 计划卡点等仍活跃的根任务不能直接回收：先取消（终态），再移入垃圾桶。
+        if (!TRASHABLE_STATUS.has(normStatus(item.status))) {
+          await api(`/api/tasks/${encodeURIComponent(item.id)}/cancel`, { method: 'POST', timeout: 15000 });
+        }
         await api(`/api/tasks/${encodeURIComponent(item.id)}/trash`, { method: 'POST', timeout: 15000 });
         done += 1;
       } catch (err) {
@@ -10212,6 +10983,10 @@
         state.sigs.tasks = '';
         renderTasks();
       });
+    }
+    const clearFailedBtn = $('#tasks-clear-failed');
+    if (clearFailedBtn) {
+      clearFailedBtn.addEventListener('click', () => void trashAllFailedTasks());
     }
 
     /* 指令表单 */

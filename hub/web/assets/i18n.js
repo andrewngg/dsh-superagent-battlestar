@@ -1165,6 +1165,45 @@
       '有事项等你确认': 'Waiting for your decision',
       '本次覆盖': 'Covered',
       '个目标': 'goals',
+      /* ---------- 每日复盘 · 老板批注 ---------- */
+      '老板批注': 'Owner notes',
+      '保存批注': 'Save note',
+      '保存中…': 'Saving…',
+      '还没有批注': 'No notes yet',
+      '目标批注': 'Goal note',
+      '总览批注': 'Overview note',
+      '待处理': 'Open',
+      '已处理': 'Handled',
+      '标为已处理': 'Mark handled',
+      '重新打开': 'Reopen',
+      '评价': 'Comment',
+      '清除': 'Clear',
+      '删除批注': 'Delete note',
+      '删除后这条评价不会再生效，大脑也不会再看到它。':
+        'Once deleted this note no longer applies and the brain will not see it.',
+      '批注已保存，下一轮思考会带上它': 'Note saved; the next thinking round will include it.',
+      '批注已删除': 'Note deleted',
+      '批注已更新': 'Note updated',
+      '已标为已处理': 'Marked as handled',
+      '保存批注失败': 'Failed to save note',
+      '更新批注失败': 'Failed to update note',
+      '删除批注失败': 'Failed to delete note',
+      '加载批注失败': 'Failed to load notes',
+      '当前 Hub 版本还不支持批注，请升级后重启 Hub':
+        'This Hub version does not support notes yet; upgrade and restart the Hub.',
+      '先写点内容再保存': 'Write something before saving',
+      '批注内容不能为空': 'Note text cannot be empty',
+      '这条批注会挂在当前目标上': 'This note is attached to the current goal',
+      '这条批注会挂在总览上': 'This note is attached to the overview',
+      '针对这一节写批注': 'Comment on this section',
+      '对这个目标的评价、判断或修正（例如：别再巡检了，直接推进 0.2.0 的第一个功能）':
+        'Your evaluation, judgment or correction for this goal (e.g. stop health checks and ship the first 0.2.0 feature)',
+      '对这次复盘总览的评价，或某个瓶颈的判断':
+        'Your evaluation of this review overview, or a call on a bottleneck',
+      '保存后会进入自主大脑的上下文，下一轮思考会按你的评价调整。':
+        'Saved notes enter the autonomous brain context; the next thinking round will adjust accordingly.',
+      '这是截断显示的内容，请先把加载全文完成再编辑':
+        'This is a truncated copy; wait for the full text to load before editing.',
       /* ---------- 提醒 ---------- */
       '提醒': 'Reminders',
       '新建提醒': 'New reminder',
@@ -1413,6 +1452,11 @@
     [/^停止目标「(.+)」？$/, 'Stop goal “$1”?'],
     [/^停止后将不再自动检查「(.+)」。$/, 'Automatic checks will stop for “$1”.'],
     [/^目标已创建：(.+)$/, 'Goal created: $1'],
+    [/^针对：(.+)$/, 'About: $1'],
+    [/^(\d+) 条$/, '$1 note(s)'],
+    [/^(\d+) 条，(\d+) 条待处理$/, '$1 note(s), $2 open'],
+    [/^(\d+) 条，都已处理$/, '$1 note(s), all handled'],
+    [/^你有 (\d+) 条批注待处理，大脑会按它们调整。$/, 'You have $1 open note(s); the brain will adapt.'],
   ];
 
   const SKIP_SELECTOR =

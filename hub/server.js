@@ -13,6 +13,8 @@
  *   BUTLER_HOST / BUTLER_PORT / BUTLER_DATA_DIR / BUTLER_TTL_MS 同命令行参数（命令行优先）
  *   BUTLER_QUEUED_TTL_MS     排队超时时间（毫秒，默认 6h，0=关闭自动失效）
  *   BUTLER_REDISPATCH_BUDGET 设备上线/腾槽时单次最多补派的排队任务数（默认 2）
+ *   BUTLER_SCREENSHOT_SWEEP_MS       无头截屏孤儿巡检周期（默认 600000=10 分钟，0=关闭）
+ *   BUTLER_SCREENSHOT_ORPHAN_MIN_AGE_MS 认定孤儿的最小存活时间（默认 300000=5 分钟）
  */
 
 const fs = require('node:fs');
@@ -21,6 +23,10 @@ const { spawn } = require('node:child_process');
 
 const { createHub, startHub, Hub } = require('./lib/hub');
 const { loadEnvFiles } = require('./lib/env-file');
+const { startScreenshotSweeper } = require('./lib/screenshot');
+
+/** 无头截屏孤儿巡检默认周期（10 分钟）。 */
+const SCREENSHOT_SWEEP_DEFAULT_MS = 10 * 60 * 1000;
 
 // 可选：加载仓库根目录 / hub/ 下的 .env（已存在的环境变量优先，不覆盖系统环境）。
 // 用于把 DEEPSEEK_API_KEY、BRAINSTORM_MODEL 等模型配置放在本地文件中；.env 已被 .gitignore 忽略。
@@ -245,11 +251,29 @@ async function main() {
 
   printStartup(hub, version);
 
+  // R6 孤儿巡检：服务启动时立即扫一次，之后每 10 分钟一次。
+  // 只清理「本工具创建」的无头 Chrome（--headless + --user-data-dir 前缀 sb-shot- 且启动超过 5 分钟），
+  // 绝不按进程名全局杀。BUTLER_SCREENSHOT_SWEEP_MS=0 可关闭（测试环境用）。
+  const screenshotSweepMs = envInt('BUTLER_SCREENSHOT_SWEEP_MS');
+  let screenshotSweeper = null;
+  if (screenshotSweepMs !== 0) {
+    screenshotSweeper = startScreenshotSweeper({
+      intervalMs: screenshotSweepMs === undefined ? SCREENSHOT_SWEEP_DEFAULT_MS : screenshotSweepMs,
+      minAgeMs: envInt('BUTLER_SCREENSHOT_ORPHAN_MIN_AGE_MS'),
+      logDir: path.join(__dirname, '..', 'tmp', 'screenshot'),
+      mirror: (level, message) => hub.log(level === 'debug' ? 'info' : level, `截图巡检：${message}`),
+    });
+  }
+
   let shuttingDown = false;
   const shutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`\n[hub] 收到 ${signal}，正在优雅关闭…`);
+    if (screenshotSweeper) {
+      screenshotSweeper.stop();
+      screenshotSweeper = null;
+    }
     try {
       await hub.close();
       console.log('[hub] 已停止。');

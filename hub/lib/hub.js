@@ -120,6 +120,17 @@ const {
   restoreReminder,
 } = require('./reminders');
 const {
+  MAX_REVIEW_NOTES,
+  brainReviewNotes,
+  buildNightlyReviewNotesLines,
+  capReviewNotes,
+  normalizeReviewNoteRequest,
+  restoreReviewNote,
+  reviewNoteToJson,
+  snapshotReviewNotes,
+  sortReviewNotesNewestFirst,
+} = require('./review-notes');
+const {
   applyPolicyPatch,
   evaluateAction,
   policyToJson,
@@ -145,6 +156,120 @@ const DEVICE_STATUSES = new Set(['idle', 'busy', 'degraded', 'offline']);
 
 /** 设备昵称是用户在本机设置的用途标签，与设备自报的 name 分开保存（重报 manifest 不会覆盖）。 */
 const MAX_DEVICE_NICKNAME_LENGTH = 40;
+
+/** 设备网页服务：Hub 侧保存、Web 控制台编辑，用于一键打开设备上各服务的前端页面。 */
+const MAX_DEVICE_SERVICES = 12;
+const MAX_DEVICE_SERVICE_NAME = 40;
+const MAX_DEVICE_SERVICE_PATH = 200;
+const MAX_DEVICE_REMOTE_ADDRESS = 64;
+/** 母机在心跳里自动申报的网页服务（与用户手动登记的 services 分开存，避免互相覆盖）。 */
+const MAX_DEVICE_AUTO_SERVICES = 12;
+/**
+ * 只有桌面端设备才接受自动申报：手机桥接代理（phone-mika）进程跑在电脑上，
+ * 若不加平台限制会把母机的服务误算到手机头上。
+ */
+const AUTO_SERVICE_PLATFORMS = new Set(['windows', 'macos', 'linux']);
+
+/** 从 HTTP 连接推导设备来源 IP：去掉 IPv4-mapped 前缀，回环统一成 127.0.0.1。 */
+function normalizeRemoteAddress(value) {
+  let addr = util.str(value, MAX_DEVICE_REMOTE_ADDRESS);
+  if (!addr) return '';
+  if (addr.startsWith('::ffff:')) addr = addr.slice(7);
+  if (addr === '::1' || addr === '0:0:0:0:0:0:0:1') addr = '127.0.0.1';
+  return addr;
+}
+
+function normalizeServicePath(value) {
+  const path = util.str(value, MAX_DEVICE_SERVICE_PATH);
+  if (path && !path.startsWith('/')) return `/${path}`;
+  return path;
+}
+
+/** 恢复持久化数据时使用：非法条目直接丢弃，避免旧数据/手改文件导致 Hub 启动失败。 */
+function normalizeDeviceServices(raw) {
+  if (!Array.isArray(raw)) return [];
+  const services = [];
+  for (const entry of raw) {
+    if (!util.isPlainObject(entry)) continue;
+    const name = util.str(entry.name, MAX_DEVICE_SERVICE_NAME);
+    const port = Number(entry.port);
+    if (!name || !Number.isInteger(port) || port < 1 || port > 65535) continue;
+    services.push({
+      name,
+      port,
+      scheme: entry.scheme === 'https' ? 'https' : 'http',
+      path: normalizeServicePath(entry.path),
+    });
+    if (services.length >= MAX_DEVICE_SERVICES) break;
+  }
+  return services;
+}
+
+/** PATCH /api/devices/:id 的严格校验：任何非法字段都 400，不静默截断。 */
+function validateDeviceServices(raw) {
+  if (!Array.isArray(raw)) throw badRequest('services 必须是数组');
+  if (raw.length > MAX_DEVICE_SERVICES) throw badRequest(`services 最多 ${MAX_DEVICE_SERVICES} 项`);
+  return raw.map((entry, index) => {
+    const label = `services[${index}]`;
+    if (!util.isPlainObject(entry)) throw badRequest(`${label} 必须是对象`);
+    const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+    if (!name) throw badRequest(`${label}.name 不能为空`);
+    if (name.length > MAX_DEVICE_SERVICE_NAME) throw badRequest(`${label}.name 最多 ${MAX_DEVICE_SERVICE_NAME} 字符`);
+    const port = Number(entry.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw badRequest(`${label}.port 必须是 1-65535 的整数`);
+    const scheme = entry.scheme === undefined || entry.scheme === null || entry.scheme === '' ? 'http' : entry.scheme;
+    if (scheme !== 'http' && scheme !== 'https') throw badRequest(`${label}.scheme 只能是 http 或 https`);
+    if (entry.path !== undefined && entry.path !== null && typeof entry.path !== 'string') {
+      throw badRequest(`${label}.path 必须是字符串`);
+    }
+    const path = normalizeServicePath(entry.path);
+    return { name, port, scheme, path };
+  });
+}
+
+/** 心跳里的 webServices 由母机自报，容错解析：非法条目丢弃，最多 12 项。 */
+function normalizeAutoServices(raw) {
+  if (!Array.isArray(raw)) return [];
+  const services = [];
+  for (const entry of raw) {
+    if (!util.isPlainObject(entry)) continue;
+    const name = util.str(entry.name, MAX_DEVICE_SERVICE_NAME);
+    const port = Number(entry.port);
+    if (!name || !Number.isInteger(port) || port < 1 || port > 65535) continue;
+    services.push({
+      name,
+      port,
+      scheme: entry.scheme === 'https' ? 'https' : 'http',
+      path: normalizeServicePath(entry.path),
+    });
+    if (services.length >= MAX_DEVICE_AUTO_SERVICES) break;
+  }
+  return services;
+}
+
+/**
+ * 合并手动登记与自动申报：手动优先，按 scheme:port 去重；每项带 source，
+ * 前端据此把自动项标成只读，只把手动项放进可编辑草稿。
+ */
+function mergeDeviceServices(manual, auto) {
+  const merged = [];
+  const seen = new Set();
+  const push = (service, source) => {
+    const key = `${service.scheme}:${service.port}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push({
+      name: service.name,
+      port: service.port,
+      scheme: service.scheme,
+      path: service.path || '',
+      source,
+    });
+  };
+  for (const service of normalizeDeviceServices(manual)) push(service, 'manual');
+  for (const service of normalizeAutoServices(auto)) push(service, 'auto');
+  return merged;
+}
 
 /** 设备展示名：用户昵称优先，其次设备自报名称，最后回退设备 id。 */
 function deviceDisplayName(device) {
@@ -383,6 +508,8 @@ class Hub {
     this._goalTimer = null;
     // 提醒：数据存 Hub，到点通知由 APK 原生 AlarmManager 负责，Hub 不做轮询调度。
     this.reminders = new Map();
+    // 老板批注：每日复盘/控制台写下的、对管家判断的修正；每条都要求大脑优先响应。
+    this.reviewNotes = [];
     // 每晚总结：每天 nightlyReviewTime 自动创建一次「每日总结」任务，复盘目标/任务进度并规划次日方向。
     this.nightlyReviewEnabled =
       options.nightlyReview !== false && String(process.env.BUTLER_NIGHTLY_REVIEW || '') !== '0';
@@ -496,6 +623,12 @@ class Hub {
       const reminder = restoreReminder(raw);
       if (reminder) this.reminders.set(reminder.id, reminder);
     }
+    // 老板批注：容错恢复（损坏/缺失视为空），并按「先丢最旧已处理」规则裁回上限。
+    this.reviewNotes = capReviewNotes(
+      util.arr(savedObj.reviewNotes)
+        .map((raw) => restoreReviewNote(raw))
+        .filter(Boolean),
+    );
     this.nightlyReview = this._restoreNightlyReview(savedObj.nightlyReview);
     for (const raw of util.arr(savedObj.devices)) {
       const device = this._restoreDevice(raw);
@@ -765,6 +898,9 @@ class Hub {
         kind: device.kind,
         agentVersion: device.agentVersion,
         endpoint: device.endpoint,
+        remoteAddress: device.remoteAddress || '',
+        services: (device.services || []).map((service) => ({ ...service })),
+        autoServices: (device.autoServices || []).map((service) => ({ ...service })),
         tags: [...device.tags],
         capabilities: device.capabilities,
         disabled: device.disabled,
@@ -793,6 +929,7 @@ class Hub {
         updatedAt: this.mind.updatedAt || null,
       },
       reminders: [...this.reminders.values()].map((reminder) => reminderToJson(reminder)),
+      reviewNotes: this.reviewNotes.map((note) => reviewNoteToJson(note)),
       nightlyReview: { ...this.nightlyReview },
       events: this.events.slice(-this.eventLimit),
     };
@@ -819,6 +956,10 @@ class Hub {
       kind: util.str(raw.kind, 30) || 'custom',
       agentVersion: util.str(raw.agentVersion, 40),
       endpoint: util.str(raw.endpoint, 300),
+      // 设备来源 IP 与用户在 Web 里登记的网页服务（旧数据默认为空，不影响启动）。
+      remoteAddress: normalizeRemoteAddress(raw.remoteAddress),
+      services: normalizeDeviceServices(raw.services),
+      autoServices: normalizeAutoServices(raw.autoServices),
       tags: util.arr(raw.tags).map((t) => util.str(t, 40)).filter(Boolean),
       capabilities: {
         models: util.arr(cap.models),
@@ -961,6 +1102,8 @@ class Hub {
       kind: device.kind,
       agentVersion: device.agentVersion,
       endpoint: device.endpoint,
+      remoteAddress: device.remoteAddress || '',
+      services: mergeDeviceServices(device.services, device.autoServices),
       tags: [...device.tags],
       // 自动标签：由设备成功执行过的项目（项目名 + 项目别名标签）推导，只用于能力匹配，不改 manifest。
       autoTags: this._autoTagsForDevice(device.id),
@@ -1085,6 +1228,7 @@ class Hub {
       // 注意力收件箱：只列「需要你处理」的事（批准/回答/授权/卡点/失败）。
       attention: this.attention(),
       reminders: this.listReminders(),
+      reviewNotes: snapshotReviewNotes(this.reviewNotes),
       nightlyReview: this.getNightlyReview(),
       events: this.events.slice(-safeLimit).map((event) => ({ ...event })),
     };
@@ -1674,7 +1818,7 @@ class Hub {
     ].slice(-MAX_GUIDANCE_ENTRIES);
     goal.updatedAt = now;
     // 已有待确认提案时同步刷新指令，避免用户批准后仍用旧指导。
-    if (goal.pendingApproval) goal.pendingApproval.instruction = buildGoalCheckInstruction(goal);
+    if (goal.pendingApproval) goal.pendingApproval.instruction = buildGoalCheckInstruction(goal, null, this.openReviewNotesForGoal(goal.id));
     this.broadcast('goal.updated', { goal: goalToJson(goal), at: now });
     this.log(
       'info',
@@ -1809,6 +1953,125 @@ class Hub {
     return reminder;
   }
 
+  // ---------------------------------------------------------------- 老板批注
+
+  _requireReviewNote(noteId) {
+    const id = util.str(noteId, 80);
+    const note = id ? this.reviewNotes.find((item) => item.id === id) : null;
+    if (!note) throw notFound('批注不存在');
+    return note;
+  }
+
+  /** 列出老板批注（最新在前，最多 100 条）。 */
+  listReviewNotes() {
+    return sortReviewNotesNewestFirst(this.reviewNotes).slice(0, MAX_REVIEW_NOTES).map((note) => reviewNoteToJson(note));
+  }
+
+  getReviewNote(noteId) {
+    return reviewNoteToJson(this._requireReviewNote(noteId));
+  }
+
+  /** 某目标未处理的批注（最新在前），供目标跟进指令注入。 */
+  openReviewNotesForGoal(goalId) {
+    const id = util.str(goalId, 80);
+    if (!id) return [];
+    return sortReviewNotesNewestFirst(this.reviewNotes).filter(
+      (note) => note.status === 'open' && note.goalId === id,
+    );
+  }
+
+  /**
+   * 新建一条老板批注。
+   * 批注是主人对管家判断的修正：立即唤醒大脑重新评估（若大脑启用），而不是等下一轮间隔。
+   * @param {object} input {scope?, goalId?, blockKind?, blockLabel?, reviewDate?, text}
+   * @returns {object} 内部批注对象
+   */
+  createReviewNote(input) {
+    const normalized = normalizeReviewNoteRequest(input, {
+      partial: false,
+      goalExists: (goalId) => this.goals.has(goalId),
+    });
+    if (!normalized.ok) throw badRequest(normalized.errors.join('；'));
+    const value = normalized.value;
+    const goal = value.goalId ? this.goals.get(value.goalId) : null;
+    const now = protocol.nowIso();
+    const note = {
+      id: protocol.randomId('rn'),
+      scope: value.scope,
+      goalId: value.goalId || null,
+      goalName: goal ? goalDisplayName(goal) : null,
+      blockKind: value.blockKind !== undefined ? value.blockKind : null,
+      blockLabel: value.blockLabel !== undefined ? value.blockLabel : null,
+      reviewDate: value.reviewDate !== undefined ? value.reviewDate : null,
+      text: value.text,
+      status: 'open',
+      createdAt: now,
+      updatedAt: now,
+      handledAt: null,
+    };
+    this.reviewNotes = capReviewNotes([...this.reviewNotes, note]);
+    this.broadcast('review.note.created', { note: reviewNoteToJson(note) });
+    this.log(
+      'info',
+      `老板批注创建：${note.id}（${note.scope === 'goal' ? `目标 ${note.goalName || note.goalId}` : '总览'}）`
+        + `「${util.truncate(note.text, 40)}」`,
+    );
+    this.schedulePersist();
+    if (this.brain && this.brain.enabled) {
+      this.brain.nextThinkAt = protocol.nowIso();
+      const at = protocol.nowIso();
+      this.broadcast('brain.updated', { brain: this.getBrain(), at });
+    }
+    return note;
+  }
+
+  /**
+   * 局部更新一条批注（正文/定位/状态）。状态改为 handled 时写 handledAt，改回 open 时清空。
+   * @param {string} noteId
+   * @param {object} patch {text?, status?, blockKind?, blockLabel?, reviewDate?, goalId?, scope?}
+   * @returns {object} 内部批注对象
+   */
+  updateReviewNote(noteId, patch) {
+    const note = this._requireReviewNote(noteId);
+    const normalized = normalizeReviewNoteRequest(patch, {
+      partial: true,
+      base: note,
+      goalExists: (goalId) => this.goals.has(goalId),
+    });
+    if (!normalized.ok) throw badRequest(normalized.errors.join('；'));
+    const value = normalized.value;
+    if (value.text !== undefined) note.text = value.text;
+    if (value.blockKind !== undefined) note.blockKind = value.blockKind;
+    if (value.blockLabel !== undefined) note.blockLabel = value.blockLabel;
+    if (value.reviewDate !== undefined) note.reviewDate = value.reviewDate;
+    if (value.scope !== undefined) note.scope = value.scope;
+    if (value.goalId !== undefined) {
+      note.goalId = value.goalId || null;
+      const goal = note.goalId ? this.goals.get(note.goalId) : null;
+      note.goalName = goal ? goalDisplayName(goal) : null;
+    }
+    const now = protocol.nowIso();
+    if (value.status !== undefined) {
+      note.status = value.status;
+      note.handledAt = value.status === 'handled' ? now : null;
+    }
+    note.updatedAt = now;
+    this.broadcast('review.note.updated', { note: reviewNoteToJson(note) });
+    this.log('info', `老板批注更新：${note.id}${value.status !== undefined ? `（${note.status}）` : ''}`);
+    this.schedulePersist();
+    return note;
+  }
+
+  deleteReviewNote(noteId) {
+    const note = this._requireReviewNote(noteId);
+    this.reviewNotes = this.reviewNotes.filter((item) => item.id !== note.id);
+    const now = protocol.nowIso();
+    this.broadcast('review.note.deleted', { noteId: note.id, at: now });
+    this.log('info', `老板批注删除：${note.id}`);
+    this.schedulePersist();
+    return note;
+  }
+
   /**
    * 创建一次目标跟进任务（立即跟进或定时触发）。
    * @param {string} goalId
@@ -1836,7 +2099,7 @@ class Hub {
     const checkRequirements = { ...(goal.requirements || {}) };
     if (goal.deviceId) checkRequirements.deviceId = goal.deviceId;
     const task = this.createTask({
-      instruction: buildGoalCheckInstruction(goal, pinnedDeviceLabel),
+      instruction: buildGoalCheckInstruction(goal, pinnedDeviceLabel, this.openReviewNotesForGoal(goal.id)),
       requirements: checkRequirements,
       priority: manual ? 7 : 4,
       timeoutSec: 600,
@@ -1954,7 +2217,7 @@ class Hub {
       id: protocol.randomId('appr'),
       at: now,
       reason: source === 'schedule' ? `到点跟进（${scheduleText}）` : '手动发起',
-      instruction: buildGoalCheckInstruction(goal),
+      instruction: buildGoalCheckInstruction(goal, null, this.openReviewNotesForGoal(goal.id)),
       source,
     };
     goal.updatedAt = now;
@@ -2066,6 +2329,10 @@ class Hub {
     for (const item of approvals) {
       lines.push(`- ${item.goalTitle}（${item.goalId}）：${util.truncate(item.approval.reason || '', 120)}`);
     }
+
+    // 老板的批注：主人对管家判断的修正，按目标分组列出并要求逐条回应；下面的五段结构保持不变。
+    const reviewNoteLines = buildNightlyReviewNotesLines(this.reviewNotes);
+    if (reviewNoteLines.length) lines.push(...reviewNoteLines);
 
     lines.push(
       '',
@@ -2593,6 +2860,10 @@ class Hub {
     for (const session of util.arr(this.brainstorm && this.brainstorm.sessions)) {
       if (changed(session.updatedAt)) return true;
     }
+    // 老板批注：新批注/状态变更都是明确信号，必须让大脑下一轮看到。
+    for (const note of util.arr(this.reviewNotes)) {
+      if (changed(note.createdAt) || changed(note.updatedAt)) return true;
+    }
     return false;
   }
 
@@ -2962,6 +3233,8 @@ class Hub {
       projectHosts,
       consultations,
       notes,
+      // 只喂未处理的老板批注：这是主人对你判断的修正，必须优先响应。
+      reviewNotes: brainReviewNotes(this.reviewNotes),
       host: { user: os.userInfo().username, platform: process.platform },
     };
   }
@@ -4340,8 +4613,8 @@ class Hub {
     if (device.load.running > device.load.max) device.load.running = device.load.max;
   }
 
-  /** 新设备注册（需要加入码）。 */
-  registerDevice(manifestInput) {
+  /** 新设备注册（需要加入码）。remoteAddress 由 HTTP 层从请求连接推导。 */
+  registerDevice(manifestInput, remoteAddress) {
     const { manifest, errors } = protocol.normalizeManifest(manifestInput);
     if (errors.length) throw badRequest(errors.join('；'));
 
@@ -4356,6 +4629,9 @@ class Hub {
       kind: manifest.kind,
       agentVersion: manifest.agentVersion,
       endpoint: manifest.endpoint,
+      remoteAddress: normalizeRemoteAddress(remoteAddress),
+      services: [],
+      autoServices: [],
       tags: [...manifest.tags],
       capabilities: {
         models: manifest.models,
@@ -4385,10 +4661,11 @@ class Hub {
   }
 
   /** 已注册设备通过 /manifest 或 register 更新能力。 */
-  updateDeviceManifest(device, manifestInput) {
+  updateDeviceManifest(device, manifestInput, remoteAddress) {
     const { manifest, errors } = protocol.normalizeManifest(manifestInput);
     if (errors.length) throw badRequest(errors.join('；'));
     this._applyManifest(device, manifest);
+    if (remoteAddress) device.remoteAddress = normalizeRemoteAddress(remoteAddress);
     const wasOffline = this.touch(device);
     // touch() 在离线→在线时已广播 device.updated，避免重复
     if (!wasOffline) this.broadcast('device.updated', { device: this.deviceToJson(device) });
@@ -4417,9 +4694,10 @@ class Hub {
     return wasOffline;
   }
 
-  handleHeartbeat(device, body) {
+  handleHeartbeat(device, body, remoteAddress) {
     const input = util.isPlainObject(body) ? body : {};
     this.touch(device);
+    if (remoteAddress) device.remoteAddress = normalizeRemoteAddress(remoteAddress);
     if (typeof input.status === 'string' && DEVICE_STATUSES.has(input.status) && input.status !== 'offline') {
       device.status = input.status;
     }
@@ -4453,6 +4731,22 @@ class Hub {
           .map((id) => id.trim())
           .slice(0, 50)
       : [];
+    // 母机自动申报的网页服务（发现脚本每秒级扫描本机端口）：只更新自动清单，
+    // 用户手动登记的服务不受影响；设备不支持该字段时保持原值。
+    // 手机 / 其它平台设备不接受自动申报：桥接代理进程在电脑上，不能把母机服务算到手机头上。
+    if (Array.isArray(input.webServices)) {
+      if (AUTO_SERVICE_PLATFORMS.has(String(device.platform || '').toLowerCase())) {
+        device.autoServices = normalizeAutoServices(input.webServices);
+      } else if (Array.isArray(device.autoServices) && device.autoServices.length) {
+        device.autoServices = [];
+      }
+    } else if (
+      !AUTO_SERVICE_PLATFORMS.has(String(device.platform || '').toLowerCase()) &&
+      Array.isArray(device.autoServices) &&
+      device.autoServices.length
+    ) {
+      device.autoServices = [];
+    }
     this.broadcast('device.updated', { device: this.deviceToJson(device) }, { record: false });
     this.schedulePersist();
     const commands = this.takeCommands(device, 20);
@@ -4606,6 +4900,10 @@ class Hub {
     }
     if (typeof input.disabled === 'boolean') {
       device.disabled = input.disabled;
+      changed = true;
+    }
+    if (input.services !== undefined) {
+      device.services = validateDeviceServices(input.services);
       changed = true;
     }
     if (changed) {

@@ -341,7 +341,11 @@ test('设置更新与每日总结周期：PATCH 校验、禁用不生成、开�
 
 test('管家心路持久化：serializeState 包含 journal，重启后恢复', async (t) => {
   const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'butler-journal-persist-'));
+  // 清理顺序必须是「先关 hub、再删目录」：否则 reopened 的 debounce 写盘会在 rmdir 后重建文件，
+  // node --test 全量并行跑时偶发 ENOTEMPTY（单文件跑通常不触发）。
+  let reopened = null;
   t.after(async () => {
+    if (reopened) await reopened.close();
     await fs.promises.rm(dataDir, { recursive: true, force: true });
   });
   const hub = await createHub({
@@ -361,16 +365,13 @@ test('管家心路持久化：serializeState 包含 journal，重启后恢复', 
   await hub.flushState();
   await hub.close();
 
-  const reopened = await createHub({
+  reopened = await createHub({
     dataDir,
     silent: true,
     persistDebounceMs: 5,
     nightlyReview: false,
     goalTickMs: 3600000,
     brainTickMs: 3600000,
-  });
-  t.after(async () => {
-    await reopened.close();
   });
   assert.equal(reopened.getJournal().summaryTime, '22:15');
   const restored = reopened.journal.entries.find((item) => item.id === entry.id);
