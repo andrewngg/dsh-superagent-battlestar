@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "coding-pipeline",
+      "name": "写代码流水线（本机 14B/7B → API 把关）",
+      "enabled": true,
+      "when": {
+        "instruction": "(写|改|修|实现|重构|新增)(一下|一个|个)?[^。\\n]{0,40}(代码|脚本|功能|模块|页面|接口)|(代码|脚本)(审查|优化|重构)",
+        "sources": ["user", "brain"]
+      },
+      "pipeline": {
+        "steps": [
+          {
+            "name": "本机编程",
+            "instruction": "{{instruction}}\n\n【执行要求】用 programmer 技能在本机串行写码：先 14B 写完整文件，遇到错误再让 7B 修小片段；完成后在输出里贴出改动文件清单、关键 diff 或关键函数片段，供后一步审查。",
+            "requirements": { "skills": ["programmer"] },
+            "timeoutSec": 2400
+          },
+          {
+            "name": "本机审查",
+            "instruction": "审查上一步的实现（正确性、边界条件、错误处理、安全、可读性），用 code-review 技能在本机 7B 上做；只列必须修的问题，按「文件:行 → 问题 → 修法」输出，不要重复贴整段代码。",
+            "requirements": { "skills": ["code-review"] },
+            "timeoutSec": 900
+          },
+          {
+            "name": "API 把关",
+            "instruction": "你是最终把关人。基于【上一步结果】里的实现摘要、本机审查意见，判断：1) 能不能交付；2) 必须修的阻塞问题；3) 建议的下一步。若关键代码没有贴出来，明确列出需要补看哪些文件/函数。",
+            "requirements": { "model": "deepseek-chat" },
+            "timeoutSec": 900
+          }
+        ]
+      }
+    },
+    {
+      "id": "office-docs-to-main",
+      "name": "办公文档任务固定母机",
+      "enabled": false,
+      "when": {
+        "instruction": "(生成|制作|整理).*(docx|xlsx|pptx|Word|Excel|PPT|表格|文档)",
+        "sources": ["user", "brain"]
+      },
+      "apply": {
+        "requirements": { "skills": ["office-docx"], "tags": ["本机"] },
+        "priority": 4,
+        "timeoutSec": 1800
+      }
+    }
+  ]
+}

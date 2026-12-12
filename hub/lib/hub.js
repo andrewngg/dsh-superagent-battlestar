@@ -54,6 +54,7 @@ const {
   restoreGoal,
 } = require('./goals');
 const goalTarget = require('./goal-target');
+const routingRules = require('./routing-rules');
 const systemMap = require('./system-map');
 const {
   BRAIN_ACTIONS,
@@ -443,6 +444,15 @@ class Hub {
     this.webDir = path.resolve(
       typeof options.webDir === 'string' ? options.webDir : path.join(__dirname, '..', 'web'),
     );
+    // 条件路由规则：默认读 <dataDir>/routing-rules.json，按 mtime 热加载；
+    // 测试可传路由规则文件路径或直接传 routingRules 数组。
+    this.routingRulesFile = typeof options.routingRulesFile === 'string' && options.routingRulesFile
+      ? path.resolve(options.routingRulesFile)
+      : path.join(this.dataDir, 'routing-rules.json');
+    this._routingRulesInline = options.routingRules !== undefined && options.routingRules !== null
+      ? options.routingRules
+      : null;
+    this._routingRulesCache = null;
 
     this.ttlMs = util.clampInt(options.ttlMs, LIMITS.HEARTBEAT_TTL_MS, 50, 24 * 3600 * 1000);
     this.heartbeatIntervalMs = util.clampInt(
@@ -1133,6 +1143,23 @@ class Hub {
               })),
           }
         : null,
+      // 规则流水线：重启后仍要能按 steps/ruleId 注入上一步结果。
+      pipeline:
+        util.isPlainObject(raw.pipeline) && util.str(raw.pipeline.ruleId, 80)
+          ? {
+              ruleId: util.str(raw.pipeline.ruleId, 80),
+              ruleName: util.str(raw.pipeline.ruleName, 60) || '',
+              workdir: util.str(raw.pipeline.workdir, 300) || '',
+              steps: util
+                .arr(raw.pipeline.steps)
+                .filter((step) => util.isPlainObject(step))
+                .slice(0, 6)
+                .map((step) => ({
+                  name: util.str(step.name, 60) || '',
+                  timeoutSec: util.clampInt(step.timeoutSec, 0, 0, 86400),
+                })),
+            }
+          : null,
       routingAdvice: this.normalizeRoutingAdvice(raw.routingAdvice),
       affinity:
         util.isPlainObject(raw.affinity) && util.str(raw.affinity.deviceId, 80)
@@ -1226,6 +1253,8 @@ class Hub {
       planDependsOn: [...(task.planDependsOn || [])],
       planDependsOnTaskIds: [...(task.planDependsOnTaskIds || [])],
       plan: task.plan ? JSON.parse(JSON.stringify(task.plan)) : null,
+      // 规则流水线（deterministic）：ruleId/ruleName/workdir/steps，前端可展示「第 k/N 步」。
+      pipeline: task.pipeline ? JSON.parse(JSON.stringify(task.pipeline)) : null,
       goalId: task.goalId || null,
       archived: Boolean(task.archived),
       archivedAt: task.archivedAt || null,
@@ -5680,6 +5709,27 @@ class Hub {
     if (value.requirements.project && value.requirements.tags.length) {
       this._learnProjectTags(value.requirements.project, value.requirements.tags);
     }
+    // 条件路由规则（<dataDir>/routing-rules.json）：命中后要么只补 requirements/优先级/预算，
+    // 要么把这条任务展开成「本地 skill → API 审核」这样的顺序流水线。
+    // 流水线子任务用 internal.pipeline=false 进来，避免规则递归展开。
+    const ruleHit = internal.pipeline === false
+      ? null
+      : this._matchRoutingRule({
+        instruction: value.instruction,
+        project: value.requirements.project || '',
+        source: this._routingSource(input, internal),
+      });
+    let ruleNote = '';
+    if (ruleHit && ruleHit.rule.pipeline && !input.parentTaskId) {
+      return this.createPipelineTask(input, ruleHit, internal);
+    }
+    if (ruleHit) {
+      const applied = routingRules.applyToTask(ruleHit.rule, value, input);
+      value.requirements = applied.requirements;
+      value.priority = applied.priority;
+      value.timeoutSec = applied.timeoutSec;
+      ruleNote = applied.note ? `${ruleHit.why}：${applied.note}` : ruleHit.why;
+    }
     const now = protocol.nowIso();
     const taskId = protocol.randomId('task');
     const task = {
@@ -5734,6 +5784,9 @@ class Hub {
       // 自主任务授权（Mandate）：owner/目标跟进=明确授权，brain* = 推断授权（受策略约束）。
       mandate: normalizeMandate(internal.mandate) || this._buildMandate('owner'),
     };
+    if (ruleNote) {
+      task.events.push({ at: now, type: 'routing-rule', message: ruleNote });
+    }
     // 定时执行：指令里写了「请在 2026-12-03 09:30 执行 …」时，任务先排队到点再派发，
     // 避免像 task_ywgh3iza 那样凌晨把「明早 09:30 投递」直接丢给手机、手机只能反问。
     // 系统生成的任务（夜间总结、目标跟进）正文里会带历史时间，调用方用
@@ -6002,6 +6055,320 @@ class Hub {
    * 长任务先用 Agnes AI 拆成子任务，再让每个子任务独立路由。
    * 规划失败时退化为普通任务，避免因为规划服务不可用而丢任务。
    */
+  // ------------------------------------------------------------ 条件路由规则
+
+  /**
+   * 当前生效的规则（按文件 mtime 热加载）。
+   * 文件缺失 = 没有规则（正常状态）；文件损坏 = 空规则 + 警告，不影响派发。
+   * @returns {{source:string, rules:object[], errors:string[], file:string|null, mtimeMs?:number, size?:number}}
+   */
+  routingRules() {
+    if (this._routingRulesInline !== null) {
+      const cached = this._routingRulesCache;
+      if (!cached || cached.source !== 'inline') {
+        const checked = routingRules.validate(this._routingRulesInline);
+        this._routingRulesCache = { source: 'inline', rules: checked.rules, errors: checked.errors, file: null };
+        if (checked.errors.length) {
+          this.log('warn', `内置路由规则有问题：${checked.errors.slice(0, 3).join('；')}`);
+        }
+      }
+      return this._routingRulesCache;
+    }
+    let stat = null;
+    try {
+      stat = fs.statSync(this.routingRulesFile);
+    } catch {
+      stat = null;
+    }
+    const cached = this._routingRulesCache;
+    if (!stat) {
+      if (!cached || cached.source !== 'missing') {
+        this._routingRulesCache = { source: 'missing', rules: [], errors: [], file: this.routingRulesFile };
+      }
+      return this._routingRulesCache;
+    }
+    if (cached && cached.source === 'file' && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached;
+    }
+    const loaded = routingRules.loadFile(this.routingRulesFile);
+    if (loaded.errors.length) {
+      this.log('warn', `路由规则文件有问题（${this.routingRulesFile}）：${loaded.errors.slice(0, 3).join('；')}`);
+    }
+    this._routingRulesCache = {
+      source: 'file',
+      rules: loaded.rules,
+      errors: loaded.errors,
+      file: this.routingRulesFile,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+    };
+    return this._routingRulesCache;
+  }
+
+  /** 规则文件的可读视图（GET /api/routing-rules）。 */
+  routingRulesInfo() {
+    const current = this.routingRules();
+    let updatedAt = null;
+    try {
+      updatedAt = fs.statSync(this.routingRulesFile).mtime.toISOString();
+    } catch {
+      updatedAt = null;
+    }
+    return {
+      file: this.routingRulesFile,
+      source: current.source,
+      exists: current.source === 'file',
+      updatedAt,
+      errors: current.errors,
+      // RegExp 直接 JSON 化会变成 {}，查看规则时把正则还原成源码字符串（PUT 回去仍可用）。
+      rules: current.rules.map((rule) => ({
+        ...rule,
+        when: {
+          ...rule.when,
+          ...(rule.when && rule.when.instruction
+            ? { instruction: rule.when.instruction.source }
+            : {}),
+        },
+      })),
+    };
+  }
+
+  /** 校验并写入规则文件（PUT /api/routing-rules）；写后立即热生效。 */
+  setRoutingRules(input) {
+    const raw = input && typeof input === 'object' && !Array.isArray(input) && input.rules !== undefined
+      ? input
+      : { version: 1, rules: Array.isArray(input) ? input : null };
+    const checked = routingRules.validate(raw);
+    if (!checked.ok) throw badRequest(checked.errors.join('；'));
+    // RegExp 直接 JSON.stringify 会变成 {}，写盘前统一转成源码字符串。
+    const serializable = checked.rules.map((rule) => ({
+      ...rule,
+      when: {
+        ...rule.when,
+        ...(rule.when && rule.when.instruction
+          ? { instruction: rule.when.instruction.source }
+          : {}),
+      },
+    }));
+    const payload = `${JSON.stringify({ version: 1, rules: serializable }, null, 2)}\n`;
+    fs.mkdirSync(path.dirname(this.routingRulesFile), { recursive: true });
+    const tmp = `${this.routingRulesFile}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, payload, 'utf8');
+    fs.renameSync(tmp, this.routingRulesFile);
+    this._routingRulesInline = null;
+    this._routingRulesCache = null;
+    const applied = this.routingRules();
+    this.broadcast('routing-rules.updated', { rules: applied.rules, at: protocol.nowIso() });
+    this.log('info', `路由规则已更新：${applied.rules.length} 条（${this.routingRulesFile}）`);
+    return this.routingRulesInfo();
+  }
+
+  /** 任务来源：user（主人/界面）/ brain（自主大脑）/ plan（计划子任务）/ system（系统生成）。 */
+  _routingSource(input, internal = {}) {
+    const origin = internal && internal.mandate && internal.mandate.origin ? String(internal.mandate.origin) : '';
+    if (origin === 'brain') return 'brain';
+    if (input && input.parentTaskId) return 'plan';
+    if (input && input.context && input.context.nightlyReview) return 'system';
+    return 'user';
+  }
+
+  _matchRoutingRule(info) {
+    const current = this.routingRules();
+    if (!current.rules.length) return null;
+    return routingRules.matchRule(current.rules, info);
+  }
+
+  /**
+   * 按规则的 pipeline 展开成「父任务 + N 个顺序子任务」。
+   * 复用拆分计划（isPlan）的依赖机制：每步依赖上一步，上一步结束后
+   * _injectPipelineContext 把它的结果注入下一步指令，再放行路由。
+   * @returns {object} 父任务
+   */
+  createPipelineTask(input, ruleHit, internal = {}) {
+    const rule = ruleHit.rule;
+    const { ok, errors, value } = protocol.normalizeTaskRequest(input);
+    if (!ok) throw badRequest(errors.join('；'));
+    const steps = rule.pipeline.steps;
+    const now = protocol.nowIso();
+    const parentThreadId = protocol.randomId('thread');
+    const parentId = protocol.randomId('task');
+    const workdirExpanded = routingRules.expandTemplate(rule.pipeline.workdir || '', {
+      taskId: parentId,
+      goalId: input.goalId || '',
+      ruleId: rule.id,
+    });
+    const workdir = workdirExpanded.text.trim();
+    const executionLabel = `顺序流水线 ${steps.length} 步`;
+    const parent = {
+      id: parentId,
+      instruction: value.instruction,
+      requirements: value.requirements,
+      priority: value.priority,
+      status: TASK_STATUS.RUNNING,
+      assignedDeviceId: null,
+      assignedDeviceName: '路由规则流水线',
+      createdAt: now,
+      updatedAt: now,
+      startedAt: now,
+      finishedAt: null,
+      attempts: 0,
+      maxAttempts: value.maxAttempts,
+      timeoutSec: value.timeoutSec,
+      output: null,
+      error: null,
+      progress: {
+        message: `${rule.name}：${steps.length} 步流水线已展开（${executionLabel}）`,
+        percent: 0,
+        logs: [],
+        at: now,
+      },
+      parentTaskId: null,
+      childTaskIds: [],
+      threadId: parentThreadId,
+      replyToTaskId: null,
+      threadStep: 1,
+      context: null,
+      goalId: typeof input.goalId === 'string' && input.goalId ? input.goalId : null,
+      attachments: Array.isArray(input.attachments) ? input.attachments : [],
+      isPlan: true,
+      // 复用拆分计划的结构；pipeline 字段标记这是规则生成的确定性流水线（不是 Agnes 拆分）。
+      plan: { strategy: 'sequential', blockerPolicy: 'stop-and-ask', groups: [] },
+      pipeline: {
+        ruleId: rule.id,
+        ruleName: rule.name,
+        workdir,
+        steps: steps.map((step) => ({ name: step.name, timeoutSec: step.timeoutSec || 0 })),
+      },
+      archived: false,
+      archivedAt: null,
+      trashedAt: null,
+      route: { reason: `路由规则「${rule.name}」→ ${steps.length} 步流水线`, candidates: [], excluded: [] },
+      routingAdvice: null,
+      events: [
+        { at: now, type: 'created', message: '流水线任务已创建' },
+        { at: now, type: 'routing-rule', message: `${ruleHit.why} → 展开为 ${steps.length} 步流水线` },
+      ],
+      _avoidDeviceIds: [],
+      report: null,
+      mandate: normalizeMandate(input.mandate) || this._buildMandate('owner'),
+    };
+    if (workdirExpanded.missing.length) {
+      parent.events.push({
+        at: now,
+        type: 'pipeline',
+        message: `工作目录模板里认不出的变量：${workdirExpanded.missing.join(', ')}（已原样保留）`,
+      });
+    }
+    this.tasks.set(parent.id, parent);
+    this.broadcast('task.created', { task: this.taskToJson(parent) });
+    if (parent.goalId) this._registerGoalTask(parent.goalId, parent);
+    this.log('info', `规则流水线：${parent.id}「${rule.name}」→ ${steps.length} 步`);
+    const vars = {
+      instruction: String(parent.instruction || ''),
+      workdir,
+      taskId: parent.id,
+      goalId: parent.goalId || '',
+      ruleId: rule.id,
+    };
+    for (let index = 0; index < steps.length; index += 1) {
+      const step = steps[index];
+      const expanded = routingRules.expandTemplate(step.instruction, vars);
+      if (expanded.missing.length) {
+        parent.events.push({
+          at: protocol.nowIso(),
+          type: 'pipeline',
+          message: `第 ${index + 1} 步模板里有认不出的变量：${expanded.missing.join(', ')}（已原样保留）`,
+        });
+      }
+      let instruction = `【流水线·第 ${index + 1}/${steps.length} 步】${step.name}\n${expanded.text}`;
+      if (workdir && !instruction.includes(workdir)) {
+        instruction += `\n\n【工作目录】${workdir}`;
+      }
+      const childRequirements = { ...value.requirements, ...step.requirements };
+      const child = this.createTask(
+        {
+          instruction,
+          requirements: childRequirements,
+          priority: parent.priority,
+          // 每步预算不超过父任务预算；0 表示沿用父任务。
+          timeoutSec: step.timeoutSec ? Math.min(parent.timeoutSec, step.timeoutSec) : parent.timeoutSec,
+          maxAttempts: parent.maxAttempts,
+          parentTaskId: parent.id,
+          threadId: parent.threadId,
+          threadStep: 1,
+          context: {
+            parentTaskId: parent.id,
+            parentInstruction: util.truncate(String(parent.instruction || ''), 4000),
+            planStep: index + 1,
+            planTotal: steps.length,
+            planTitle: rule.name,
+            pipelineRuleId: rule.id,
+            pipelineWorkdir: workdir || null,
+            ...(parent.goalId ? { goalId: parent.goalId } : {}),
+          },
+          attachments: parent.attachments || [],
+        },
+        {
+          // 子任务不再匹配规则（否则会无限展开流水线），也不让指令里的设备名改掉步骤指定的设备。
+          pipeline: false,
+          deferRoute: true,
+          preserveDeviceId: Boolean(childRequirements.deviceId),
+          mandate: this._buildMandate(parent.mandate ? parent.mandate.origin : 'owner', {
+            action: parent.mandate ? parent.mandate.action : 'create_task',
+          }),
+        },
+      );
+      child.planStep = index + 1;
+      child.planGroup = null;
+      child.planDependsOn = index > 0 ? [index - 1] : [];
+      child.planDependsOnTaskIds = index > 0 ? [parent.childTaskIds[index - 1]] : [];
+      parent.childTaskIds.push(child.id);
+      // 第一步立即路由；后续步骤由依赖闸门挡住，前一步结束并注入结果后再放行。
+      this.routeTask(child);
+    }
+    parent.updatedAt = protocol.nowIso();
+    this.broadcast('task.updated', { task: this.taskToJson(parent) });
+    this._scheduleTaskRecord(parent.id, 0);
+    this.schedulePersist();
+    return parent;
+  }
+
+  /**
+   * 流水线上一步结束后，把结果摘要注入下一步指令（在放行路由之前调用）。
+   * 同一台设备会直接读工作目录里的产物；跨设备时靠这段摘要传递上下文。
+   */
+  _injectPipelineContext(task) {
+    if (!task || !task.parentTaskId) return;
+    const parent = this.tasks.get(task.parentTaskId);
+    if (!parent || !parent.pipeline || !Array.isArray(parent.childTaskIds)) return;
+    const stepIndex = Number(task.planStep) > 0 ? Number(task.planStep) : 0;
+    const stepName = stepIndex ? parent.pipeline.steps[stepIndex - 1]?.name || '' : '';
+    const summarySource = (task.output && typeof task.output.text === 'string' && task.output.text.trim())
+      || (typeof task.error === 'string' && task.error.trim())
+      || '';
+    const summary = util.truncate(summarySource.trim(), 1500);
+    const block = [
+      '',
+      `【上一步结果】第 ${stepIndex || '?'} 步「${stepName}」状态：${task.status}`,
+      summary ? summary : '（这一步没有文字结果，请按工作目录里的文件继续）',
+      task.output && Array.isArray(task.output.artifacts) && task.output.artifacts.length
+        ? `产物：${task.output.artifacts.map((item) => (typeof item === 'string' ? item : item && (item.path || item.name))).filter(Boolean).join('、')}`
+        : '',
+    ].filter((line, i) => i !== 3 || line).join('\n');
+    for (const childId of parent.childTaskIds) {
+      const next = this.tasks.get(childId);
+      if (!next || next.status !== TASK_STATUS.QUEUED) continue;
+      if (!Array.isArray(next.planDependsOnTaskIds) || !next.planDependsOnTaskIds.includes(task.id)) continue;
+      const room = 7900 - String(next.instruction || '').length;
+      if (room > 120) {
+        next.instruction = `${next.instruction}${room >= block.length ? block : util.truncate(block, room)}`;
+        next.updatedAt = protocol.nowIso();
+        this._pushTaskEvent(next, 'pipeline.context', `已注入第 ${stepIndex} 步结果（${task.status}）`);
+        this.broadcast('task.updated', { task: this.taskToJson(next) });
+      }
+    }
+  }
+
   async createPlanTask(input) {
     const normalized = protocol.normalizeTaskRequest(input);
     if (!normalized.ok) throw badRequest(normalized.errors.join('；'));
@@ -7676,6 +8043,9 @@ class Hub {
       status === TASK_STATUS.COMPLETED ? 'info' : 'warn',
       `${TASK_MESSAGES[status] || `状态 ${status}`}：${task.id}`,
     );
+    // 流水线：上一步结束时先把结果摘要注入下一步指令，再推进依赖（顺序很重要，
+    // 否则 _advancePlan 会先放行下一步、设备拿到的指令里还没有上一步结果）。
+    this._injectPipelineContext(task);
     this._updateParentTask(task);
     // 长期目标的跟进任务结束后，把结果回写到目标（进度/建议/下次跟进）。
     this._goalTaskFinished(task);

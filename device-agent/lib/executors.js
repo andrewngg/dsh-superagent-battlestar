@@ -795,9 +795,12 @@ function createCliExecutor(options = {}) {
       if (task.id) args.push('--task-id', String(task.id));
       if (task.parentTaskId) args.push('--parent-task-id', String(task.parentTaskId));
       if (nonEmptyString(opencode.model)) args.push('--opencode-model', opencode.model);
-      const skillList = Array.isArray(cfg.skills)
-        ? cfg.skills.map((x) => nonEmptyString(x)).filter(Boolean).join(',')
-        : nonEmptyString(cfg.skills);
+      // 任务级技能：Hub 的路由规则会按任务指定 skills（例如「写代码先用 programmer」），
+      // 设备侧把任务技能与设备默认技能合并后一起传给 Hermes（去重，设备默认在前）。
+      const toSkillList = (value) => (Array.isArray(value) ? value : [value])
+        .map((item) => (typeof item === 'string' ? item.trim() : ''))
+        .filter(Boolean);
+      const skillList = [...new Set([...toSkillList(cfg.skills), ...toSkillList(requirements.skills)])].join(',');
       if (skillList) args.push('--skills', skillList);
       if (nonEmptyString(cfg.promptPrefix)) args.push('--prompt-prefix', cfg.promptPrefix);
       if (isPlainObject(cfg.modelProviders) && Object.keys(cfg.modelProviders).length) {

@@ -982,6 +982,19 @@ async function handleRequest(hub, req, res) {
     }
   }
 
+  // 条件路由规则：GET 查看当前生效规则，PUT/POST 校验后写文件并热生效。
+  if (pathname === '/api/routing-rules') {
+    requireAdmin(hub, req, url);
+    if (method === 'GET') {
+      return sendJson(res, 200, hub.routingRulesInfo());
+    }
+    if (method === 'PUT' || method === 'POST') {
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, hub.setRoutingRules(body));
+    }
+    throw notFound('接口不存在');
+  }
+
   if (pathname === '/api/tasks') {
     requireAdmin(hub, req, url);
     if (method === 'POST') {
