@@ -13,8 +13,9 @@
 
 const protocol = require('../../shared/protocol.js');
 const util = require('./util');
+const { describeSchedule } = require('./goals');
 const { MAX_SKILL_CHARS, MAX_SOUL_CHARS } = require('./soul');
-const { buildBrainReviewNotesLines } = require('./review-notes');
+const { buildBrainReviewSummaryLines } = require('./review-notes');
 
 const BRAIN_MODES = ['auto', 'suggest'];
 const BRAIN_ACTIONS = [
@@ -210,6 +211,8 @@ function normalizeActions(raw) {
       question: util.str(item.question, MAX_CONSULT_QUESTION).trim(),
       note: util.str(item.note, MAX_NOTE_LENGTH).trim(),
       timeoutSec,
+      // 未来执行时间：让 Hub 先排队到点再派发（否则「请在 09:30 执行」会立即丢给设备）。
+      notBefore: util.str(item.notBefore, 40) || null,
       requirements,
       confidence: Number.isFinite(confidence)
         ? Math.min(1, Math.max(0, confidence))
@@ -336,10 +339,37 @@ function normalizeAssessment(raw) {
 function normalizeOwnerAsk(raw) {
   if (raw === null || raw === undefined) return null;
   if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    // 模型偶尔把 ownerAsk 整个对象编码成 JSON 字符串（{"text":...,"options":[...]}）；
+    // 直接当文本会把 JSON 显示给主人、选项也全部丢失，这里先尝试还原对象。
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (util.isPlainObject(parsed) && util.str(parsed.text, 80)) {
+          const recovered = normalizeOwnerAsk(parsed);
+          if (recovered) return recovered;
+        }
+      } catch { /* 不是合法 JSON，按普通文本处理 */ }
+    }
     const text = clampText(raw, MAX_OWNER_ASK_LENGTH);
     return text ? { text, at: protocol.nowIso(), goalId: null, options: null } : null;
   }
   if (!util.isPlainObject(raw)) return null;
+  // 另一种畸形：对象本身正常，但 text 字段塞进了整个 JSON 字符串（历史上模型输出嵌套）。
+  const rawText = typeof raw.text === 'string' ? raw.text.trim() : '';
+  if (rawText.startsWith('{') && rawText.endsWith('}')) {
+    try {
+      const inner = JSON.parse(rawText);
+      if (util.isPlainObject(inner) && util.str(inner.text, 80)) {
+        const recovered = normalizeOwnerAsk({
+          ...inner,
+          at: util.str(raw.at, 40) || inner.at,
+          goalId: util.str(raw.goalId, 80) || inner.goalId,
+        });
+        if (recovered) return recovered;
+      }
+    } catch { /* 不是合法 JSON，继续按普通文本处理 */ }
+  }
   const text = clampText(raw.text || '', MAX_OWNER_ASK_LENGTH);
   if (!text) return null;
   return {
@@ -347,6 +377,8 @@ function normalizeOwnerAsk(raw) {
     at: util.str(raw.at, 40) || protocol.nowIso(),
     goalId: util.str(raw.goalId, 80) || null,
     options: normalizeOwnerOptions(raw.options),
+    // 已回答标记：主人选过/回复过之后，收件箱不能把这条旧提问再摆出来。
+    answeredAt: util.str(raw.answeredAt, 40) || null,
   };
 }
 
@@ -561,9 +593,9 @@ function buildBrainPrompt(snapshot, options = {}) {
     '你是 BattleStar（对战星）的自主管家大脑，负责在用户不在时推动长期目标与任务继续前进。',
     '你只能输出严格 JSON，不要输出 Markdown 代码围栏以外的解释。',
     '每次思考必须按六步走：1) 现在有什么目标 2) 进度在哪里 3) 有什么更好的工作方式 4) 我需要改进哪里 5) 我可以做什么推进进度 6) 是否需要提醒主人做什么、主人参与哪部分能加速。',
-    'JSON 结构：{"assessment":{"goals":"现在有什么目标","progress":"进度在哪里","betterWay":"有什么更好的工作方式","improvement":"我需要改进哪里","myMove":"我可以做什么推进进度","ownerAsk":"需要主人做什么，没有就留空字符串；需要主人在几个方案里选时写成 {\\"text\\":\\"问题背景（发生了什么、为什么需要主人拍板）\\",\\"options\\":[{\\"label\\":\\"选项A（≤20字）\\",\\"detail\\":\\"这个选项具体做什么、大概要多久/多少代价、成功或失败分别会怎样（≤100字）\\"},{\\"label\\":\\"选项B\\",\\"detail\\":\\"...\\"}]}（2–4 个互斥选项，会显示成按钮和说明）"},"summary":"一句话结论","actions":[{"action":"retry_task|resume_thread|create_task|update_task|link_task|consult_worker|remember|none","taskId":"可空","goalId":"可空","instruction":"可空，仅 resume_thread/create_task 使用","reason":"为什么这么做","confidence":0.0,"timeoutSec":"可空，仅 create_task/consult_worker 使用，60–3600 秒","question":"可空，仅 consult_worker 使用：向设备提出的只读问题","note":"可空，仅 remember 使用：要长期记住的上下文","requirements":"可空，仅 create_task/update_task/consult_worker 使用：{skills:[],project,deviceId,model,tags}"}]}',
+    'JSON 结构：{"assessment":{"goals":"现在有什么目标","progress":"进度在哪里","betterWay":"有什么更好的工作方式","improvement":"我需要改进哪里","myMove":"我可以做什么推进进度","ownerAsk":"需要主人做什么，没有就留空字符串；需要主人在几个方案里选时写成 {\\"text\\":\\"问题背景（发生了什么、为什么需要主人拍板）\\",\\"options\\":[{\\"label\\":\\"选项A（≤20字）\\",\\"detail\\":\\"这个选项具体做什么、大概要多久/多少代价、成功或失败分别会怎样（≤100字）\\"},{\\"label\\":\\"选项B\\",\\"detail\\":\\"...\\"}]}（2–4 个互斥选项，会显示成按钮和说明）"},"summary":"一句话结论","actions":[{"action":"retry_task|resume_thread|create_task|update_task|link_task|consult_worker|remember|none","taskId":"可空","goalId":"可空","instruction":"可空，仅 resume_thread/create_task 使用","reason":"为什么这么做","confidence":0.0,"timeoutSec":"可空，仅 create_task/consult_worker 使用，60–3600 秒","question":"可空，仅 consult_worker 使用：向设备提出的只读问题","note":"可空，仅 remember 使用：要长期记住的上下文","requirements":"可空，仅 create_task/update_task/consult_worker 使用：{skills:[],project,deviceId,model,tags}","notBefore":"可空，仅 create_task 使用：未来执行时间（ISO 8601 或 YYYY-MM-DD HH:mm，本地时区）；到点前系统只排队不派发"}]}',
     '动作含义：retry_task 只重试 failed/timeout/cancelled 且有剩余次数的任务（可解开计划卡点）；已完成(completed)的任务想再做，用 resume_thread 说明下一步；resume_thread 对已结束但还需要下一步的任务创建跟进（instruction 写下一步）；create_task 新建任务（只在确有新工作且没有重复任务时）；link_task 把已有任务关联到目标；consult_worker 向指定设备提一个只读问题（需要 requirements.deviceId），系统创建咨询任务并把回答带回下一轮；update_task 修改排队中任务的需求（taskId + requirements/priority/timeoutSec，改完系统会立即重新派发，用来补上任务缺的能力/设备）；remember 把长期有用的上下文写入「管家记忆」，之后每轮都会看到。',
-    'create_task 的任务默认 600 秒；涉及多步读写文件、代码分析、打包等任务请显式给 timeoutSec（建议 900–1800）。任务需要特定能力时填 requirements：例如纯文件/CLI 任务用 {"skills":[],"deviceId":"主工作机或图像处理机的设备 id"} 或指定 project；不要给日志/代码/文件类任务指定手机或纯 ComfyUI 设备。requirements.tags 是设备能力标签，只能填设备清单里实际出现过的标签（如「本机」「手机」「GPU」）；一般任务不要填 tags，用 project 或 deviceId 定位即可。千万不要用项目名/任务名自造标签（例如「反腐AI」「验证」）——没有任何设备会声明它们，任务会一直排队。任务如果包含「多个仓库 / 发布 / 部署 / 迁移 / 全量验证」等跨阶段工作，拆成 2–3 个 create_task（实现 → 发布或验证），每个任务目标单一、能在 15 分钟内跑完；不要把一段需要 20 分钟以上的工作塞进一个任务，本机 CLI 有硬性执行上限，超时会整单作废。任务必须按主机拆分：python/adb/命令行/脚本/Windows 路径/本机文件等电脑侧步骤派母机；手机 App 界面操作派手机；不要把电脑命令和手机操作混进同一条指令，否则会被系统改派到母机或被拒绝。',
+    'create_task 的任务默认 600 秒；涉及多步读写文件、代码分析、打包等任务请显式给 timeoutSec（建议 900–1800）。任务需要特定能力时填 requirements：例如纯文件/CLI 任务用 {"skills":[],"deviceId":"主工作机或图像处理机的设备 id"} 或指定 project；不要给日志/代码/文件类任务指定手机或纯 ComfyUI 设备。requirements.tags 是设备能力标签，只能填设备清单里实际出现过的标签（如「本机」「手机」「GPU」）；一般任务不要填 tags，用 project 或 deviceId 定位即可。千万不要用项目名/任务名自造标签（例如「反腐AI」「验证」）——没有任何设备会声明它们，任务会一直排队。任务如果包含「多个仓库 / 发布 / 部署 / 迁移 / 全量验证」等跨阶段工作，拆成 2–3 个 create_task（实现 → 发布或验证），每个任务目标单一、能在 15 分钟内跑完；不要把一段需要 20 分钟以上的工作塞进一个任务，本机 CLI 有硬性执行上限，超时会整单作废。任务必须按主机拆分：python/adb/命令行/脚本/Windows 路径/本机文件等电脑侧步骤派母机；手机 App 界面操作派手机；不要把电脑命令和手机操作混进同一条指令，否则会被系统改派到母机或被拒绝。需要未来执行的 create_task 用 notBefore 指定时间（ISO 8601 或 YYYY-MM-DD HH:mm，最多提前 30 天），系统会先排队、到点才派发；不要写「请在 09:30 执行」后立即派发，也不要让手机自己等待。创建求职投递/申请类任务前必须查重：查看最近任务输出与目标检查里的「已投递 / Applied / You applied on …」记录（例如 Jobstreet 页面显示 You applied on …），同一公司+岗位已经投过就不要再投；不确定时先建只读确认任务查清状态。',
     '队列健康：如果「任务」里有排队超过 2 小时的任务，本轮不要 create_task；先 update_task 补 requirements（deviceId/skills/project）或 retry_task 重派，实在推进不了才考虑取消。',
     '排队中的计划子任务若「依赖」里的前置任务未完成，不要对它 retry（会一直等待）；应先推进前置任务，或选择 none 观察。',
     '六步要求：assessment 六项都要认真填，即使没有变化也要写清结论；ownerAsk 只在确实需要主人做决策/授权/偏好选择/确认方向时填写，否则留空；myMove 要与 actions 一致。',
@@ -595,14 +627,24 @@ function buildBrainPrompt(snapshot, options = {}) {
     );
   }
 
+  // 老板的批注：按目标汇总，放在「长期目标」之前，提示模型优先响应（这是主人对判断的修正）。
+  const reviewSummaryLines = buildBrainReviewSummaryLines(util.arr(snap.reviewNotesSummary));
+  if (reviewSummaryLines.length) lines.push(...reviewSummaryLines);
+
   const goals = util.arr(snap.goals);
   lines.push(`\n## 长期目标（${goals.length} 个）`);
   if (!goals.length) lines.push('（无）');
-  goals.forEach((goal, index) => {
-    const scheduleText =
-      goal.schedule && goal.schedule.type === 'interval'
-        ? `每 ${goal.schedule.minutes} 分钟`
-        : `每天 ${goal.schedule && goal.schedule.time ? goal.schedule.time : '09:00'}`;
+  // 只支持两级：先列主目标（编号连续），子目标缩进跟在所属主目标后面、不占编号。
+  const goalIds = new Set(goals.map((goal) => goal && goal.id).filter(Boolean));
+  const childGoalsByParent = new Map();
+  for (const goal of goals) {
+    if (!goal || !goal.parentId || !goalIds.has(goal.parentId)) continue;
+    if (!childGoalsByParent.has(goal.parentId)) childGoalsByParent.set(goal.parentId, []);
+    childGoalsByParent.get(goal.parentId).push(goal);
+  }
+  const rootGoals = goals.filter((goal) => goal && (!goal.parentId || !goalIds.has(goal.parentId)));
+  rootGoals.forEach((goal, index) => {
+    const scheduleText = describeSchedule(goal.schedule);
     const name = goal.nickname || goal.title || goal.id;
     const linked = goal.linkedStats || {};
     lines.push(
@@ -614,7 +656,9 @@ function buildBrainPrompt(snapshot, options = {}) {
       const label = pinned ? (pinned.nickname || pinned.name || pinned.id) : goal.deviceId;
       lines.push(
         `   固定工作机（硬性）：${label}（${goal.deviceId}）——为该目标创建任务时必须把 requirements.deviceId 设为这台设备，不要改用其它设备。`
-          + '但如果本步需要电脑侧操作（python/adb/脚本/Windows 文件），不要写进这条手机任务：把电脑侧步骤单独 create_task 派给母机，手机任务只描述手机 App 上的操作。',
+          + '手机任务只描述手机 App 上的操作；python/adb/脚本等电脑侧命令要单独 create_task 派给母机。'
+          + '手机任务要上传简历等文件时，优先写手机上已有的路径（例如「手机 Download 里的 resume.pdf」），不要把电脑路径当成手机执行路径；'
+          + '如果只能引用电脑文件，设备代理会负责推送并改写路径，不要因此把整条手机任务改派母机。',
       );
     }
     if (goal.lastCheckStatus) lines.push(`   上次跟进：${goal.lastCheckStatus}｜${clampText(goal.lastSummary || '', 300)}`);
@@ -630,11 +674,14 @@ function buildBrainPrompt(snapshot, options = {}) {
         lines.push(`   用户指导${at ? `（${at}）` : ''}：${clampText(text, 200)}`);
       }
     }
+    for (const child of childGoalsByParent.get(goal.id) || []) {
+      const childName = child.nickname || child.title || child.id;
+      lines.push(
+        `   ↳ 子目标：${childName}（${child.id}）｜状态 ${child.status}｜计划 ${describeSchedule(child.schedule)}`
+          + `｜下次 ${child.nextCheckAt || '未排期'}｜上次结论：${clampText(child.lastSummary || '无', 200)}`,
+      );
+    }
   });
-
-  // 老板的批注：主人对管家判断的修正，放在目标之后、任务之前，提示模型优先响应。
-  const reviewNoteLines = buildBrainReviewNotesLines(util.arr(snap.reviewNotes));
-  if (reviewNoteLines.length) lines.push(...reviewNoteLines);
 
   const tasks = util.arr(snap.tasks);
   lines.push(`\n## 任务（${tasks.length} 条：进行中 / 排队 / 失败 / 等待回答 + 最近完成）`);

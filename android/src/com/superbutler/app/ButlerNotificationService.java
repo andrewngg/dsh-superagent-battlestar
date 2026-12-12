@@ -34,6 +34,9 @@ public class ButlerNotificationService extends Service {
     /** 自主大脑需要主人决定时的通知（通道 + 固定 id）。 */
     private static final String DECISION_CHANNEL_ID = "butler_decision";
     private static final int DECISION_NOTIFICATION_ID = 7600;
+    /** Dev 任务需要主人回复时的通知（snapshot.notices）。 */
+    private static final int DEV_NOTICE_NOTIFICATION_ID = 7700;
+    private volatile String lastDevNoticeSignature = "";
     private static final long POLL_MS = 5000L;
     /** 每 6 次轮询（约 30 秒）额外拉一次更大的快照做「卡住流程」扫描，避免每 5 秒拉 50 条。 */
     private static final int STUCK_SCAN_EVERY = 6;
@@ -183,6 +186,9 @@ public class ButlerNotificationService extends Service {
 
         // 大脑需要主人决定时，发一条可点选的通知
         syncBrainAsk(snapshot);
+
+        // Dev 任务需要主人回复时，弹系统通知呼叫注意（点击直达 Developer Mode）
+        syncDevNotices(snapshot);
 
         // 卡住流程提醒：排队/派发/执行/等待回答/设备离线/目标待确认，直接给动作按钮
         pollCount += 1;
@@ -389,6 +395,69 @@ public class ButlerNotificationService extends Service {
             notificationManager.notify(DECISION_NOTIFICATION_ID, builder.build());
         } catch (Exception e) {
             Log.w(TAG, "post brain ask notification failed", e);
+        }
+    }
+
+    /**
+     * Dev 任务需要回复：DSH 插件把提醒写进 Hub → snapshot.notices，APK 后台轮询到后弹系统通知。
+     * 点击通知直达 App 的 Developer Mode；用户处理完插件会删除 notice，这里自动取消通知。
+     */
+    private void syncDevNotices(JSONObject snapshot) {
+        try {
+            JSONArray notices = snapshot == null ? null : snapshot.optJSONArray("notices");
+            if (notices == null || notices.length() == 0) {
+                lastDevNoticeSignature = "";
+                if (notificationManager != null) {
+                    try {
+                        notificationManager.cancel(DEV_NOTICE_NOTIFICATION_ID);
+                    } catch (Exception ignored) {
+                        // ignore
+                    }
+                }
+                return;
+            }
+            StringBuilder title = new StringBuilder();
+            StringBuilder text = new StringBuilder();
+            StringBuilder signature = new StringBuilder();
+            int count = 0;
+            for (int i = 0; i < notices.length() && count < 3; i++) {
+                JSONObject notice = notices.optJSONObject(i);
+                if (notice == null) continue;
+                String noticeTitle = notice.optString("title", "").trim();
+                String detail = notice.optString("detail", "").trim();
+                if (noticeTitle.isEmpty()) continue;
+                if (title.length() == 0) title.append(noticeTitle);
+                if (text.length() > 0) text.append('\n');
+                text.append(detail.isEmpty() ? noticeTitle : detail);
+                signature.append(notice.optString("id", "")).append('|')
+                        .append(notice.optString("expiresAt", "")).append(';');
+                count += 1;
+            }
+            if (count == 0) return;
+            if (signature.toString().equals(lastDevNoticeSignature)) return;
+            lastDevNoticeSignature = signature.toString();
+            Intent open = new Intent(this, MainActivity.class);
+            open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            open.putExtra("open_tab", "developer");
+            PendingIntent contentIntent = PendingIntent.getActivity(this, DEV_NOTICE_NOTIFICATION_ID, open,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification.Builder builder = new Notification.Builder(this, DECISION_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setContentTitle(title.toString())
+                    .setContentText(text.toString())
+                    .setStyle(new Notification.BigTextStyle().bigText(text.toString()))
+                    .setContentIntent(contentIntent)
+                    .setAutoCancel(true)
+                    .setOnlyAlertOnce(true)
+                    .setCategory(Notification.CATEGORY_MESSAGE)
+                    .setVisibility(Notification.VISIBILITY_PUBLIC)
+                    .setShowWhen(true)
+                    .setWhen(System.currentTimeMillis());
+            notificationManager.notify(DEV_NOTICE_NOTIFICATION_ID, builder.build());
+        } catch (Exception e) {
+            Log.w(TAG, "sync dev notices failed", e);
         }
     }
 

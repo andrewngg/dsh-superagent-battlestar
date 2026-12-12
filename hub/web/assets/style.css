@@ -999,6 +999,29 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
 .composer-target b { color: #b9c2ff; font-weight: 600; }
 #send-btn { min-width: 116px; }
 
+/* 发送操作栏常驻可视区底部。
+   右侧指令面板比窗口高时（横屏、宽而矮的屏幕），表单底部的「发送指令」会滚出视野，
+   用户只能靠 Ctrl+Enter —— 把 .composer-foot 吸底后，无论面板多长都能直接点发送。
+   高窗口下面板本来就完整可见，sticky 不产生位移，无副作用。 */
+@media (min-width: 601px) {
+  #task-form .composer-foot {
+    position: sticky;
+    bottom: 6px;
+    z-index: 6;
+    margin-top: 14px;
+    padding: 9px 11px;
+    border: 1px solid rgba(148, 163, 255, 0.13);
+    border-radius: 13px;
+    background: linear-gradient(180deg, rgba(21, 28, 52, 0.94), rgba(10, 15, 30, 0.97));
+    box-shadow: 0 14px 32px -24px rgba(0, 0, 0, 0.95), 0 0 0 1px rgba(6, 9, 18, 0.45);
+    -webkit-backdrop-filter: blur(12px) saturate(1.15);
+    backdrop-filter: blur(12px) saturate(1.15);
+  }
+  #task-form .composer-foot > .composer-target { flex: 1 1 auto; }
+  /* 发送成功后会自动把 #route-result 滚进视野；留出吸底栏的高度，避免结果被操作栏盖住。 */
+  #task-form .route-result { scroll-margin-bottom: 84px; }
+}
+
 .route-result {
   margin-top: 12px;
   padding: 11px 12px;
@@ -1487,6 +1510,11 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
 .mini-task:hover { border-color: rgba(150, 165, 255, 0.26); background: rgba(124, 140, 255, 0.06); }
 .mini-task-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--text-dim); }
 .mini-task-time { flex: none; font-size: 10px; color: var(--text-mute); }
+.detail-live-hint { margin-left: auto; font-size: 10.5px; color: var(--text-mute); }
+.mini-task-live { align-items: flex-start; }
+.mini-task-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.mini-task-live .mini-task-text { flex: none; max-width: 100%; }
+.mini-task-progress { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; color: var(--text-dim); opacity: 0.85; }
 .requirements-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
 .route-block { padding: 11px 12px; border-radius: 12px; border: 1px solid rgba(148, 163, 255, 0.12); background: rgba(255, 255, 255, 0.02); }
 .route-block .route-reason { margin-top: 4px; }
@@ -1561,6 +1589,58 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
 .modal h3 { font-size: 15px; font-weight: 650; }
 .modal p { margin-top: 7px; font-size: 12.5px; color: var(--text-dim); line-height: 1.65; word-break: break-word; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+
+/* ---------- 任务提问弹窗（P0-5：是 / 否 / 其它） ---------- */
+.question-modal { width: min(460px, 100%); }
+.question-task {
+  margin-top: 9px;
+  font-size: 11.5px;
+  color: var(--text-mute);
+  word-break: break-all;
+}
+.question-text {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  max-height: 240px;
+  overflow: auto;
+  border-left: 3px solid var(--accent);
+  border-radius: 12px;
+  background: rgba(148, 163, 255, 0.07);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.question-input {
+  width: 100%;
+  min-height: 64px;
+  margin-top: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(7, 10, 19, 0.55);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  resize: vertical;
+}
+.question-input:focus { outline: none; border-color: var(--accent); }
+.question-hint { margin-top: 8px; font-size: 11.5px; color: var(--text-mute); }
+.question-actions { flex-wrap: wrap; }
+.task-question-section .task-question-quote {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--amber);
+  border-radius: 12px;
+  background: rgba(244, 193, 93, 0.08);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 
 /* ---------- Toast ---------- */
 .toast-root {
@@ -2480,6 +2560,57 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
 .goal-checks-empty { font-size: 11.5px; color: var(--text-mute); }
 .goal-detail-desc { margin: 0; font-size: 12.5px; line-height: 1.65; color: var(--text-dim); word-break: break-word; white-space: pre-wrap; }
 .goal-markdown { margin-top: 2px; }
+
+/* 目标进度条：拆分步骤分段显示，附带当前步/循环跟进位置 */
+.goal-progress { display: flex; flex-direction: column; gap: 4px; margin: 1px 0 2px; }
+.goal-progress-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 10.5px; }
+.goal-progress-label { color: var(--text-mute); }
+.goal-progress-percent { color: #9fb0e6; font-variant-numeric: tabular-nums; font-weight: 600; }
+.goal-progress-bar {
+  position: relative;
+  display: flex;
+  gap: 3px;
+  height: 6px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: rgba(148, 163, 255, 0.13);
+}
+.goal-progress-bar.is-segmented { background: transparent; }
+.goal-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: linear-gradient(90deg, rgba(94, 176, 255, 0.85), rgba(124, 140, 255, 0.95));
+  transition: width 0.25s ease;
+}
+.goal-progress-seg {
+  flex: 1 1 0;
+  height: 100%;
+  border-radius: 2px;
+  background: rgba(148, 163, 255, 0.16);
+  transition: background 0.25s ease;
+}
+.goal-progress-seg.is-done { background: linear-gradient(90deg, rgba(94, 176, 255, 0.8), rgba(124, 140, 255, 0.95)); }
+.goal-progress-meta { display: flex; align-items: baseline; gap: 6px; font-size: 10.5px; line-height: 1.45; color: var(--text-mute); }
+.goal-progress-value { flex: 0 0 auto; color: #9fb0e6; font-variant-numeric: tabular-nums; }
+.goal-progress-position { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.goal-stage-list { display: flex; flex-direction: column; gap: 5px; }
+.goal-stage-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(148, 163, 255, 0.13);
+  background: rgba(13, 19, 37, 0.5);
+  font-size: 12px;
+  color: #cfd8f3;
+  cursor: pointer;
+}
+.goal-stage-item:hover { border-color: rgba(124, 140, 255, 0.38); background: rgba(20, 28, 52, 0.72); }
+.goal-stage-item input[type="checkbox"] { flex: 0 0 auto; width: 14px; height: 14px; accent-color: var(--accent); cursor: pointer; }
+.goal-stage-title { min-width: 0; word-break: break-word; }
+.goal-stage-item input:checked ~ .goal-stage-title { color: var(--text-mute); text-decoration: line-through; text-decoration-color: rgba(148, 163, 255, 0.4); }
 
 /* 目标详情：指导指令（追加式，用于之后的自动跟进） */
 .goal-guidance-list { display: flex; flex-direction: column; gap: 7px; margin-bottom: 10px; }
@@ -4378,8 +4509,52 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
 .attention-time { font-size: 10.5px; color: var(--text-mute); }
 .attention-title { font-size: 13px; font-weight: 600; line-height: 1.4; word-break: break-word; }
 .attention-detail { font-size: 11.5px; line-height: 1.5; color: var(--text-dim); word-break: break-word; }
-.attention-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; flex: none; }
-.attention-actions .btn { white-space: nowrap; }
+.attention-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; flex: none; min-width: 0; max-width: 100%; }
+.attention-actions .btn { white-space: nowrap; max-width: 100%; }
+.attention-actions .btn.attention-action-rich { white-space: normal; text-align: left; max-width: 320px; }
+/* 带说明的裁决选项（管家提问/选择）：整行纵向排列，长文案换行，避免把页面和底部导航撑宽。 */
+.attention-actions.attention-actions-rich { flex: 1 1 100%; flex-direction: column; align-items: stretch; justify-content: flex-start; margin-top: 2px; gap: 8px; }
+.attention-actions.attention-actions-rich .btn { width: 100%; max-width: none; white-space: normal; }
+.attention-actions.attention-actions-rich .btn.attention-action-rich {
+  height: auto;
+  min-height: 46px;
+  padding: 8px 14px;
+  align-items: stretch;
+  justify-content: flex-start;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+  line-height: 1.45;
+}
+.attention-action-label { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.attention-action-detail { display: block; margin-top: 2px; font-size: 11px; font-weight: 400; line-height: 1.45; color: var(--text-mute); overflow-wrap: anywhere; }
+.attention-panel, .attention-list, .attention-item, .tasks-attention { min-width: 0; max-width: 100%; }
+.attention-body { min-width: 0; overflow-wrap: anywhere; }
+/* 带说明的待裁决项：先展示完整问题文字，按钮与「查看完整内容」换到下一行，避免和正文挤在同一行。 */
+.attention-item.attention-item-rich { flex-wrap: wrap; }
+.attention-item.attention-item-rich .attention-body { flex: 1 1 calc(100% - 32px); }
+.attention-item.attention-item-rich .attention-actions-rich {
+  flex: 1 1 calc(100% - 32px);
+  width: calc(100% - 32px);
+  margin-left: 32px;
+  margin-top: 6px;
+}
+#modal-message { white-space: pre-wrap; }
+.modal { max-height: calc(100vh - 40px); overflow-y: auto; }
+@media (max-width: 720px) {
+  .attention-item { flex-wrap: wrap; }
+  .attention-actions { flex: 1 1 100%; justify-content: flex-start; }
+  .attention-actions .btn.attention-action-rich { max-width: 100%; }
+}
+
+/* 任务页常驻「需要你处理」条：复用收件箱条目，避免用户必须切到概览才能裁决。 */
+.tasks-attention { margin-bottom: 12px; padding: 10px 12px; border: 1px solid rgba(255, 196, 92, 0.32); border-radius: var(--radius-sm, 10px); background: rgba(255, 196, 92, 0.05); }
+.tasks-attention[hidden] { display: none !important; }
+.tasks-attention-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.tasks-attention-head .icon { width: 15px; height: 15px; color: var(--amber, #f0b429); }
+.tasks-attention-head strong { font-size: 12.5px; }
+.tasks-attention-hint { font-size: 11px; color: var(--text-mute); }
+.tasks-attention .attention-item { background: rgba(15, 19, 33, 0.35); }
 
 /* ==================================================================
  * 自主策略（P0-1）：设置页的策略分块
@@ -4825,3 +5000,183 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
   .review-note-submit { width: 100%; }
 }
 
+
+/* ============================================================
+   目标层级（主目标 → 子目标）
+   ============================================================ */
+.goal-tree { display: flex; flex-direction: column; gap: 10px; }
+
+.goal-card-sub {
+  margin-left: 26px;
+  border-left-color: var(--line-strong);
+}
+
+.goal-card-sub .goal-title { font-size: 14px; }
+
+/* 子目标默认折叠：目标页第一次打开只列主目标，点「展开 N 个子目标」才展开 */
+.goal-subgoals {
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 0 26px;
+  padding-left: 14px;
+  border-left: 1px dashed var(--line-strong);
+}
+
+.goal-tree.is-open > .goal-subgoals { display: flex; }
+
+.goal-subgoal-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  margin: 2px 0 0 26px;
+  padding: 3px 11px 3px 8px;
+  border: 1px solid rgba(124, 140, 255, 0.28);
+  border-radius: 999px;
+  background: rgba(19, 26, 48, 0.55);
+  color: var(--accent-soft);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.goal-subgoal-toggle .icon { width: 12px; height: 12px; transition: transform 0.15s ease; }
+.goal-tree.is-open > .goal-subgoal-toggle .icon { transform: rotate(90deg); }
+.goal-subgoal-toggle:hover { border-color: rgba(124, 140, 255, 0.5); background: rgba(28, 36, 64, 0.8); color: var(--text); }
+.goal-subgoal-toggle:focus-visible { outline: 2px solid rgba(124, 140, 255, 0.5); outline-offset: 2px; }
+
+.goal-compact-parent {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--text-mute);
+}
+
+.goal-compact-parent-name { color: var(--accent-soft); }
+
+.goal-subgoal-line .goal-compact-text { color: var(--violet); }
+.goal-eval-line .goal-compact-text { color: var(--amber); }
+
+/* 目标详情：子目标区 */
+.detail-section-note { font-size: 11px; color: var(--text-mute); }
+
+.goal-subgoal-list { display: flex; flex-direction: column; gap: 8px; }
+
+.goal-subgoal-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: rgba(124, 140, 255, 0.05);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.goal-subgoal-item:hover { border-color: var(--line-strong); background: rgba(124, 140, 255, 0.1); }
+.goal-subgoal-name { font-size: 13.5px; font-weight: 600; }
+.goal-subgoal-summary { font-size: 11.5px; color: var(--text-mute); }
+.goal-subgoal-actions { display: flex; justify-content: flex-start; margin-top: 10px; }
+
+.goal-parent-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: rgba(124, 140, 255, 0.06);
+  color: var(--text);
+  cursor: pointer;
+}
+.goal-parent-link:hover { border-color: var(--line-strong); }
+.goal-parent-name { font-size: 13px; font-weight: 600; }
+
+/* 目标详情：老板近期评价 */
+.goal-eval-meta { margin: 0 0 8px; font-size: 11.5px; color: var(--amber); }
+.goal-eval-list { display: flex; flex-direction: column; gap: 8px; }
+
+.goal-eval-item {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: rgba(10, 15, 30, 0.55);
+}
+.goal-eval-item[data-status="handled"] { opacity: 0.62; }
+
+.goal-eval-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-mute);
+}
+
+.goal-eval-goal { color: var(--violet); font-weight: 600; }
+.goal-eval-where { color: var(--text-dim); }
+
+.goal-eval-status {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  color: var(--text-mute);
+}
+.goal-eval-status[data-status="open"] { color: var(--amber); border-color: rgba(244, 193, 93, 0.4); background: rgba(244, 193, 93, 0.1); }
+.goal-eval-status[data-status="handled"] { color: var(--green); border-color: rgba(70, 227, 160, 0.35); background: rgba(70, 227, 160, 0.08); }
+
+.goal-eval-time { margin-left: auto; }
+.goal-eval-text { margin: 6px 0 0; font-size: 12.5px; line-height: 1.65; color: var(--text); white-space: pre-wrap; }
+.goal-eval-actions { display: flex; gap: 8px; margin-top: 10px; }
+
+/* 复盘阅读页：子目标面包屑 + 老板近期评价卡 */
+.review-card-parent { margin: 0; font-size: 11.5px; color: var(--text-mute); }
+.review-card-parent-link { color: var(--accent-soft); font-size: 11.5px; }
+
+.review-evals {
+  margin: 14px 0 0;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(244, 193, 93, 0.22);
+  background: rgba(244, 193, 93, 0.05);
+}
+
+.review-evals-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
+.review-evals-title { margin: 0; font-size: 13px; }
+.review-evals-sub { font-size: 11px; color: var(--amber); }
+.review-evals-list { display: flex; flex-direction: column; gap: 8px; }
+
+.review-eval-item {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: rgba(7, 10, 19, 0.5);
+}
+.review-eval-item[data-status="handled"] { opacity: 0.6; }
+.review-eval-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11px; color: var(--text-mute); }
+.review-eval-where { color: var(--text-dim); }
+.review-eval-time { margin-left: auto; }
+.review-eval-text { margin: 5px 0 0; font-size: 12.5px; line-height: 1.65; white-space: pre-wrap; }
+.review-evals-hint { margin: 10px 0 0; font-size: 11px; color: var(--text-mute); }
+
+@media (max-width: 860px) {
+  .goal-subgoals { margin-left: 12px; padding-left: 10px; }
+  .goal-subgoal-toggle { margin-left: 12px; }
+  .goal-card-sub { margin-left: 10px; }
+  .review-evals { padding: 12px; }
+}
+
+.review-eval-goal { color: var(--violet); font-weight: 600; }
+
+/* 窄屏：待确认的「下次执行」行把操作按钮单独放一行，避免按钮与文案挤在一起 */
+@media (max-width: 640px) {
+  .goal-compact-next { flex-wrap: wrap; row-gap: 4px; }
+  .goal-compact-next .goal-compact-text { flex: 1 1 auto; -webkit-line-clamp: 3; }
+  .goal-compact-next .goal-compact-actions { flex: 1 1 100%; margin-left: 0; justify-content: flex-end; }
+}

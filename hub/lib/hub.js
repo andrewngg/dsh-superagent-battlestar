@@ -17,7 +17,17 @@ const { createPlan } = require('./planner');
 const { writeTaskRecord, writeTaskIndex } = require('./task-record');
 const preflight = require('./preflight');
 const { resolveDeviceMention } = require('./device-mention');
-const { looksLikePcOnlyInstruction, pcOnlyReason } = require('./instruction-host');
+const {
+  looksLikePcOnlyInstruction,
+  pcOnlyReason,
+  pcOnlyCommandReason,
+  hasInstructionFileReference,
+} = require('./instruction-host');
+const {
+  formatScheduledAt,
+  normalizeNotBefore,
+  parseScheduledTime,
+} = require('./task-schedule');
 const {
   DEFAULT_SETTINGS,
   SUPPORTED_LANGUAGES,
@@ -32,15 +42,19 @@ const {
   GOAL_STATUS_SET,
   MAX_CHECKS,
   MAX_GUIDANCE_ENTRIES,
+  MAX_GOAL_ID,
   buildGoalCheckInstruction,
   computeNextCheckAt,
   computeSkipNextCheckAt,
+  describeSchedule,
   goalDisplayName,
   goalToJson,
   normalizeGoalRequest,
   normalizeGuidanceEntry,
   restoreGoal,
 } = require('./goals');
+const goalTarget = require('./goal-target');
+const systemMap = require('./system-map');
 const {
   BRAIN_ACTIONS,
   MAX_CONSULT_ANSWER,
@@ -129,6 +143,7 @@ const {
   reviewNoteToJson,
   snapshotReviewNotes,
   sortReviewNotesNewestFirst,
+  summarizeReviewNotesByGoal,
 } = require('./review-notes');
 const {
   applyPolicyPatch,
@@ -142,6 +157,13 @@ const {
   normalizeReport,
   reportLabel,
 } = require('./attention');
+const {
+  buildReplyInstruction: buildQuestionReplyInstruction,
+  detectOwnerQuestion,
+  isPending: isQuestionPending,
+  normalizeChoice: normalizeQuestionChoice,
+  normalizeQuestion,
+} = require('./owner-question');
 const util = require('./util');
 
 const { LIMITS, TASK_STATUS } = protocol;
@@ -510,6 +532,8 @@ class Hub {
     this.reminders = new Map();
     // 老板批注：每日复盘/控制台写下的、对管家判断的修正；每条都要求大脑优先响应。
     this.reviewNotes = [];
+    // 系统提醒：插件（如 DSH Developer Mode）写入的弹窗提醒；APK 轮询 snapshot 后以系统通知弹出。
+    this.notices = [];
     // 每晚总结：每天 nightlyReviewTime 自动创建一次「每日总结」任务，复盘目标/任务进度并规划次日方向。
     this.nightlyReviewEnabled =
       options.nightlyReview !== false && String(process.env.BUTLER_NIGHTLY_REVIEW || '') !== '0';
@@ -587,6 +611,7 @@ class Hub {
 
     this._sweepTimer = null;
     this._pingTimer = null;
+    this._scheduledTimer = null;
   }
 
   // ---------------------------------------------------------------- 生命周期
@@ -630,6 +655,26 @@ class Hub {
         .filter(Boolean),
     );
     this.nightlyReview = this._restoreNightlyReview(savedObj.nightlyReview);
+    // 系统提醒：容错恢复；过期/缺 id 的直接丢弃，最多保留 10 条。
+    this.notices = util
+      .arr(savedObj.notices)
+      .map((raw) =>
+        util.isPlainObject(raw)
+          ? {
+              id: util.str(raw.id, 120),
+              source: util.str(raw.source, 40) || 'hub',
+              key: util.str(raw.key, 80),
+              title: util.str(raw.title, 120),
+              detail: util.str(raw.detail, 2000),
+              tab: util.str(raw.tab, 20),
+              createdAt: util.str(raw.createdAt, 40) || new Date().toISOString(),
+              expiresAt: util.str(raw.expiresAt, 40) || '',
+            }
+          : null,
+      )
+      .filter((item) => item && item.id && item.title)
+      .filter((item) => !item.expiresAt || Date.parse(item.expiresAt) > Date.now())
+      .slice(-10);
     for (const raw of util.arr(savedObj.devices)) {
       const device = this._restoreDevice(raw);
       if (device) this.devices.set(device.id, device);
@@ -752,6 +797,11 @@ class Hub {
       this.runBrainCycle();
     }, this.brainTickMs);
     if (this._brainTimer.unref) this._brainTimer.unref();
+    // 定时任务扫描：notBefore 到点的排队任务自动重新派发（每 30s 一轮）。
+    this._scheduledTimer = setInterval(() => {
+      this.runScheduledTasks();
+    }, 30000);
+    if (this._scheduledTimer.unref) this._scheduledTimer.unref();
 
     // 兼容旧数据：历史规划子任务可能只有 60/90/180s 的超时，按新规则抬高（终态任务保持原样）。
     for (const task of this.tasks.values()) {
@@ -815,10 +865,12 @@ class Hub {
     if (this._pingTimer) clearInterval(this._pingTimer);
     if (this._goalTimer) clearInterval(this._goalTimer);
     if (this._brainTimer) clearInterval(this._brainTimer);
+    if (this._scheduledTimer) clearInterval(this._scheduledTimer);
     this._sweepTimer = null;
     this._pingTimer = null;
     this._goalTimer = null;
     this._brainTimer = null;
+    this._scheduledTimer = null;
 
     for (const timers of this._timers.values()) {
       if (timers.ack) clearTimeout(timers.ack);
@@ -929,6 +981,7 @@ class Hub {
         updatedAt: this.mind.updatedAt || null,
       },
       reminders: [...this.reminders.values()].map((reminder) => reminderToJson(reminder)),
+      notices: this.listNotices(),
       reviewNotes: this.reviewNotes.map((note) => reviewNoteToJson(note)),
       nightlyReview: { ...this.nightlyReview },
       events: this.events.slice(-this.eventLimit),
@@ -1004,6 +1057,8 @@ class Hub {
       assignedDeviceId: util.str(raw.assignedDeviceId, 80) || null,
       assignedDeviceName: util.str(raw.assignedDeviceName, LIMITS.MAX_NAME_LENGTH) || null,
       createdAt,
+      // 进入排队的时间：手动重试会重置，避免老任务一重试就撞「排队超时」。
+      queuedAt: util.str(raw.queuedAt, 40) || null,
       updatedAt: util.str(raw.updatedAt, 40) || createdAt,
       startedAt: util.str(raw.startedAt, 40) || null,
       finishedAt: util.str(raw.finishedAt, 40) || null,
@@ -1018,6 +1073,16 @@ class Hub {
       output: raw.output === undefined ? null : raw.output,
       error: typeof raw.error === 'string' ? raw.error : null,
       autoRetry: raw.autoRetry !== false,
+      // 定时任务恢复：旧数据没有该字段时为 null；ISO 字符串转回 ms。
+      notBefore: (() => {
+        const value = raw.notBefore;
+        if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+        if (typeof value === 'string' && value) {
+          const at = Date.parse(value);
+          return Number.isFinite(at) && at > 0 ? at : null;
+        }
+        return null;
+      })(),
       progress: util.isPlainObject(raw.progress) ? raw.progress : null,
       route,
       events: util
@@ -1088,6 +1153,8 @@ class Hub {
       _avoidDeviceIds: [],
       report: normalizeReport(raw.report),
       mandate: normalizeMandate(raw.mandate),
+      // 任务完成后的主人提问（P0-5）：旧数据没有该字段时为 null。
+      pendingQuestion: normalizeQuestion(raw.pendingQuestion),
     };
   }
 
@@ -1128,6 +1195,7 @@ class Hub {
       assignedDeviceId: task.assignedDeviceId,
       assignedDeviceName: task.assignedDeviceName,
       createdAt: task.createdAt,
+      queuedAt: task.queuedAt || null,
       updatedAt: task.updatedAt,
       startedAt: task.startedAt,
       finishedAt: task.finishedAt,
@@ -1137,6 +1205,8 @@ class Hub {
       output: task.output,
       error: task.error,
       autoRetry: task.autoRetry !== false,
+      // 定时任务：ISO 时间；null 表示立即派发（前端可显示「定时 09:30」）。
+      notBefore: task.notBefore ? new Date(task.notBefore).toISOString() : null,
       progress: task.progress ? { ...task.progress } : null,
       parentTaskId: task.parentTaskId || null,
       childTaskIds: [...(task.childTaskIds || [])],
@@ -1167,6 +1237,10 @@ class Hub {
       consult: task.consult ? { ...task.consult } : null,
       // 执行报告七态（progress/waiting/ready/blocked/failed/dropped）：工作结果如何的声明。
       report: task.report ? { ...task.report, label: reportLabel(task.report.status) } : null,
+      // 任务完成后的主人提问（P0-5）：是/否/其它 一键回答；已回答的保留回答记录。
+      pendingQuestion: task.pendingQuestion
+        ? { ...task.pendingQuestion, options: [...(task.pendingQuestion.options || [])] }
+        : null,
       // 自主任务授权：origin/strength/policyVersion/hold，便于面板回答「谁授权了这件事」。
       mandate: mandateToJson(task.mandate),
       route: {
@@ -1228,10 +1302,62 @@ class Hub {
       // 注意力收件箱：只列「需要你处理」的事（批准/回答/授权/卡点/失败）。
       attention: this.attention(),
       reminders: this.listReminders(),
+      // 系统提醒（如 DSH Dev 需要用户回复）：APK 解析后弹系统通知。
+      notices: this.listNotices(),
       reviewNotes: snapshotReviewNotes(this.reviewNotes),
+      // 按目标汇总的批注：前端与大脑共用同一套聚合口径。
+      reviewNoteSummary: this._reviewNoteSummary(),
       nightlyReview: this.getNightlyReview(),
       events: this.events.slice(-safeLimit).map((event) => ({ ...event })),
     };
+  }
+
+  // ---------------------------------------------------------------- 系统提醒（APK 弹窗）
+
+  /**
+   * 轻量提醒：由插件（如 DSH Dev 需要用户回复）或控制台写入；
+   * APK 轮询 snapshot 后弹系统通知；写入方处理完后 DELETE 删除。
+   * 只保留 10 条、默认 1 小时过期，避免变成第二个收件箱。
+   */
+  pushNotice(input = {}) {
+    const data = util.isPlainObject(input) ? input : {};
+    const title = util.str(data.title, 120);
+    if (!title) throw badRequest('提醒标题不能为空');
+    const key = util.str(data.key, 80);
+    const ttlSec = util.clampInt(data.ttlSec, 3600, 60, 24 * 3600);
+    const fields = {
+      source: util.str(data.source, 40) || 'hub',
+      key,
+      title,
+      detail: util.str(data.detail, 2000),
+      tab: util.str(data.tab, 20),
+      expiresAt: new Date(Date.now() + ttlSec * 1000).toISOString(),
+    };
+    let notice = key ? this.notices.find((item) => item.key === key) : null;
+    if (notice) {
+      Object.assign(notice, fields);
+    } else {
+      notice = { id: util.generateToken('ntc'), createdAt: new Date().toISOString(), ...fields };
+      this.notices.push(notice);
+      if (this.notices.length > 10) this.notices = this.notices.slice(-10);
+    }
+    this.schedulePersist();
+    return { ...notice };
+  }
+
+  listNotices() {
+    const now = Date.now();
+    this.notices = this.notices.filter((item) => item && (!item.expiresAt || Date.parse(item.expiresAt) > now));
+    return this.notices.map((item) => ({ ...item }));
+  }
+
+  removeNotice(id) {
+    const value = util.str(id, 120);
+    const before = this.notices.length;
+    this.notices = this.notices.filter((item) => item.id !== value);
+    if (this.notices.length === before) return false;
+    this.schedulePersist();
+    return true;
   }
 
   // ---------------------------------------------------------------- 系统设置
@@ -1483,6 +1609,25 @@ class Hub {
     return goal;
   }
 
+  /**
+   * 校验「上一级目标」：只支持两级（主目标 → 子目标）。
+   * @param {string|null|undefined} parentId
+   * @param {string|null} [selfId] 更新已有目标时传自身 id（禁止自己当自己的父、禁止已有子目标的目标再挂父）
+   * @returns {string|null} 校验通过的父目标 id；空表示一级目标
+   */
+  _validateGoalParent(parentId, selfId = null) {
+    const id = util.str(parentId, MAX_GOAL_ID);
+    if (!id) return null;
+    const parent = this.goals.get(id);
+    if (!parent) throw badRequest(`上一级目标不存在：${id}`);
+    if (selfId && id === selfId) throw badRequest('目标不能设为自己的上一级');
+    if (parent.parentId) throw badRequest('子目标下不能再挂子目标（只支持两级）');
+    if (selfId && [...this.goals.values()].some((goal) => goal.parentId === selfId)) {
+      throw badRequest('该目标下已有子目标，不能再设上一级');
+    }
+    return id;
+  }
+
   /** 列出长期目标（active 在前，其余按创建时间倒序）。 */
   listGoals(filter = {}) {
     const status = util.isPlainObject(filter) ? util.str(filter.status, 40) : '';
@@ -1494,15 +1639,35 @@ class Hub {
         if (byStatus) return byStatus;
         return String(b.createdAt).localeCompare(String(a.createdAt));
       });
-    return goals.map((goal) => {
-      const json = goalToJson(goal);
-      json.linkedStats = this._goalLinkedStats(goal);
-      return json;
-    });
+    return goals.map((goal) => this._goalJson(goal));
   }
 
   getGoal(goalId) {
-    return goalToJson(this._requireGoal(goalId));
+    return this._goalJson(this._requireGoal(goalId));
+  }
+
+  /**
+   * 树形列出长期目标：[{goal, children:[goal...]}]，只支持两级。
+   * 顶层顺序跟随目标的插入顺序；父目标不存在的孤儿按顶层处理。
+   * @returns {Array<{goal: object, children: object[]}>}
+   */
+  listGoalTree() {
+    const toJson = (goal) => this._goalJson(goal);
+    const childrenByParent = new Map();
+    const roots = [];
+    for (const goal of this.goals.values()) {
+      const parentId = goal.parentId;
+      if (!parentId || parentId === goal.id || !this.goals.has(parentId)) {
+        roots.push(goal);
+      } else {
+        if (!childrenByParent.has(parentId)) childrenByParent.set(parentId, []);
+        childrenByParent.get(parentId).push(goal);
+      }
+    }
+    return roots.map((goal) => ({
+      goal: toJson(goal),
+      children: (childrenByParent.get(goal.id) || []).map(toJson),
+    }));
   }
 
   /** 目标关联任务的聚合统计（列表页/大脑提示词共用）。 */
@@ -1545,6 +1710,51 @@ class Hub {
 
   goalLinkedStats(goalId) {
     return this._goalLinkedStats(this._requireGoal(goalId));
+  }
+
+  /**
+   * goalToJson 的 Hub 视图：附带关联任务聚合与目标进度（列表、详情与实时推送共用）。
+   * @param {object} goal
+   * @returns {object} 可直接下发给控制台的目标 JSON
+   */
+  _goalJson(goal) {
+    const json = goalToJson(goal);
+    json.linkedStats = this._goalLinkedStats(goal);
+    json.progress = this._goalProgress(goal, json.linkedStats);
+    json.targetWarnings = this.goalTargetWarnings(goal);
+    return json;
+  }
+
+  /**
+   * 目标进度（卡片进度条）：优先用户拆分的步骤，其次子目标达成数，最后关联计划的完成度。
+   * checks 是已跟进次数，供循环目标显示「第 N 次跟进」。
+   * @param {object} goal
+   * @param {object|null} linkedStats 已算好的关联统计（可选，避免重复计算）
+   * @returns {{mode:'stages'|'subgoals'|'plan'|'none',done:number,total:number,percent:number,checks:number}}
+   */
+  _goalProgress(goal, linkedStats = null) {
+    const stages = util.arr(goal && goal.stages).filter((stage) => util.isPlainObject(stage) && stage.title);
+    const checks = util.arr(goal && goal.checks).length;
+    if (stages.length) {
+      const done = stages.filter((stage) => stage.done === true).length;
+      return { mode: 'stages', done, total: stages.length, percent: Math.round((done / stages.length) * 100), checks };
+    }
+    const children = [...this.goals.values()].filter((item) => item.parentId === goal.id);
+    if (children.length) {
+      const done = children.filter((item) => item.status === 'completed').length;
+      return { mode: 'subgoals', done, total: children.length, percent: Math.round((done / children.length) * 100), checks };
+    }
+    const stats = linkedStats || this._goalLinkedStats(goal);
+    if (stats.planTotal > 0) {
+      return {
+        mode: 'plan',
+        done: stats.planCompleted,
+        total: stats.planTotal,
+        percent: Math.round((stats.planCompleted / stats.planTotal) * 100),
+        checks,
+      };
+    }
+    return { mode: 'none', done: 0, total: 0, percent: 0, checks };
   }
 
   /**
@@ -1644,7 +1854,7 @@ class Hub {
       }
     }
     goal.updatedAt = now;
-    this.broadcast('goal.updated', { goal: goalToJson(goal), at: now });
+    this.broadcast('goal.updated', { goal: this._goalJson(goal), at: now });
     this.broadcast('task.updated', { task: this.taskToJson(task) });
     this.log('info', `长期目标取消关联：${goal.id} ↮ ${task.id}`);
     this._journalEntry({
@@ -1667,24 +1877,37 @@ class Hub {
       goal.taskIds.push(task.id);
       if (goal.taskIds.length > 50) goal.taskIds.splice(0, goal.taskIds.length - 50);
     }
-    if (!TERMINAL_TASK_STATUSES.has(task.status)) {
+    if (!TERMINAL_TASK_STATUSES.has(task.status) && !this._isFutureScheduledTask(task)) {
       if (!goal.runningTaskId || !this._goalActiveTask(goal.runningTaskId)) {
         goal.runningTaskId = task.id;
       }
     }
     goal.updatedAt = protocol.nowIso();
-    this.broadcast('goal.updated', { goal: goalToJson(goal), at: goal.updatedAt });
+    this.broadcast('goal.updated', { goal: this._goalJson(goal), at: goal.updatedAt });
+  }
+
+  /** 定时任务在到点前只是排队，不应算作「目标正在执行的任务」。 */
+  _isFutureScheduledTask(task) {
+    if (!task || task.status !== TASK_STATUS.QUEUED) return false;
+    const at = Number(task.notBefore);
+    return Number.isFinite(at) && at > Date.now();
   }
 
   _goalActiveTask(taskId) {
     const task = taskId ? this.tasks.get(taskId) : null;
-    return Boolean(task && !TERMINAL_TASK_STATUSES.has(task.status));
+    return Boolean(
+      task
+      && !TERMINAL_TASK_STATUSES.has(task.status)
+      && !this._isFutureScheduledTask(task),
+    );
   }
 
   createGoal(input) {
     const normalized = normalizeGoalRequest(input, { partial: false });
     if (!normalized.ok) throw badRequest(normalized.errors.join('；'));
     const value = normalized.value;
+    // 上一级目标（只支持两级）：必须真实存在，不能挂到子目标下。
+    const parentId = this._validateGoalParent(value.parentId);
     // 固定工作机必须真实存在；允许离线（任务会排队等上线），但不允许写错 id。
     if (value.deviceId && !this.devices.get(value.deviceId)) {
       throw badRequest(`指定工作机不存在：${value.deviceId}`);
@@ -1693,12 +1916,18 @@ class Hub {
     const status = value.status === 'paused' ? 'paused' : 'active';
     const goal = {
       id: protocol.randomId('goal'),
+      parentId,
       title: value.title,
       nickname: value.nickname || '',
       description: value.description || '',
       status,
       schedule: value.schedule,
+      stages: value.stages || [],
       requirements: value.requirements || null,
+      // 交付目标绑定（方案 2）：检查任务必须按这个地址/目录/验收命令执行。
+      target: value.target || null,
+      targetHealth: null,
+      lastVerification: null,
       // 固定工作机（硬性指向）：该目标直接关联的任务一律锁到这台设备。
       deviceId: value.deviceId || null,
       nextCheckAt: status === 'active' ? computeNextCheckAt(value.schedule) : null,
@@ -1717,7 +1946,7 @@ class Hub {
       stoppedAt: null,
     };
     this.goals.set(goal.id, goal);
-    this.broadcast('goal.created', { goal: goalToJson(goal), at: now });
+    this.broadcast('goal.created', { goal: this._goalJson(goal), at: now });
     this.log('info', `长期目标创建：${goal.id}「${util.truncate(goalDisplayName(goal), 40)}」`);
     this.schedulePersist();
     return goal;
@@ -1730,10 +1959,20 @@ class Hub {
     const value = normalized.value;
     const now = protocol.nowIso();
     const previousStatus = goal.status;
+    // 先校验层级，避免校验失败时前面的字段已被改动。
+    const nextParentId = value.parentId !== undefined
+      ? this._validateGoalParent(value.parentId, goal.id)
+      : undefined;
     if (value.title !== undefined) goal.title = value.title;
     if (value.nickname !== undefined) goal.nickname = value.nickname;
     if (value.description !== undefined) goal.description = value.description;
     if (value.requirements !== undefined) goal.requirements = value.requirements;
+    if (value.target !== undefined) {
+      goal.target = value.target;
+      // 绑定变化后旧的守卫探测结果失效，等下一次跟进重新探测。
+      goal.targetHealth = null;
+    }
+    if (nextParentId !== undefined) goal.parentId = nextParentId;
     if (value.deviceId !== undefined) {
       if (value.deviceId && !this.devices.get(value.deviceId)) {
         throw badRequest(`指定工作机不存在：${value.deviceId}`);
@@ -1745,6 +1984,8 @@ class Hub {
       goal.schedule = value.schedule;
       scheduleChanged = true;
     }
+    // 拆分步骤（进度条）：PATCH 时整体替换；已勾选状态由前端回传。
+    if (value.stages !== undefined) goal.stages = value.stages;
     if (value.status !== undefined) {
       goal.status = value.status;
       if (value.status === 'active') {
@@ -1770,7 +2011,7 @@ class Hub {
     // 状态变化后旧的「待确认跟进」提案失效，避免恢复 active 时误批。
     if (value.status !== undefined) goal.pendingApproval = null;
     goal.updatedAt = now;
-    this.broadcast('goal.updated', { goal: goalToJson(goal), at: now });
+    this.broadcast('goal.updated', { goal: this._goalJson(goal), at: now });
     if (previousStatus !== goal.status) this.log('info', `长期目标状态：${goal.id} ${previousStatus} → ${goal.status}`);
     else this.log('info', `长期目标更新：${goal.id}`);
     this.schedulePersist();
@@ -1779,7 +2020,7 @@ class Hub {
 
   /**
    * 跳过下一次自动跟进（一次）：推进 nextCheckAt 一个计划周期，目标保持 active。
-   * 到点的待确认提案一并取消，避免用户稍后误批准这次想跳过的跟进。
+   * 兼容旧数据：若还残留「待确认跟进」提案，一并取消，避免误批准这次想跳过的跟进。
    * @param {string} goalId
    * @returns {object} goal
    */
@@ -1791,7 +2032,7 @@ class Hub {
     goal.nextCheckAt = computeSkipNextCheckAt(goal.schedule, goal.nextCheckAt, Date.parse(now));
     goal.pendingApproval = null;
     goal.updatedAt = now;
-    this.broadcast('goal.updated', { goal: goalToJson(goal), at: now });
+    this.broadcast('goal.updated', { goal: this._goalJson(goal), at: now });
     this.log(
       'info',
       `长期目标跳过下一次跟进：${goal.id}「${util.truncate(goalDisplayName(goal), 40)}」`
@@ -1817,24 +2058,66 @@ class Hub {
       { id: protocol.randomId('gd'), text: normalized.value.text, createdAt: now },
     ].slice(-MAX_GUIDANCE_ENTRIES);
     goal.updatedAt = now;
-    // 已有待确认提案时同步刷新指令，避免用户批准后仍用旧指导。
-    if (goal.pendingApproval) goal.pendingApproval.instruction = buildGoalCheckInstruction(goal, null, this.openReviewNotesForGoal(goal.id));
-    this.broadcast('goal.updated', { goal: goalToJson(goal), at: now });
+    // 兼容旧数据：若仍有待确认提案，同步刷新指令，避免批准后仍用旧指导。
+    if (goal.pendingApproval) goal.pendingApproval.instruction = buildGoalCheckInstruction(goal, null, this.openReviewNotesForGoal(goal.id), { parentGoal: goal.parentId ? this.goals.get(goal.parentId) : null, warnings: this.goalTargetWarnings(goal) });
+    // 方案 4：指导与目标绑定/父目标不一致时不阻止写入，但回传告警让调用方（人和大脑）立刻看见。
+    const warnings = this.goalTargetWarnings(goal);
+    this.broadcast('goal.updated', { goal: this._goalJson(goal), at: now });
     this.log(
       'info',
       `长期目标新增指导指令：${goal.id}「${util.truncate(goalDisplayName(goal), 40)}」`
         + `（${util.truncate(normalized.value.text, 60)}）`,
     );
+    if (warnings.length) {
+      this.log('warn', `目标指导与绑定不一致：${goal.id}（${warnings.map((item) => item.code).join(', ')}）`);
+    }
     this.schedulePersist();
-    return goal;
+    return { goal, warnings };
+  }
+
+  /**
+   * 目标一致性告警（方案 4）：把目标的描述与全部用户指导逐条对照 target / 父目标 target，
+   * 返回去重后的一致性告警。检查任务指令与 API 响应都会带上它。
+   * @param {object} goal
+   * @returns {Array<{code:string, level:string, message:string}>}
+   */
+  goalTargetWarnings(goal) {
+    if (!goal) return [];
+    const parentGoal = goal.parentId ? this.goals.get(goal.parentId) : null;
+    const texts = [goal.description || ''];
+    for (const entry of util.arr(goal.guidance)) {
+      if (entry && typeof entry.text === 'string') texts.push(entry.text);
+    }
+    const warnings = [];
+    for (const text of texts) {
+      if (!text) continue;
+      const found = goalTarget.detectTargetConflicts({ goal, parentGoal, text });
+      for (const warning of found) {
+        if (!warnings.some((item) => item.code === warning.code && item.message === warning.message)) {
+          warnings.push(warning);
+        }
+      }
+    }
+    return warnings;
   }
 
   deleteGoal(goalId) {
     const goal = this._requireGoal(goalId);
-    this.goals.delete(goal.id);
     const now = protocol.nowIso();
+    // 只支持两级：删除主目标时，其子目标转为一级目标而不是一起删掉。
+    const children = [...this.goals.values()].filter((item) => item.parentId === goal.id);
+    for (const child of children) {
+      child.parentId = null;
+      child.updatedAt = now;
+      this.broadcast('goal.updated', { goal: this._goalJson(child), at: now });
+    }
+    this.goals.delete(goal.id);
     this.broadcast('goal.deleted', { goalId: goal.id, at: now });
-    this.log('info', `长期目标删除：${goal.id}`);
+    this.log(
+      'info',
+      `长期目标删除：${goal.id}`
+        + (children.length ? `（${children.length} 个子目标已转为一级目标）` : ''),
+    );
     this.schedulePersist();
     return goal;
   }
@@ -1980,6 +2263,16 @@ class Hub {
     );
   }
 
+  /** 按目标汇总的老板批注（/api/snapshot 与 Web 面板共用同一聚合口径）。 */
+  _reviewNoteSummary() {
+    return summarizeReviewNotesByGoal(this.reviewNotes, {
+      groupLimit: 8,
+      perGoal: 3,
+      textLimit: 200,
+      includeHandled: 2,
+    });
+  }
+
   /**
    * 新建一条老板批注。
    * 批注是主人对管家判断的修正：立即唤醒大脑重新评估（若大脑启用），而不是等下一轮间隔。
@@ -2084,7 +2377,7 @@ class Hub {
     if (goal.status === 'completed') throw conflict('目标已完成，无需继续跟进');
     if (goal.runningTaskId) {
       const running = this.tasks.get(goal.runningTaskId);
-      if (running && !TERMINAL_TASK_STATUSES.has(running.status)) {
+      if (running && !TERMINAL_TASK_STATUSES.has(running.status) && !this._isFutureScheduledTask(running)) {
         throw conflict('该目标已有跟进任务正在执行，请稍后再试');
       }
       goal.runningTaskId = null;
@@ -2098,8 +2391,37 @@ class Hub {
       : null;
     const checkRequirements = { ...(goal.requirements || {}) };
     if (goal.deviceId) checkRequirements.deviceId = goal.deviceId;
+    // 方案 3：目标守卫 —— 开工前同步探测目标地址/端口是否仍是绑定的应用，
+    // 结果写进 goal.targetHealth 并注入指令；不可达时要求汇报「目标漂移」而不是换项目。
+    const goalBinding = goalTarget.targetOf(goal);
+    if (goalBinding) {
+      try {
+        goal.targetHealth = systemMap.evaluateGuard(goalBinding);
+      } catch (error) {
+        goal.targetHealth = {
+          checked: true,
+          at: protocol.nowIso(),
+          ok: false,
+          markerChecked: Boolean(goalBinding.marker),
+          probe: {
+            ok: false,
+            httpStatus: null,
+            markerOk: false,
+            elapsedMs: 0,
+            error: `守卫探测异常：${error.message}`,
+          },
+          mapping: null,
+          mappingOk: true,
+          drift: [],
+          error: `守卫探测异常：${error.message}`,
+        };
+      }
+    } else {
+      goal.targetHealth = null;
+    }
+    const targetWarnings = this.goalTargetWarnings(goal);
     const task = this.createTask({
-      instruction: buildGoalCheckInstruction(goal, pinnedDeviceLabel, this.openReviewNotesForGoal(goal.id)),
+      instruction: buildGoalCheckInstruction(goal, pinnedDeviceLabel, this.openReviewNotesForGoal(goal.id), { parentGoal: goal.parentId ? this.goals.get(goal.parentId) : null, warnings: targetWarnings }),
       requirements: checkRequirements,
       priority: manual ? 7 : 4,
       timeoutSec: 600,
@@ -2113,15 +2435,19 @@ class Hub {
         trigger: manual ? 'manual' : 'schedule',
       },
     }, {
-      // 目标跟进是人工批准的：授权强度为明确，策略不需要也不应该拦住它。
+      // 目标到点自主运行：授权来自主人创建/启用的目标本身，强度为明确，
+      // 策略不需要也不应该拦住它；需要决策的事项由大脑提问单独进入收件箱。
       mandate: this._buildMandate('goal-approval'),
+      // 跟进指令正文含「计划 每天 09:30 / 上次结论 定时等待 2026-12-04 09:30」等历史时间，
+      // 不能据此再把跟进任务排到未来（否则会排队 6h 后超时失败）。
+      autoSchedule: false,
     });
     const now = protocol.nowIso();
     goal.runningTaskId = task.id;
     if (!goal.taskIds.includes(task.id)) goal.taskIds.push(task.id);
     if (goal.taskIds.length > 50) goal.taskIds.splice(0, goal.taskIds.length - 50);
     goal.updatedAt = now;
-    this.broadcast('goal.updated', { goal: goalToJson(goal), at: now });
+    this.broadcast('goal.updated', { goal: this._goalJson(goal), at: now });
     this.log('info', `长期目标跟进任务：${goal.id} → ${task.id}（${manual ? '手动' : '定时'}）`);
     this.schedulePersist();
     return { goal, task };
@@ -2183,11 +2509,11 @@ class Hub {
       if (goal.status === 'active') {
         goal.nextCheckAt = computeNextCheckAt(goal.schedule, Date.now());
       }
-    } else if (!goal.runningTaskId || !this._goalActiveTask(goal.runningTaskId)) {
+    } else if (!this._isFutureScheduledTask(task) && (!goal.runningTaskId || !this._goalActiveTask(goal.runningTaskId))) {
       goal.runningTaskId = task.id;
     }
     goal.updatedAt = now;
-    this.broadcast('goal.updated', { goal: goalToJson(goal), at: now });
+    this.broadcast('goal.updated', { goal: this._goalJson(goal), at: now });
     this.broadcast('task.updated', { task: this.taskToJson(task) });
     this.log('info', `长期目标关联任务：${goal.id} ← ${task.id}`);
     this._journalEntry({
@@ -2202,26 +2528,24 @@ class Hub {
   }
 
   /**
-   * 为一个到点的目标创建「待确认」提案：用户同意后才创建跟进任务。
+   * 手动创建一个「待确认」提案：仅保留给旧接口/兼容旧数据使用；
+   * 目标调度器已改为到点自主运行，不再调用本方法。
    * @param {object} goal
    * @param {{source?: string}} [options]
    * @returns {{id:string, at:string, reason:string, instruction:string, source:string}}
    */
   requestGoalApproval(goal, { source = 'schedule' } = {}) {
     const now = protocol.nowIso();
-    const scheduleText =
-      goal.schedule && goal.schedule.type === 'interval'
-        ? `每 ${goal.schedule.minutes} 分钟`
-        : `每天 ${goal.schedule && goal.schedule.time ? goal.schedule.time : '09:00'}`;
+    const scheduleText = describeSchedule(goal.schedule);
     goal.pendingApproval = {
       id: protocol.randomId('appr'),
       at: now,
       reason: source === 'schedule' ? `到点跟进（${scheduleText}）` : '手动发起',
-      instruction: buildGoalCheckInstruction(goal, null, this.openReviewNotesForGoal(goal.id)),
+      instruction: buildGoalCheckInstruction(goal, null, this.openReviewNotesForGoal(goal.id), { parentGoal: goal.parentId ? this.goals.get(goal.parentId) : null }),
       source,
     };
     goal.updatedAt = now;
-    this.broadcast('goal.updated', { goal: goalToJson(goal), at: now });
+    this.broadcast('goal.updated', { goal: this._goalJson(goal), at: now });
     this.broadcast('goal.approval', {
       goalId: goal.id,
       approval: { ...goal.pendingApproval },
@@ -2262,10 +2586,10 @@ class Hub {
     goal.pausedUntil = null;
     goal.nextCheckAt = null;
     goal.updatedAt = protocol.nowIso();
-    this.broadcast('goal.updated', { goal: goalToJson(goal), at: goal.updatedAt });
+    this.broadcast('goal.updated', { goal: this._goalJson(goal), at: goal.updatedAt });
     this.log('info', `目标跟进被否决，已暂缓：${goal.id}「${util.truncate(goalDisplayName(goal), 40)}」`);
     this.schedulePersist();
-    return goalToJson(goal);
+    return this._goalJson(goal);
   }
 
   // ---------------------------------------------------------------- 每晚总结
@@ -2273,17 +2597,24 @@ class Hub {
   /** 生成「每日总结」任务指令：复盘所有目标与任务/子任务进度，规划明天的方向。 */
   _buildNightlyReviewInstruction(dateKey) {
     const goals = this.listGoals();
+    // 只支持两级：主目标编号，子目标缩进列在所属主目标下面。
+    const subGoals = goals.filter((goal) => goal.parentId);
+    const goalIds = new Set(goals.map((goal) => goal.id));
+    const rootGoals = goals.filter((goal) => !goal.parentId || !goalIds.has(goal.parentId));
+    const childrenByParent = new Map();
+    for (const goal of subGoals) {
+      if (!goalIds.has(goal.parentId)) continue;
+      if (!childrenByParent.has(goal.parentId)) childrenByParent.set(goal.parentId, []);
+      childrenByParent.get(goal.parentId).push(goal);
+    }
     const lines = [
       `【每日夜间总结】日期：${dateKey}（${localTimeZone()}）`,
       '现在是晚间复盘时间：请只做分析与规划，不要执行任务、不要修改文件、不要访问外部网站。',
       '',
-      `## 长期目标（${goals.length} 个）`,
+      `## 长期目标（${goals.length} 个｜含 ${subGoals.length} 个子目标）`,
     ];
-    goals.forEach((goal, index) => {
-      const scheduleText =
-        goal.schedule && goal.schedule.type === 'interval'
-          ? `每 ${goal.schedule.minutes} 分钟`
-          : `每天 ${goal.schedule && goal.schedule.time ? goal.schedule.time : '09:00'}`;
+    rootGoals.forEach((goal, index) => {
+      const scheduleText = describeSchedule(goal.schedule);
       const name = goalDisplayName(goal);
       const titleNote = goal.nickname && goal.nickname !== goal.title ? `（标题：${goal.title}）` : '';
       lines.push(
@@ -2297,6 +2628,11 @@ class Hub {
       if (recent.length) lines.push('   最近检查记录：', ...recent);
       if (goal.pendingApproval) {
         lines.push(`   待确认跟进：${util.truncate(goal.pendingApproval.reason || '', 120)}`);
+      }
+      for (const child of childrenByParent.get(goal.id) || []) {
+        lines.push(
+          `   - 子目标：${goalDisplayName(child)}（${child.id}）｜状态 ${child.status}｜计划 ${describeSchedule(child.schedule)}｜上次检查 ${child.lastCheckAt || '无'}（${child.lastCheckStatus || '无'}）｜上次结论：${util.truncate(child.lastSummary || '无', 200)}`,
+        );
       }
     });
 
@@ -2338,11 +2674,11 @@ class Hub {
       '',
       '请输出一份中文 Markdown，结构如下：',
       `# 每日总结 ${dateKey}`,
-      '## 1. 目标进度（逐个目标：已完成 / 进行中 / 受阻，并给出依据）',
+      '## 1. 目标进度（逐个目标（含子目标）：已完成 / 进行中 / 受阻，并给出依据）',
       '## 2. 任务与子任务复盘（今天的完成 / 失败 / 取消 / 滞留，瓶颈与原因）',
-      '## 3. 明天的工作方向（按目标分组，具体动作、优先级、预计产出）',
+      '## 3. 明天的工作方向（按目标分组（含子目标），具体动作、优先级、预计产出）',
       '## 4. 需要老板确认的事项（明天每个目标执行前的批准点）',
-      '## 5. 目标下一步细节（每个目标 1-3 条可执行动作 + 验收标准）',
+      '## 5. 目标下一步细节（每个目标（含子目标）1-3 条可执行动作 + 验收标准）',
       '不要执行任何操作，只输出总结。',
     );
     return lines.join('\n').slice(0, 16000);
@@ -2419,6 +2755,10 @@ class Hub {
       maxAttempts: 2,
       autoRetry: true,
       context: { nightlyReview: true, date: dateKey },
+    }, {
+      // 夜间总结正文会引用目标上次失败的「定时等待：2026-12-04 09:30 后派发」等时间，
+      // 不能据此把今晚的总结排到明天 09:30（task_k8dpna9i 事故）。
+      autoSchedule: false,
     });
     this.nightlyReview = {
       date: dateKey,
@@ -2468,7 +2808,7 @@ class Hub {
       goal.pausedUntil = null;
       goal.nextCheckAt = computeNextCheckAt(goal.schedule, timestamp);
       goal.updatedAt = protocol.nowIso();
-      this.broadcast('goal.updated', { goal: goalToJson(goal), at: goal.updatedAt });
+      this.broadcast('goal.updated', { goal: this._goalJson(goal), at: goal.updatedAt });
       this.log(
         'info',
         `长期目标暂停到期，自动恢复：${goal.id}（下次跟进 ${goal.nextCheckAt}）`,
@@ -2489,13 +2829,14 @@ class Hub {
       if (!Number.isFinite(due) || due > timestamp) continue;
       if (goal.runningTaskId) {
         const running = this.tasks.get(goal.runningTaskId);
-        if (running && !TERMINAL_TASK_STATUSES.has(running.status)) continue;
+        if (running && !TERMINAL_TASK_STATUSES.has(running.status) && !this._isFutureScheduledTask(running)) continue;
         goal.runningTaskId = null;
       }
-      // 目标每次执行前都要老板确认：已有待确认提案时保持不动，等用户批准/否决。
-      if (goal.pendingApproval) continue;
+      // 目标到点自主运行：不再生成「待确认跟进」提案，直接创建跟进任务。
+      // 只有决策性事项（大脑提问、任务提问、需要授权的动作）才进入收件箱等主人决定。
+      if (goal.pendingApproval) goal.pendingApproval = null;
       try {
-        this.requestGoalApproval(goal, { source: 'schedule' });
+        this.requestGoalCheck(goal.id, { manual: false });
         triggered.push(goal.id);
       } catch (err) {
         this.log('warn', `长期目标自动跟进失败：${goal.id}：${err && err.message ? err.message : err}`);
@@ -2509,7 +2850,18 @@ class Hub {
       if (goal.status === 'active') {
         if (goal.runningTaskId) {
           const task = this.tasks.get(goal.runningTaskId);
-          if (!task || TERMINAL_TASK_STATUSES.has(task.status)) goal.runningTaskId = null;
+          if (
+            !task
+            || TERMINAL_TASK_STATUSES.has(task.status)
+            || this._isFutureScheduledTask(task)
+          ) {
+            goal.runningTaskId = null;
+          }
+        }
+        // 旧版本的「待确认跟进」提案已废弃：目标改为到点自主运行。
+        if (goal.pendingApproval) {
+          goal.pendingApproval = null;
+          this.log('info', `清理已废弃的待确认跟进提案：${goal.id}`);
         }
         if (!goal.nextCheckAt) goal.nextCheckAt = computeNextCheckAt(goal.schedule);
       } else {
@@ -2582,11 +2934,23 @@ class Hub {
     goal.lastCheckStatus = task.status;
     goal.lastTaskId = task.id;
     goal.lastSummary = summary;
+    // 方案 1：验收通过才算完成 —— 从跟进结论里解析「验收结论 PASS/FAIL」并记入目标。
+    if (goal.target) {
+      const verdict = goalTarget.parseVerificationVerdict(summary);
+      if (verdict) {
+        goal.lastVerification = {
+          at,
+          taskId: task.id,
+          verdict,
+          excerpt: util.truncate(summary, 300),
+        };
+      }
+    }
     if (goal.status === 'active' && !stillRunning) {
       goal.nextCheckAt = computeNextCheckAt(goal.schedule, Date.now());
     }
     goal.updatedAt = protocol.nowIso();
-    this.broadcast('goal.updated', { goal: goalToJson(goal), at: goal.updatedAt });
+    this.broadcast('goal.updated', { goal: this._goalJson(goal), at: goal.updatedAt });
     this.log('info', `长期目标检查完成：${goal.id}（${task.status}）`);
     this._journalGoalCheck(goal, task, summary);
     this.schedulePersist();
@@ -2701,16 +3065,58 @@ class Hub {
   }
 
   /**
+   * 待裁决提问也可能只留在决策历史里（例如后续一轮模型输出空 ownerAsk 时，
+   * 运行态 ownerAsk 被保留修复前的旧版本清空）。收件箱会用同一规则回退显示，
+   * 这里也要能找回它，否则用户点选项会得到「当前没有等待主人决定的问题」。
+   */
+  /** 在决策历史里按 decisionId 精确找一条尚未回答的提问。 */
+  _findDecisionOwnerAsk(decisionId) {
+    const id = util.str(decisionId, 80).trim();
+    if (!id) return null;
+    const decision = util.arr(this.brain.decisions).find((item) => util.isPlainObject(item) && item.id === id);
+    if (!decision || !util.isPlainObject(decision.ownerAsk)) return null;
+    const ask = decision.ownerAsk;
+    if (!util.str(ask.text, 80)) return null;
+    if (util.str(ask.answeredAt, 40)) return null;
+    return ask;
+  }
+
+  _recoverPendingOwnerAsk(decisionId = null) {
+    if (decisionId) return this._findDecisionOwnerAsk(decisionId);
+    if (this.brain.ownerAsk) return this.brain.ownerAsk;
+    const decisions = util.arr(this.brain.decisions);
+    const reply = util.isPlainObject(this.brain.ownerReply) ? this.brain.ownerReply : null;
+    const replyAt = reply ? Date.parse(reply.at || '') : NaN;
+    const maxAgeMs = 24 * 60 * 60 * 1000;
+    for (let i = decisions.length - 1; i >= 0; i -= 1) {
+      const decision = decisions[i];
+      if (!util.isPlainObject(decision) || !util.isPlainObject(decision.ownerAsk)) continue;
+      const ask = decision.ownerAsk;
+      if (!util.str(ask.text, 80)) continue;
+      // 只看最近一次真正的提问：它已经点过选项/回复过就结束，绝不往回翻更早的提问，
+      // 否则陈旧问题会反复冒出来再次打扰主人。
+      if (util.str(ask.answeredAt, 40)) break;
+      const askAt = Date.parse(ask.at || decision.at || '');
+      if (!Number.isFinite(askAt) || Date.now() - askAt > maxAgeMs) break;
+      if (Number.isFinite(replyAt) && replyAt >= askAt) break;
+      return ask;
+    }
+    return null;
+  }
+
+  /**
    * 主人在通知栏/控制台里选择了 ownerAsk 的某个选项：
    * 记录选择供下一轮思考使用，并清除当前提问；没有选项时用 PATCH /api/brain {ownerAskAck:true} 确认。
    */
-  chooseBrainOwnerAsk(optionId) {
-    const ask = this.brain.ownerAsk;
+  chooseBrainOwnerAsk(optionId, decisionId = null) {
+    const ask = this._recoverPendingOwnerAsk(decisionId);
     if (!ask) throw badRequest('当前没有等待主人决定的问题');
     const id = util.str(optionId, 40).trim();
     if (!id) throw badRequest('缺少选项 id');
     const picked = util.arr(ask.options).find((item) => item && item.id === id);
     if (!picked) throw badRequest('无效的选项');
+    // 标记这条提问已被回答，避免从决策历史回退显示的旧提问在下一轮又出现。
+    ask.answeredAt = protocol.nowIso();
     this.brain.ownerReply = {
       optionId: picked.id,
       label: picked.label,
@@ -2718,7 +3124,10 @@ class Hub {
       goalId: ask.goalId || null,
       at: protocol.nowIso(),
     };
-    this.brain.ownerAsk = null;
+    const current = this.brain.ownerAsk;
+    if (current && (current === ask || (current.at === ask.at && current.text === ask.text))) {
+      this.brain.ownerAsk = null;
+    }
     const at = protocol.nowIso();
     this.broadcast('brain.updated', { brain: this.getBrain(), at });
     this.log('info', `主人选择（大脑提问）：${util.truncate(picked.label, 60)}`);
@@ -2730,10 +3139,12 @@ class Hub {
    * 主人回复大脑：可以是选项之外的文字，也可以在没有待决定问题时主动给方向
    * （例如「先放弃自动化，手动补投递」）。写入 ownerReply 供下一轮思考使用。
    */
-  replyBrainOwnerAsk(text) {
-    const ask = this.brain.ownerAsk || null;
+  replyBrainOwnerAsk(text, decisionId = null) {
+    const ask = decisionId ? this._findDecisionOwnerAsk(decisionId) : (this.brain.ownerAsk || null);
+    if (decisionId && !ask) throw badRequest('找不到这条待回答的问题，可能已经回答过了');
     const reply = util.str(text, MAX_OWNER_REPLY_LENGTH).trim();
     if (!reply) throw badRequest('缺少回复内容');
+    if (ask) ask.answeredAt = protocol.nowIso();
     this.brain.ownerReply = {
       optionId: null,
       label: util.truncate(reply, 40),
@@ -2742,7 +3153,10 @@ class Hub {
       goalId: ask && ask.goalId ? ask.goalId : null,
       at: protocol.nowIso(),
     };
-    this.brain.ownerAsk = null;
+    const current = this.brain.ownerAsk;
+    if (current && (!ask || current === ask || (current.at === ask.at && current.text === ask.text))) {
+      this.brain.ownerAsk = null;
+    }
     const at = protocol.nowIso();
     this.broadcast('brain.updated', { brain: this.getBrain(), at });
     this.log('info', `主人回复（大脑）：${util.truncate(reply, 60)}`);
@@ -3020,7 +3434,11 @@ class Hub {
       decision.assessment = parsed.assessment;
       decision.ownerAsk = parsed.ownerAsk;
       this.brain.lastAssessment = parsed.assessment;
-      this.brain.ownerAsk = parsed.ownerAsk;
+      // 已有待主人裁决的提醒，在主人应答/忽略前不能被后续轮次的空 ownerAsk 冲掉
+      // （模型经常在下一轮把 ownerAsk 输出为空字符串，会导致通知栏与概览里的待办凭空消失）。
+      if (parsed.ownerAsk) {
+        this.brain.ownerAsk = parsed.ownerAsk;
+      }
       if (this.brain.mode === 'auto') {
         this._applyBrainActions(decision, parsed.actions);
       } else {
@@ -3150,29 +3568,35 @@ class Hub {
           : null,
       };
     });
-    const goals = [...this.goals.values()].map((goal) => ({
-      id: goal.id,
-      title: goal.title,
-      nickname: goal.nickname || '',
-      status: goal.status,
-      schedule: goal.schedule,
-      nextCheckAt: goal.nextCheckAt || null,
-      lastCheckStatus: goal.lastCheckStatus || null,
-      lastSummary: util.truncate(goal.lastSummary || '', 400),
-      guidance: util.arr(goal.guidance).slice(-3).map((entry) => ({
-        text: util.str(entry && entry.text, 300),
-        createdAt: (entry && entry.createdAt) || null,
-      })),
-      taskIds: util.arr(goal.taskIds).slice(-20),
-      runningTaskId: goal.runningTaskId || null,
-      pendingApproval: goal.pendingApproval
-        ? {
-            reason: util.str(goal.pendingApproval.reason, 200),
-            at: goal.pendingApproval.at || null,
-          }
-        : null,
-      linkedStats: this._goalLinkedStats(goal),
-    }));
+    const goals = [...this.goals.values()].map((goal) => {
+      const parentGoal = goal.parentId ? this.goals.get(goal.parentId) : null;
+      return {
+        id: goal.id,
+        title: goal.title,
+        nickname: goal.nickname || '',
+        // 两级层级：子目标带上所属主目标，便于模型按「主目标 → 子目标」理解进度。
+        parentId: goal.parentId || null,
+        parentName: parentGoal ? goalDisplayName(parentGoal) : null,
+        status: goal.status,
+        schedule: goal.schedule,
+        nextCheckAt: goal.nextCheckAt || null,
+        lastCheckStatus: goal.lastCheckStatus || null,
+        lastSummary: util.truncate(goal.lastSummary || '', 400),
+        guidance: util.arr(goal.guidance).slice(-3).map((entry) => ({
+          text: util.str(entry && entry.text, 300),
+          createdAt: (entry && entry.createdAt) || null,
+        })),
+        taskIds: util.arr(goal.taskIds).slice(-20),
+        runningTaskId: goal.runningTaskId || null,
+        pendingApproval: goal.pendingApproval
+          ? {
+              reason: util.str(goal.pendingApproval.reason, 200),
+              at: goal.pendingApproval.at || null,
+            }
+          : null,
+        linkedStats: this._goalLinkedStats(goal),
+      };
+    });
     const approvals = this.listApprovals().map((entry) => ({
       goalId: entry.goalId,
       goalTitle: entry.goalTitle,
@@ -3235,6 +3659,13 @@ class Hub {
       notes,
       // 只喂未处理的老板批注：这是主人对你判断的修正，必须优先响应。
       reviewNotes: brainReviewNotes(this.reviewNotes),
+      // 按目标汇总（含未处理/已处理计数），供大脑提示词放在「长期目标」之前。
+      reviewNotesSummary: summarizeReviewNotesByGoal(this.reviewNotes, {
+        groupLimit: 8,
+        perGoal: 2,
+        textLimit: 280,
+        includeHandled: 1,
+      }),
       host: { user: os.userInfo().username, platform: process.platform },
     };
   }
@@ -3570,6 +4001,7 @@ class Hub {
           priority: 5,
           // 自主大脑新建任务默认 600s：300s 对多步文件/分析任务常常不够（task_yfllwarp 复盘）。
           timeoutSec: Number.isFinite(action.timeoutSec) ? action.timeoutSec : 600,
+          ...(action.notBefore ? { notBefore: action.notBefore } : {}),
           ...(requirements ? { requirements } : {}),
           context: { brain: true, reason: action.reason || '' },
         }, {
@@ -4753,6 +5185,34 @@ class Hub {
     return { commands };
   }
 
+  /**
+   * 在设备上用「可见浏览器」打开一个网址：扫码/登录授权（如 WhatsApp Web）时用。
+   * 只接受 http/https；设备必须在线且是桌面平台（Windows/macOS/Linux），手机不支持。
+   * @param {object} device
+   * @param {string} url
+   * @returns {{ok: true, commandId: string}}
+   */
+  openUrlOnDevice(device, url) {
+    const raw = typeof url === 'string' ? url.trim() : '';
+    if (!raw) throw badRequest('缺少网址');
+    if (raw.length > 2000) throw badRequest('网址过长（最多 2000 字符）');
+    const target = util.str(raw, 2000);
+    if (!/^https?:\/\//i.test(target)) throw badRequest('只支持 http/https 网址');
+    if (!device.online) throw conflict('设备不在线，无法打开浏览器');
+    const platform = String(device.platform || '').toLowerCase();
+    if (!AUTO_SERVICE_PLATFORMS.has(platform)) throw conflict('只有 Windows/macOS/Linux 设备支持打开网页');
+    const command = {
+      id: util.generateToken('cmd'),
+      type: 'open_url',
+      payload: { url: target },
+      at: protocol.nowIso(),
+    };
+    this.enqueueCommand(device, command);
+    this.touch(device);
+    this.schedulePersist();
+    return { ok: true, commandId: command.id };
+  }
+
   takeCommands(device, limit) {
     if (!device.commands.length) return [];
     return device.commands.splice(0, Math.max(1, limit));
@@ -4843,7 +5303,9 @@ class Hub {
     for (const task of [...this.tasks.values()]) {
       if (task.status !== TASK_STATUS.QUEUED) continue;
       const createdAt = task.createdAt ? Date.parse(task.createdAt) : NaN;
-      if (!Number.isFinite(createdAt) || now - createdAt < this.queuedTtlMs) continue;
+      // 排队寿命从「进入队列」算起：手动重试会把 queuedAt 重置，否则老任务一重试就立刻排队超时。
+      const queuedAt = task.queuedAt ? Date.parse(task.queuedAt) : createdAt;
+      if (!Number.isFinite(queuedAt) || now - queuedAt < this.queuedTtlMs) continue;
       const gate = this._planDependencyGate(task);
       if (gate && !gate.missingOnly) continue;
       const hours = Math.max(1, Math.round(this.queuedTtlMs / 3600000));
@@ -5229,6 +5691,7 @@ class Hub {
       assignedDeviceId: null,
       assignedDeviceName: null,
       createdAt: now,
+      queuedAt: now,
       updatedAt: now,
       startedAt: null,
       finishedAt: null,
@@ -5238,6 +5701,8 @@ class Hub {
       output: null,
       error: null,
       autoRetry: input.autoRetry !== false,
+      // 定时任务：notBefore（ms）之前只排队、不派发；null 表示立即派发。
+      notBefore: null,
       progress: null,
       parentTaskId: input.parentTaskId ? String(input.parentTaskId) : null,
       childTaskIds: [],
@@ -5269,6 +5734,29 @@ class Hub {
       // 自主任务授权（Mandate）：owner/目标跟进=明确授权，brain* = 推断授权（受策略约束）。
       mandate: normalizeMandate(internal.mandate) || this._buildMandate('owner'),
     };
+    // 定时执行：指令里写了「请在 2026-12-03 09:30 执行 …」时，任务先排队到点再派发，
+    // 避免像 task_ywgh3iza 那样凌晨把「明早 09:30 投递」直接丢给手机、手机只能反问。
+    // 系统生成的任务（夜间总结、目标跟进）正文里会带历史时间，调用方用
+    // internal.autoSchedule === false 明确关闭自动识别，避免被排到历史的「定时等待」时间。
+    const requestedNotBefore = normalizeNotBefore(input.notBefore, Date.now());
+    if (input.notBefore !== undefined && input.notBefore !== null && input.notBefore !== '' && !requestedNotBefore.ok) {
+      throw badRequest(requestedNotBefore.error);
+    }
+    const allowAutoSchedule = internal.autoSchedule !== false;
+    const detectedSchedule = requestedNotBefore.ms || !allowAutoSchedule
+      ? null
+      : parseScheduledTime(task.instruction, Date.now());
+    const notBeforeMs = requestedNotBefore.ms || (detectedSchedule ? detectedSchedule.at : null);
+    if (notBeforeMs) {
+      task.notBefore = notBeforeMs;
+      task.events.push({
+        at: protocol.nowIso(),
+        type: 'scheduled',
+        message: requestedNotBefore.ms
+          ? `定时任务：${formatScheduledAt(notBeforeMs)} 后派发（notBefore）`
+          : `定时任务：检测到指令里的执行时间 ${formatScheduledAt(notBeforeMs)}（到点前不派发）`,
+      });
+    }
     // 指令点名设备（昵称/名称/标签/id）：优先于下拉选择器以及跟进继承来的 deviceId。
     // 用户写「用 mika 工作机」时，不应该被界面上一次选择或源任务的硬 pin 带偏。
     // 计划子任务已由父任务/规划器确定设备时不做二次点名覆盖，避免子任务文案里的
@@ -5317,10 +5805,23 @@ class Hub {
     const pinnedDevice = goalPin && goalPin.deviceId ? this.devices.get(goalPin.deviceId) : null;
     const goalPinIsPhone = Boolean(pinnedDevice && this._isPhoneDevice(pinnedDevice));
     const pinLabel = pinnedDevice ? deviceDisplayName(pinnedDevice) : (goalPin && goalPin.deviceId) || '';
+    // 目标是手机、指令只引用电脑本地文件（没有电脑命令）时，设备代理会把文件推到手机
+    // Download 并改写路径；此时不能因为出现「Windows 路径」就把任务改派母机。
+    const explicitPhoneTarget = Boolean(
+      (mention && this._isPhoneDevice(this.devices.get(mention.deviceId)))
+      || goalPinIsPhone
+      || (task.requirements.deviceId && this._isPhoneDevice(this.devices.get(task.requirements.deviceId))),
+    );
+    const phoneFileRefOnly = Boolean(
+      pcOnlyReasonText
+      && hasInstructionFileReference(task.instruction)
+      && !pcOnlyCommandReason(task.instruction)
+      && explicitPhoneTarget,
+    );
     if (
       goalPin
       && goalPin.deviceId
-      && !(pcOnlyReasonText && goalPinIsPhone)
+      && !(pcOnlyReasonText && goalPinIsPhone && !phoneFileRefOnly)
       && task.requirements.deviceId !== goalPin.deviceId
     ) {
       const previousDeviceId = task.requirements.deviceId || null;
@@ -5334,7 +5835,7 @@ class Hub {
           : `长期目标「${goalDisplayName(goalPin)}」固定工作机「${pinLabel}」→ 锁定`,
       });
     }
-    if (pcOnlyReasonText) {
+    if (pcOnlyReasonText && !phoneFileRefOnly) {
       const currentDevice = task.requirements.deviceId ? this.devices.get(task.requirements.deviceId) : null;
       if (!currentDevice || this._isPhoneDevice(currentDevice)) {
         const previousLabel = currentDevice ? deviceDisplayName(currentDevice) : '';
@@ -5367,6 +5868,16 @@ class Hub {
             + `→ 未锁定手机，继续由「${deviceDisplayName(currentDevice)}」执行`,
         });
       }
+    } else if (phoneFileRefOnly) {
+      const targetDevice = task.requirements.deviceId ? this.devices.get(task.requirements.deviceId) : null;
+      task.events.push({
+        at: protocol.nowIso(),
+        type: 'host-guard',
+        message:
+          `指令引用了电脑文件（${pcOnlyReasonText}），但目标是手机`
+          + (targetDevice ? `「${deviceDisplayName(targetDevice)}」` : '')
+          + '：保留手机执行，设备代理会把文件推到手机 Download 并改写路径',
+      });
     }
     // 规划子任务兜底：太短的 timeoutSec（如 60/90/180s）会让长任务必然超时。
     const planFloor = this._planSubtaskTimeoutFloor(task);
@@ -5473,6 +5984,16 @@ class Hub {
     if (input.split === false) return false;
     if (input.split === true) return true;
     const instruction = typeof input.instruction === 'string' ? input.instruction : '';
+    // 未来定时任务必须在创建时保持普通任务：createPlanTask 不处理 notBefore，
+    // 一旦拆分会把「明早 09:30」的计划立刻派发（task_6qmlrak1 重建事故）。
+    const requested = normalizeNotBefore(input.notBefore, Date.now());
+    if (input.notBefore !== undefined && input.notBefore !== null && input.notBefore !== '') {
+      if (!requested.ok) return false; // 非法 notBefore 交给 createTask 报 400
+      if (requested.ms && requested.ms > Date.now()) return false;
+    } else {
+      const detected = parseScheduledTime(instruction, Date.now());
+      if (detected && detected.at > Date.now()) return false;
+    }
     const timeoutSec = Number(input.timeoutSec) || 0;
     return instruction.length >= this.splitThresholdChars || timeoutSec >= this.splitTimeoutSec;
   }
@@ -5998,7 +6519,7 @@ class Hub {
       if (goal.lastTaskId === taskId) goal.lastTaskId = null;
       goal.updatedAt = protocol.nowIso();
       touched = true;
-      this.broadcast('goal.updated', { goal: goalToJson(goal) });
+      this.broadcast('goal.updated', { goal: this._goalJson(goal) });
     }
     if (touched) this.schedulePersist();
   }
@@ -6211,8 +6732,48 @@ class Hub {
   }
 
   /** 为 queued 任务计算候选并派发；无匹配保持 queued 并记录原因。 */
+  /**
+   * 定时任务到点扫描：把 notBefore 已到期的排队任务重新送进路由。
+   * 到点后清空 notBefore，避免每 30s 重复触发；若依赖/授权仍不满足，交给既有闸门继续排队。
+   */
+  runScheduledTasks() {
+    const now = Date.now();
+    let changed = false;
+    for (const task of this.tasks.values()) {
+      if (task.status !== TASK_STATUS.QUEUED) continue;
+      if (!task.notBefore || now < task.notBefore) continue;
+      if (task.archived || task.trashedAt) continue;
+      const dueText = formatScheduledAt(task.notBefore);
+      task.notBefore = null;
+      task.updatedAt = protocol.nowIso();
+      this._pushTaskEvent(task, 'scheduled-due', `定时任务到点（${dueText}），开始派发`);
+      this.broadcast('task.updated', { task: this.taskToJson(task) });
+      // 到点后才是真正开始执行：此刻才把定时任务登记为目标的 runningTaskId。
+      if (task.goalId) this._registerGoalTask(task.goalId, task);
+      this.routeTask(task);
+      changed = true;
+    }
+    if (changed) this.schedulePersist();
+  }
+
   routeTask(task) {
     if (task.status !== TASK_STATUS.QUEUED) return task;
+    // 定时任务（notBefore）：到点前保持排队，不占用设备、不触发手机提前执行。
+    if (task.notBefore && Date.now() < task.notBefore) {
+      const reason = `定时等待：${formatScheduledAt(task.notBefore)} 后派发`;
+      const sameReason = Boolean(task.route) && task.route.reason === reason;
+      task.status = TASK_STATUS.QUEUED;
+      task.assignedDeviceId = null;
+      task.assignedDeviceName = null;
+      task.route = { reason, candidates: [], excluded: [] };
+      if (!sameReason) {
+        task.updatedAt = protocol.nowIso();
+        this._pushTaskEvent(task, 'queued', reason);
+        this.broadcast('task.updated', { task: this.taskToJson(task) });
+        this.schedulePersist();
+      }
+      return task;
+    }
     // 绝对派发预算：即使 attempts 被重启/自重启路径改写，也不允许无限派发。
     if (task.attempts >= task.maxAttempts) {
       this._finishTask(task, TASK_STATUS.FAILED, {
@@ -6435,6 +6996,29 @@ class Hub {
 
     const device = this.devices.get(pickedCandidate.deviceId);
     if (!device) return task;
+
+    // 目标主机已有近似相同的任务在运行：直接拒绝本次派发，避免同一台主机并发执行重复任务。
+    // （设备端只按 taskId 去重，不同 taskId 的重复指令仍会被接收；这里在 Hub 侧兜底。）
+    if (!(task.context && task.context.allowDuplicate === true)) {
+      const duplicate = this._activeDuplicateOnDevice(task, device);
+      if (duplicate) {
+        const dupText = `目标主机「${deviceDisplayName(device)}」已有相同任务在运行（${duplicate.id}）`;
+        this._finishTask(task, TASK_STATUS.FAILED, {
+          error: `duplicate_task: ${dupText}，已拒绝重复派发`,
+          eventMessage: `拒绝重复派发：${dupText}`,
+        });
+        this.pushNotice({
+          source: 'hub',
+          key: `duplicate-task:${task.id}`,
+          title: '已拒绝重复派发任务',
+          detail: `${dupText}，已自动拒绝本次派发。等原任务结束后再重试，或先取消原任务。`,
+          tab: 'tasks',
+          ttlSec: 3600,
+        });
+        this.log('warn', `拒绝重复派发：${task.id} → ${device.id}（已有 ${duplicate.id}）`);
+        return task;
+      }
+    }
 
     const now = protocol.nowIso();
     task.attempts += 1;
@@ -6754,6 +7338,27 @@ class Hub {
   }
 
   /**
+   * 目标主机上是否已有「近似相同」的任务在运行/排队。
+   * 判定与自主大脑去重一致：去标点后前 60 字相同/包含，或字符 bigram Jaccard ≥ 0.85。
+   * 排除任务自身（同一任务的重试），只统计非终态任务。
+   */
+  _activeDuplicateOnDevice(task, device) {
+    if (!task || !device) return null;
+    const normalized = this._normalizeForDedupe(task.instruction);
+    if (!normalized) return null;
+    for (const other of this.tasks.values()) {
+      if (other.id === task.id) continue;
+      if (other.assignedDeviceId !== device.id) continue;
+      if (!ACTIVE_TASK_STATUSES.has(other.status)) continue;
+      const otherText = this._normalizeForDedupe(other.instruction);
+      if (!otherText) continue;
+      if (otherText.startsWith(normalized) || normalized.startsWith(otherText)) return other;
+      if (this._instructionSimilarity(task.instruction, other.instruction) >= 0.85) return other;
+    }
+    return null;
+  }
+
+  /**
    * ack 超时：
    * - 设备离线/不存在 → 按协议重新调度（保留原有语义）。
    * - 设备在线但忙碌（任务还在排队） → 不重派，重投同一个 command（同一 id），指数退避等待；
@@ -6998,6 +7603,20 @@ class Hub {
     if (device) this.enqueueCommand(device, this._buildCancelCommand(task, 'timeout'));
   }
 
+  /**
+   * 从已完成任务的输出里识别「结尾在问主人」的那一句（P0-5）。
+   * 规划父/子任务、大脑咨询、每日总结不打扰：它们的输出由各自面板承载，
+   * 而且这些任务的输出里本来就常带反问句，识别出来只会变成噪音。
+   * @param {object} task
+   * @returns {object|null}
+   */
+  _captureOwnerQuestion(task) {
+    if (!util.isPlainObject(task) || !util.isPlainObject(task.output)) return null;
+    if (task.isPlan || task.parentTaskId || task.consult) return null;
+    if (task.context && task.context.nightlyReview) return null;
+    return detectOwnerQuestion(task.output, { now: task.finishedAt || protocol.nowIso() });
+  }
+
   _finishTask(task, status, { output, error, eventMessage } = {}) {
     const wasActive = task.status === TASK_STATUS.RUNNING || task.status === TASK_STATUS.WAITING;
     this._clearTaskTimers(task.id);
@@ -7026,6 +7645,8 @@ class Hub {
     if (wasActive) this._adjustLoad(task.assignedDeviceId, -1);
     if (status === TASK_STATUS.COMPLETED) {
       task.progress = { message: '任务完成', percent: 100, logs: [], at: task.finishedAt };
+      // 任务结尾的主人提问（P0-5）：存成待回答项，前端直接弹「是 / 否 / 其它」。
+      task.pendingQuestion = this._captureOwnerQuestion(task);
       // 项目亲和：记住该项目最近一次成功执行的设备（母机/对应主机），下次同项目任务优先回去。
       const project = this._taskProject(task);
       if (project && task.assignedDeviceId) {
@@ -7115,6 +7736,49 @@ class Hub {
     if (task.parentTaskId) this._updateParentTask(task);
     this.schedulePersist();
     return task;
+  }
+
+  /**
+   * 回答「任务完成后的提问」（P0-5）：主人不必打开任务抽屉手动续做。
+   * - 是 → 把「是，请继续」作为跟进任务派给同一设备（自动继续这一线索）；
+   * - 否 → 只关闭提问，不创建任务；
+   * - 其它 → 带上主人填写的文本继续执行。
+   * @param {object} task
+   * @param {{choice?:string, text?:string}} input
+   * @returns {{task:object, followUp:object|null}}
+   */
+  replyTaskQuestion(task, input = {}) {
+    if (!task) throw notFound('任务不存在');
+    const question = normalizeQuestion(task.pendingQuestion);
+    if (!question || !isQuestionPending(question)) throw conflict('这个任务没有待回答的提问');
+    if (!TERMINAL_TASK_STATUSES.has(task.status)) throw conflict('任务还在执行，暂时不能回答完成后的提问');
+    const body = util.isPlainObject(input) ? input : {};
+    const choice = normalizeQuestionChoice(body.choice);
+    if (!choice) throw badRequest('回答类型只支持 yes / no / other');
+    const text = util.str(body.text, 4000).trim();
+    if (choice === 'other' && !text) throw badRequest('选择「其它」时需要填写回答内容');
+    const answeredAt = protocol.nowIso();
+    const answered = { ...question, answeredAt, answeredChoice: choice };
+    let followUp = null;
+    if (choice !== 'no') {
+      // 回答=继续：createFollowUp 会把上一轮输出一起带给执行设备，无需主人重述上下文。
+      followUp = this.createFollowUp(task, {
+        instruction: buildQuestionReplyInstruction(question, choice, text),
+      });
+      answered.replyTaskId = followUp.id;
+    }
+    task.pendingQuestion = answered;
+    task.updatedAt = answeredAt;
+    this._pushTaskEvent(
+      task,
+      'progress',
+      choice === 'no' ? '主人回答：否（不再继续）' : `主人回答：${choice === 'yes' ? '是' : text}，已转入跟进任务`,
+    );
+    this.broadcast('task.updated', { task: this.taskToJson(task) });
+    this.broadcast('attention.updated', { attention: this.attention(), at: protocol.nowIso() });
+    this.schedulePersist();
+    this.log('info', `任务提问已回答：${task.id}（${choice}）`);
+    return { task, followUp };
   }
 
   attachExternalResult(task, input = {}) {
@@ -7282,6 +7946,8 @@ class Hub {
     }
     this._clearTaskTimers(task.id);
     task.status = TASK_STATUS.QUEUED;
+    // 排队寿命从重试时刻重新计时（否则几十小时前创建的旧任务一重试就被判「排队超时」）。
+    task.queuedAt = protocol.nowIso();
     task.attempts = 0;
     task.assignedDeviceId = null;
     task.assignedDeviceName = null;
@@ -7300,6 +7966,8 @@ class Hub {
     this.broadcast('task.updated', { task: this.taskToJson(task) });
     this.log('info', `任务重试：${task.id}`);
     this.routeTask(task);
+    // 重试任务同样挂回目标的在途任务，避免目标到点时再建一条重复跟进。
+    if (task.goalId) this._registerGoalTask(task.goalId, task);
     // 重试成功后推进计划：原本因失败依赖而暂停的后续子任务重新进入路由。
     if (task.parentTaskId) this._updateParentTask(task);
     this.schedulePersist();

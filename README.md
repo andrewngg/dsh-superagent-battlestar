@@ -9,7 +9,7 @@ A private, multi-device AI butler for DeepSeek Harness: capability-aware routing
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A518-339933)](package.json)
 [![DSH Plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-4B67B4)](docs/DSH-PLUGIN.md)
-[![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84)](dist/BattleStar-0.1.8.apk)
+[![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84)](dist/BattleStar-0.1.10.apk)
 
 - 🧠 **Capability manifests** — every device registers its `models`, `profiles`, `gateways`, `skills`, resources and concurrency limits.
 - 🟢 **Online detection** — 10s heartbeat, 30s TTL; offline work is re-queued automatically and devices come back online by themselves.
@@ -182,7 +182,7 @@ The worker only needs the hub URL, join code and role. It does **not** need its 
 ### Phone controller (APK / browser)
 
 - Browser: `http://<hub-ip>:7317/m?token=<admin-token>` — can be added to the home screen.
-- APK: [`dist/BattleStar-0.1.8.apk`](dist/BattleStar-0.1.8.apk) (Android 8+, test-signed). Build/install notes: `docs/APK.md`.
+- APK: [`dist/BattleStar-0.1.10.apk`](dist/BattleStar-0.1.10.apk) (Android 8+, test-signed). Build/install notes: `docs/APK.md`.
 - On first launch the APK scans the same Wi-Fi `/24` for a hub on port 7317; then just enter the admin token. Discovery can also be run manually.
 - While tasks run the notification bar shows a progress notification; completions/failures push native alerts. Android 13+ needs notification permission.
 - "Settings → Phone notifications (APK)" enables a persistent notification: task progress while busy, `X online · Y idle` otherwise.
@@ -195,6 +195,7 @@ The worker only needs the hub URL, join code and role. It does **not** need its 
 
 - read-only dashboard: hub status (running/stopped, origin, plugin-managed), online devices (nickname, status, load, last heartbeat), task stats and recent tasks; refreshed every 5s;
 - "Restart Hub" works for both plugin-managed and externally started hubs by calling `POST /api/system/restart` (in-process re-exec loads new code); "Stop Hub" only stops a plugin-started process;
+- One Hub per data directory: a second process pointed at the same `--data-dir` refuses to start with a clear error (lock file `hub.lock.json`); `/api/system/restart` hands the lock over seamlessly. This prevents two hubs from overwriting the same `state.json`, which makes tasks look stuck or lost;
 - "Open console in browser" 302-redirects through the plugin route to the hub console with the admin token attached; task dispatch, device management and task details happen in the browser console;
 - guide tab generates per-role setup commands with the current hub URL and join code pre-filled;
 - settings tab stores the GitHub token and model API keys in **Harness credentials** (never in project files, never echoed);
@@ -227,7 +228,7 @@ super-butler/
 ├─ shared/                 # manifest normalization / matching / scoring
 ├─ dsh-plugin/             # DSH bundle: sidebar dashboard + private key settings
 ├─ android/                # APK project + manual build pipeline
-├─ dist/                   # built artifacts: BattleStar-0.1.8.apk, icon-512.png
+├─ dist/                   # built artifacts: BattleStar-0.1.10.apk, icon-512.png
 ├─ scripts/                # demo.js / smoke-test.js / simulate-devices.js / screenshots
 ├─ docs/                   # INSTALL / WORKER-SETUP / PROTOCOL / ARCHITECTURE / DEPLOY / APK / ...
 ├─ CREDITS.md
@@ -310,10 +311,10 @@ node scripts/demo.js
 
 Current status on a clean checkout:
 
-- **533/533** tests pass across `hub/test`, `device-agent/test` and `shared/test` (62 test files);
-- **dsh-plugin/test**: 45 cases (44 pass; 1 real `git push` integration test skips in constrained sandboxes and should pass normally);
+- **602/602** tests pass across `hub/test` (excluding the sandbox-blocked spawn-based integration case in `goal-target.test.js`), `device-agent/test` and `shared/test`;
+- **dsh-plugin/test**: 48 cases (47 pass; 1 real `git push` integration test skips in constrained sandboxes and should pass normally);
 - `scripts/smoke-test.js` covers register → capability routing → TTL offline → queued with `route.excluded` → auto-complete when a device returns → SSE first frame;
-- APK static checks: `com.superbutler.app`, minSdk 26, targetSdk 36, versionCode 9, versionName 0.1.8 (144,309 bytes), `apksigner` v1+v2+v3 and `zipalign` verified.
+- APK static checks: `com.superbutler.app`, minSdk 26, targetSdk 36, versionCode 11, versionName 0.1.10, `apksigner` v1+v2+v3 and `zipalign` verified.
 
 ## Goals
 
@@ -322,7 +323,7 @@ Beyond one-shot tasks the console manages **long-running goals**: the hub automa
 - create with title, description, schedule (**daily HH:mm** or **every N minutes/hours**) and optional task requirements;
 - per-goal actions: **check now**, **pause** (skip next / pause one day / pause until a time / pause indefinitely), **resume**, **guidance** (append a direction that every later check receives), **stop**, **delete**;
 - **pin a device**: a goal can require a specific worker (e.g. always run on the phone); goal-linked tasks are forced onto that device, and the pin overrides instruction-level device mentions;
-- automatic checks scan due goals every 30s; a goal with a running check is skipped; missed checks during hub downtime are not back-filled;
+- automatic checks scan due goals every 30s and dispatch the follow-up directly (autonomous — no manual approval step); a goal with a running check is skipped; missed checks during hub downtime are not back-filled; only decision-type events (owner questions, task questions, blocked authorizations) surface in the inbox for you;
 - linked tasks and `linkedStats` (running / completed / failed / waiting / plan progress) are shown in the goal detail; tasks can be linked/unlinked manually.
 
 ## Journal

@@ -30,6 +30,7 @@ const {
   parseBrainReply,
 } = require('../lib/brain.js');
 const { createHub } = require('../lib/hub.js');
+const attentionLib = require('../lib/attention.js');
 const { startTestHub, request, adminHeaders } = require('./_helpers.js');
 
 const ASSESSMENT = {
@@ -136,6 +137,7 @@ test('normalizeOwnerAsk：字符串/对象归一化，空值返回 null，超长
     at: '2026-01-01T00:00:00.000Z',
     goalId: 'goal_1',
     options: null,
+    answeredAt: null,
   });
 
   const long = normalizeOwnerAsk('y'.repeat(MAX_OWNER_ASK_LENGTH + 100));
@@ -213,6 +215,7 @@ test('restoreBrain：自适应新字段容错恢复（裁剪 + 归一化）', ()
     at: '2026-01-31T00:00:00.000Z',
     goalId: 'goal_1',
     options: null,
+    answeredAt: null,
   });
 
   // 非法值回退
@@ -459,8 +462,153 @@ test('ownerAsk 写入大脑状态、决策历史与持久化，ownerAskAck 清�
   assert.equal(hub.serializeState().brain.ownerAsk, null);
 });
 
-test('手动思考不受跳过规则影响，但同样更新节律', async (t) => {
-  const calls = [];
+test('后续轮次的空 ownerAsk 不会清掉尚未处理的待裁决提醒', async (t) => {
+  const askText = '请选择反腐AI数据源方向：A 接政府 API / B 暂用 USASpending / C 先优化前端';
+  const replies = [stepReply({ ownerAsk: askText }), stepReply({ ownerAsk: '' }), stepReply({ ownerAsk: '   ' })];
+  const hub = await newHub(t, {
+    brainThink: async () => replies.shift() || stepReply({ ownerAsk: '' }),
+  });
+
+  const first = await hub.requestBrainThink();
+  assert.equal(first.error, null);
+  assert.equal(hub.getBrain().ownerAsk.text, askText);
+
+  const second = await hub.requestBrainThink();
+  assert.equal(second.ownerAsk, null, '新决策仍如实记录模型这一轮没有提问');
+  assert.equal(hub.getBrain().ownerAsk.text, askText, '尚未处理的待裁决提醒应保留');
+  assert.equal(hub.serializeState().brain.ownerAsk.text, askText);
+
+  // 只有主人应答/忽略（ownerAskAck）才清除。
+  hub.updateBrain({ ownerAskAck: true });
+  assert.equal(hub.getBrain().ownerAsk, null);
+});
+
+test('运行态 ownerAsk 被清空时，仍可用决策历史里的未回应提问做选择/回复', async (t) => {
+  const hub = await newHub(t, { brainThink: async () => stepReply({ ownerAsk: '' }) });
+  const at = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  hub.brain.decisions.push({
+    id: 'brain_historical',
+    at,
+    trigger: 'schedule',
+    ownerAsk: {
+      text: '请选择反腐AI数据源方向：A 接政府 API / B 暂用 USASpending',
+      at,
+      goalId: 'goal_2yrxsavv',
+      options: [
+        { id: 'o1', label: 'A 接政府 API', detail: '真实数据，3-5 天' },
+        { id: 'o2', label: 'B 暂用 USASpending 演示', detail: '当天可用但非大马' },
+      ],
+    },
+  });
+  hub.brain.ownerAsk = null;
+
+  // 选择历史提问里的选项：记录 ownerReply，并清掉运行态提问。
+  const picked = hub.chooseBrainOwnerAsk('o2');
+  assert.equal(picked.ownerReply.optionId, 'o2');
+  assert.equal(picked.ownerReply.label, 'B 暂用 USASpending 演示');
+  assert.match(picked.ownerReply.question, /请选择反腐AI数据源方向/);
+  assert.equal(picked.ownerAsk, null);
+  // 选中后旧提问要打上 answeredAt，收件箱回退不能再把同一条摆出来。
+  const historical = hub.brain.decisions.find((item) => item.id === 'brain_historical');
+  assert.ok(historical.ownerAsk.answeredAt);
+  const attentionItems = attentionLib.buildAttention({ tasks: new Map(), goals: new Map(), brain: hub.brain, nowMs: Date.now() }).items;
+  assert.equal(attentionItems.some((item) => item.kind === 'owner_ask'), false);
+
+  // 没有未回应提问时，选择仍按原错误拒绝。
+  hub.brain.ownerReply = null;
+  hub.brain.decisions = [];
+  assert.throws(() => hub.chooseBrainOwnerAsk('o1'), /当前没有等待主人决定的问题/);
+});
+
+test('收件箱只回退最近一次提问：最近一次已答时不再翻出更早的旧问题', async (t) => {
+  const hub = await newHub(t, { brainThink: async () => stepReply({ ownerAsk: '' }) });
+  const older = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+  const newer = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  hub.brain.decisions.push(
+    {
+      id: 'brain_old_ask',
+      at: older,
+      ownerAsk: { text: '旧问题：要不要暂停反腐AI？', at: older, options: [{ id: 'o1', label: '暂停' }] },
+    },
+    {
+      id: 'brain_new_ask',
+      at: newer,
+      ownerAsk: { text: '新问题：反腐AI数据源选哪个？', at: newer, options: [{ id: 'o1', label: '网页采集' }] },
+    },
+  );
+  hub.brain.ownerAsk = null;
+
+  const itemsFor = () => attentionLib.buildAttention({
+    tasks: new Map(),
+    goals: new Map(),
+    brain: hub.brain,
+    nowMs: Date.now(),
+  }).items;
+
+  // 最近一次提问已回答：收件箱不应再回退更早的旧问题。
+  hub.brain.decisions[1].ownerAsk.answeredAt = new Date().toISOString();
+  assert.equal(itemsFor().some((item) => item.kind === 'owner_ask'), false);
+
+  // 最近一次提问未回答：只显示最近这一次。
+  hub.brain.decisions[1].ownerAsk.answeredAt = null;
+  const item = itemsFor().find((entry) => entry.kind === 'owner_ask');
+  assert.ok(item);
+  assert.match(item.detail, /新问题/);
+});
+
+test('HTTP 可按 decisionId 定向回答历史提问', async (t) => {
+  const env = await startTestHub(t, { brainThink: makeThinker(stepReply({ ownerAsk: '' })) });
+  const headers = adminHeaders(env);
+  const at = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  env.hub.brain.decisions.push({
+    id: 'brain_hist_http',
+    at,
+    ownerAsk: {
+      text: '请选择反腐AI路线：继续网页采集 / 暂停',
+      at,
+      options: [{ id: 'o1', label: '继续网页采集' }],
+    },
+  });
+  env.hub.brain.ownerAsk = null;
+
+  const reply = await request(env.base, 'POST', '/api/brain/owner-ask/reply', {
+    headers,
+    body: { decisionId: 'brain_hist_http', text: '继续网页采集，不暂停；采集频次每月1日09:00' },
+  });
+  assert.equal(reply.status, 200, reply.text);
+  assert.match(reply.json.brain.ownerReply.text, /继续网页采集/);
+  const decision = env.hub.brain.decisions.find((item) => item.id === 'brain_hist_http');
+  assert.ok(decision.ownerAsk.answeredAt);
+  const attention = attentionLib.buildAttention({
+    tasks: new Map(),
+    goals: new Map(),
+    brain: env.hub.brain,
+    nowMs: Date.now(),
+  }).items;
+  assert.equal(attention.some((item) => item.kind === 'owner_ask'), false);
+
+  // 同一条已经回答过：再次回答应 400，不能重复消费。
+  const again = await request(env.base, 'POST', '/api/brain/owner-ask/reply', {
+    headers,
+    body: { decisionId: 'brain_hist_http', text: '再答一次' },
+  });
+  assert.equal(again.status, 400);
+
+  // choose 同样支持 decisionId。
+  env.hub.brain.decisions.push({
+    id: 'brain_hist_choose',
+    at,
+    ownerAsk: { text: '请选择路线', at, options: [{ id: 'o2', label: '继续网页采集' }] },
+  });
+  const choose = await request(env.base, 'POST', '/api/brain/owner-ask/choose', {
+    headers,
+    body: { decisionId: 'brain_hist_choose', optionId: 'o2' },
+  });
+  assert.equal(choose.status, 200, choose.text);
+  assert.equal(choose.json.brain.ownerReply.optionId, 'o2');
+});
+
+test('手动思考不受跳过规则影响，但同样更新节律', async (t) => {  const calls = [];
   const hub = await newHub(t, { brainThink: makeThinker(stepReply(), calls) });
 
   await hub.requestBrainThink();

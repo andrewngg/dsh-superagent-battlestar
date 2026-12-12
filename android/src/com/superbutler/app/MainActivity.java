@@ -54,7 +54,7 @@ import java.util.Locale;
 public class MainActivity extends Activity {
 
     private static final String TAG = "SuperButler";
-    private static final String APP_VERSION = "0.1.8";
+    private static final String APP_VERSION = "0.1.10";
     private static final String SETUP_URL = "file:///android_asset/setup.html";
     private static final String ERROR_BASE = "file:///android_asset/error.html";
     private static final String ASSET_BASE = "file:///android_asset/";
@@ -225,7 +225,7 @@ public class MainActivity extends Activity {
         // 页面尚未加载出实际内容（本地配置页/错误页/加载中）：保留待处理标记，等 onPageFinished
         if (url == null || url.startsWith(ASSET_BASE) || webView.getProgress() < 100) return;
         if ("reminders".equals(tab) || "tasks".equals(tab)
-                || "goals".equals(tab) || "overview".equals(tab)) {
+                || "goals".equals(tab) || "overview".equals(tab) || "developer".equals(tab)) {
             // 卡住提醒/目标审批点进来时直接落到对应页
             try {
                 webView.evaluateJavascript(
@@ -525,6 +525,34 @@ public class MainActivity extends Activity {
         return hubHost != null && host.equalsIgnoreCase(hubHost);
     }
 
+    /**
+     * 只有和 Hub 完全同源（host + 端口一致）的页面留在 WebView 内。
+     *
+     * <p>同一台母机上还有 ComfyUI（8188）、DSH Web（53032）等其它端口的网页服务；
+     * 它们不是管家页面，点链接时应交给系统浏览器打开，而不是塞进 APK 的 WebView。</p>
+     */
+    private boolean isHubOrigin(Uri uri) {
+        if (!isHubHost(uri)) return false;
+        String hub = currentHub();
+        if (hub.isEmpty()) return false;
+        int hubPort = effectivePort(Uri.parse(hub));
+        int targetPort = effectivePort(uri);
+        return hubPort > 0 && hubPort == targetPort;
+    }
+
+    /** Uri 的实际端口：显式端口优先，否则按 scheme 取默认端口（http 80 / https 443）。 */
+    private static int effectivePort(Uri uri) {
+        if (uri == null) return -1;
+        int port = uri.getPort();
+        if (port > 0) return port;
+        String scheme = uri.getScheme();
+        if (scheme == null) return -1;
+        scheme = scheme.toLowerCase(Locale.ROOT);
+        if ("http".equals(scheme)) return 80;
+        if ("https".equals(scheme)) return 443;
+        return -1;
+    }
+
     private void openExternally(Uri uri) {
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, uri));
@@ -632,7 +660,8 @@ public class MainActivity extends Activity {
             String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
             String url = uri.toString();
             if ("http".equals(scheme) || "https".equals(scheme)) {
-                if (isHubHost(uri)) {
+                // 管家页面（同 host + 同端口）留在 WebView；母机上其它端口的网页服务用系统浏览器打开
+                if (isHubOrigin(uri)) {
                     syncBridgeForUrl(url);
                     return false;
                 }
@@ -958,6 +987,34 @@ public class MainActivity extends Activity {
                 @Override
                 public void run() {
                     loadDashboard();
+                }
+            });
+        }
+
+        /**
+         * 页面调用：用系统浏览器打开外部链接。
+         *
+         * <p>设备详情「网络与网页服务」里的地址（例如母机上的 ComfyUI 8188、DSH Web 53032）
+         * 不应在 APK 的 WebView 里开；页面会优先走这个桥。只接受 http(s)，且要求是受信页面。</p>
+         */
+        @JavascriptInterface
+        public void openExternal(String url) {
+            if (!bridgeAllowed) return;
+            String raw = url == null ? "" : url.trim();
+            if (raw.isEmpty() || raw.length() > 2048) return;
+            Uri uri;
+            try {
+                uri = Uri.parse(raw);
+            } catch (Exception e) {
+                return;
+            }
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            if (!"http".equals(scheme) && !"https".equals(scheme)) return;
+            final Uri target = uri;
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    openExternally(target);
                 }
             });
         }

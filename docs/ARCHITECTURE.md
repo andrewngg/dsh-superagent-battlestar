@@ -185,6 +185,12 @@ score = 100
 - 本机 CLI 的实时步骤：`cli` 执行器默认用 `hermes chat -q "<指令>" --format stream-json` 执行，逐行解析 `tool_use` / `tool_result` 事件，把「正在执行：工具」「子任务：…」「执行步骤：…」写入临时进度文件；设备代理每 500ms 轮询并转成 `progress` 上报（不占用子进程管道，Windows 沙箱安全）。任务卡片显示最新步骤，详情抽屉的事件时间线保留历史步骤；旧版 Hermes 不支持 `stream-json` 时自动回退 `-z` 一次性调用，只有粗粒度进度。
 - 本机 CLI 卡死治理（A+B）：执行前「正在执行本机 CLI」进度用 `force` 绕过 800ms 节流，OpenCode 的 `--format json` JSONL 输出增量解析为步骤进度，执行期间每 15s 至少一次「执行中（已 Xs）」心跳（心跳不更新“真实进度”时间）；连续 `stallTimeoutMs`（默认 5 分钟）无真实进度则 watchdog 终止子进程并回报 `stalled`，失败文案带「本机 CLI 硬上限」建议拆分；CLI 超时取 `max(cli.timeoutMs, task.timeoutSec)`（5 秒–1 小时），Hub 即使收到 keepalive 也在 `max(30 分钟, timeoutSec×6)` 后按超时处理；设备上报 `stalled/无进度/执行超时` 类失败时，Hub 在 `maxAttempts` 内自动重排一次并保留 `task.affinity`（普通内容错误不自动重排）。控制台任务详情新增执行器/后端/模型与「已运行」时长，超时失败追加拆分建议；自主大脑提示词要求把「多仓库/发布/部署/迁移/全量验证」类工作拆成 2–3 个 15 分钟内可完成的任务。实现细节：cli-worker 的心跳进度行带 `silent:true`（`@@BUTLER_PROGRESS@@ {…,"silent":true}`），`executors` 的进度文件 tailer 把 `silent` 透传给 `progress()`，`silent` 行不刷新 `lastProgressAt`——否则 OpenCode 的 bash 工具被常驻服务（如 `Start-Process python mys/serve.py`）挂住时，心跳会永久续命、watchdog 与 Hub 静默超时全部失效，只能干等 900s 硬上限；此外 `cli` 执行器在指令末尾追加【运行约束】（禁止起常驻服务/后台服务器，确需后台进程必须真正分离并立即返回），从源头降低挂死概率。
 - 设备端限制并发（`limits.maxConcurrentTasks`）；Hub 的单任务超时按“最后一次设备活动”计时（keepalive 续期），设备失联/卡死才超时，实际时长由执行器 `timeoutMs` 约束；超时后设备主动回报失败，Hub 可按需重试或改派。
+- ADB 授权守则（2026-12-10 起）：母机（Mainframe，`dev_ab12cd34`）上的 `cli` 任务是唯一能直接跑 `adb` 的执行路径，手机必须在母机上批准过一次 USB 调试 RSA 授权（`adb devices` 显示 `device`）。未授权时 `adb install` 会一直挂到 `stallTimeoutMs`（300s）被判 stalled——`task_uhj6nbnr / task_35978s2o / task_t0c0cew2` 三连失败都是这个原因。防护：① `cli-worker.baseEnv()` 自动把 `%LOCALAPPDATA%\Android\platform-tools`（或 `ADB_HOME / ANDROID_HOME / ANDROID_SDK_ROOT` 下的 platform-tools）补进子进程 `PATH`，任务里直接写 `adb` 即可；② 指令里出现 `adb` 时 `withRuntimeGuard()` 追加【ADB 授权守则】：先 `adb devices` 确认是 `device`，看到 `unauthorized` 立刻停止并提示「手机未授权 USB 调试：请在手机上点『允许』后重新发任务」，禁止反复 `adb install` 把任务拖到超时。
+- 重试任务的排队寿命：`task.queuedAt` 在创建和手动 `POST /api/tasks/:id/retry` 时写入/重置，`_expireStaleQueuedTasks` 用它（而不是 `createdAt`）计算 `queuedTtlMs`；否则几天前的老任务一重试就会被立刻判「排队超时」（`task_0p8ioupl` 事故）。
+- 需要人工登录/扫码的网页任务：本机 `cli` 执行器走 Hermes，`browser_exec` 的无头/有头与登录态复用只由 `%LOCALAPPDATA%\hermes\config.yaml` 的 `browser:` 段决定（`browser/session_cloud.py` 只读配置：`headed` → 是否 `--headless=new`，`user_data_dir` → 是否复用固定 profile，缺省每会话新 profile 不会保留登录）。`task_hpc6t4pv` 就是 `headed` 未开、窗口不可见、二维码无人能扫，空转后被取消。现已补齐三层：
+  ① **配置补丁脚本** `node scripts/patch-hermes-browser-config.js`：幂等地把 `browser.headed` 置 true、补 `browser.user_data_dir`（默认 `~/.hermes/browser-profile`，`HERMES_CONFIG` / `HERMES_BROWSER_PROFILE` 可覆盖），改前备份 `config.yaml.bak-<时间戳>`，支持 `--dry-run`；主工作机的 Hermes 配置是仓库外文件，由任务/代理执行该脚本（见 `hub/test/hermes-browser-config.test.js`）。
+  ② **登录/扫码守则**（`cli-worker.withRuntimeGuard()`）：指令命中 登录/扫码/二维码/验证码/whatsapp/oauth/sign-in/log-in 时追加条件式守则——可见（有头）就置前窗口、提示主人扫码、每 20–30 秒 `page_info`/截图确认、最多等 15 分钟、登录后继续；不可见（无头）就停止并提示主人用控制台「设备详情 → 在设备上打开可见浏览器」或先开 `browser.headed`；两种情况都禁止 try/except 循环重开页面。
+  ③ **在设备上打开可见浏览器**（兜底）：控制台设备详情「网络与网页服务」下方的管理员接口 `POST /api/devices/:id/open-url {url}` → Hub 下发 `open_url` 命令 → 设备代理用系统默认浏览器打开（Windows `rundll32 url.dll,FileProtocolHandler`，macOS `open`，Linux `xdg-open`），只有 Windows/macOS/Linux 在线设备可用；网址仅接受 http/https、≤2000 字符。2026-12-10 实测：配置补丁 + 强制 `requirements.profile=hermes`（指令含 `.js`/`node` 会被 `CODE_RE` 判成代码任务走 OpenCode）后，`task_tq9ni51d` 在母机弹出 Chrome 窗口、复用 profile 里已登录的 WhatsApp Web，未再要求扫码。
 - 自动重试：运行超时在 `maxAttempts` 内由 Hub 自动重新排队（先下发 `cancel_task`），不需要人工点「重试」。
 - 系统自重启：`POST /api/system/restart`（或控制台「设置 → 系统维护 → 重启整套系统」）先给在线设备下发 `restart_agent`，各代理拉起新进程后优雅退出，随后 Hub 自身 re-exec；自重启恢复时运行中的任务自动重新排队，不占用重试次数。
 - 任务执行记录（backtrace）：Hub 每次任务变更都会落一份 Markdown 到 `BUTLER_RECORD_DIR`（默认 `<仓库>/task-records/`，gitignored），含指令/输出/事件时间线（带事件间隔）/耗时分解/路由/相关日志，并维护 `index.md` 总索引；关闭/自重启前强制落盘，也可用 `scripts/export-task-records.js` 离线补导。
@@ -203,33 +209,29 @@ score = 100
 flowchart TD
   G[目标 active + schedule] -->|Hub 每 30s 扫描| D{nextCheckAt 到点?}
   D -->|否| W[等待]
-  D -->|是| P{已有 pendingApproval?}
-  P -->|是| W
-  P -->|否| A[生成 pendingApproval<br/>SSE goal.approval]
-  A --> Q{用户决定}
-  Q -->|同意 approve| T[createTask: goalId + 进度/风险/建议指令]
-  Q -->|否决 reject| Z[目标 paused<br/>清空 nextCheckAt<br/>等下一步指令]
-  Z --> G
-  T --> H[普通路由与执行]
+  D -->|是| A[createTask: goalId + 进度/风险/建议指令<br/>自主运行，无需批准]
+  T[createTask: goalId + 进度/风险/建议指令] --> H[普通路由与执行]
+  A --> H
   H --> F[任务结束]
-  F --> S[回写 lastSummary/checks<br/>清空 pendingApproval<br/>重排 nextCheckAt]
+  F --> S[回写 lastSummary/checks<br/>重排 nextCheckAt]
   S --> G
   U[用户立即跟进 check] --> T
   U2[暂停/恢复/停止] --> G
-  SK[跳过下一次 skip<br/>nextCheckAt +1 周期<br/>清空 pendingApproval] --> G
-  GD[追加指导指令 guidance<br/>注入下一次跟进/刷新提案] --> T
+  SK[跳过下一次 skip<br/>nextCheckAt +1 周期<br/>清空旧版 pendingApproval] --> G
+  GD[追加指导指令 guidance<br/>注入下一次跟进] --> T
   PZ[暂停到指定时间 pausedUntil] --> R[Hub tick 到点自动恢复 active<br/>重排 nextCheckAt] --> G
 ```
 
-- 目标执行前必须获得用户同意：调度器到点只生成 `pendingApproval` 提案（管理员通过 `GET /api/approvals` 或控制台看到），批准后才创建跟进任务；否决则目标转入 `paused`，不再排期，等用户恢复或下一步指令。`POST /api/goals/:id/check` 是用户主动发起，视为已同意。
-- 「暂停止」：`skip` 保持 `active`，把 `nextCheckAt` 推进一个计划周期并清空待确认提案；`pausedUntil` 记录暂停截止时间，调度器每个 tick 先调用 `_resumeExpiredGoalPauses` 把到点目标恢复为 `active` 并按计划重排（暂停期间不自动生成提案，手动 `check` 仍可用）；`paused` 且 `pausedUntil=null` 表示一直暂停，等手动恢复。最长暂停 366 天。
-- 「恢复自动跟进」：`paused` 或 `stopped` 的目标都可恢复——`updateGoal` 在 `status=active` 分支清空 `stoppedAt/pausedUntil`、从当前时间重排 `nextCheckAt`、清空 `pendingApproval`；`completed` 的「重新激活」共用该分支。
-- 「新的指导指令」：`POST /api/goals/:id/guidance` 把一条 ≤2000 字的指导追加到 `goal.guidance`（最多 20 条）；`buildGoalCheckInstruction` 每次构建跟进指令时注入最近 6 条（按时间顺序、越靠后越新），已有 `pendingApproval` 时同步重建其 `instruction`，因此下一次自动跟进/待批准提案都会带最新方向。
+- 目标到点自主运行：调度器到点直接创建跟进任务，不再生成 `pendingApproval`、不再等待用户批准；只有决策性事项（大脑提问、任务提问、需要授权的自主动作）才进入收件箱。旧版遗留的 `pendingApproval` 会在重启或到点时被清理。`POST /api/goals/:id/check` 仍可手动立即跟进。
+- 「暂停止」：`skip` 保持 `active`，把 `nextCheckAt` 推进一个计划周期并清空旧版待确认提案；`pausedUntil` 记录暂停截止时间，调度器每个 tick 先调用 `_resumeExpiredGoalPauses` 把到点目标恢复为 `active` 并按计划重排（暂停期间不自动派发，手动 `check` 仍可用）；`paused` 且 `pausedUntil=null` 表示一直暂停，等手动恢复。最长暂停 366 天。
+- 「恢复自动跟进」：`paused` 或 `stopped` 的目标都可恢复——`updateGoal` 在 `status=active` 分支清空 `stoppedAt/pausedUntil`、从当前时间重排 `nextCheckAt`、清空旧版 `pendingApproval`；`completed` 的「重新激活」共用该分支。
+- 「新的指导指令」：`POST /api/goals/:id/guidance` 把一条 ≤2000 字的指导追加到 `goal.guidance`（最多 20 条）；`buildGoalCheckInstruction` 每次构建跟进指令时注入最近 6 条（按时间顺序、越靠后越新），若仍有旧版 `pendingApproval` 会同步重建其 `instruction`。
 - 「固定工作机（硬性指向）」：目标可带 `deviceId`（`POST/PATCH /api/goals`，必须是已注册设备，否则 400；`null` 清除）。设置后：① 跟进任务的 `requirements.deviceId` 锁定该设备，指令里写明「固定工作机（硬性规矩）：<名称>（id）——本次跟进必须在该设备上执行」；② 任何 `createTask` 里带 `goalId` 的任务（含大脑为该目标创建的任务）在路由前被强制改写到该设备，并写一条 `goal-device` 事件；③ 大脑提示词在目标行显示固定工作机并要求 `create_task` 带上它。计划子任务只带 `context.goalId`，不强制重写，保留规划器按步骤分派的能力。设备离线时任务排队等待上线，不会被静默改派。
 - 目标不是新任务类型：每次跟进就是一条普通任务，通过 `task.goalId` 关联，复用路由/并发/重试/记录全套机制；优先级手动 7、定时 4。
 - 调度由 Hub 内置定时器完成（`BUTLER_GOAL_TICK_MS`，默认 30000ms），无需外部 cron；Hub 停机期间错过的检查不补跑，恢复后按计划排下一次。
-- 同一个目标同时只允许一条跟进任务（`runningTaskId` 防重），已有待确认提案时亦不重复生成，避免目标检查自我叠加。
+- 同一个目标同时只允许一条跟进任务（`runningTaskId` 防重），避免目标检查自我叠加。
 - 目标持久化在 `state.json` 的 `goals` 字段；任务结束回调 `_goalTaskFinished` 写入 `checks`（最多 20 条）与 `lastSummary`，并通过 SSE `goal.updated` 实时推给控制台。
+- 目标进度条：新建/编辑目标可填「拆分步骤」（多行文本，一行一步，最多 12 步、每步 ≤80 字），控制台卡片显示分段进度条与「第 k/N 步」；目标详情新增「拆分步骤」区，逐项勾选后 `PATCH /api/goals/:id {stages}` 整体回传。`_goalJson` 在 `goalToJson` 上附带 `progress`（拆分步骤 → 子目标达成数 → 关联计划完成数依次回退，`none` 表示不显示）；循环目标额外显示「已跟进 N 次」+ 下次执行时间（`checks.length`）。步骤只由主人手动勾选，跟进任务提示词只读注入勾选状态。
 - 任务关联：`POST /api/goals/:id/link` / `POST /api/goals/:id/unlink` 维护双向关联（`task.goalId` ↔ `goal.taskIds`，各最多 50 条）；关联执行中任务会占位 `goal.runningTaskId`，取消关联时清空该占位并同步解除计划子任务的 `context.goalId`。`GET /api/goals/:id` 返回 `{goal,tasks,linkedStats,hubTime}`，其中 `tasks` 只列顶层任务（计划子任务折叠进 `childProgress`），`linkedStats` 实时汇总 `{total,running,completed,failed,waiting,planTotal,planCompleted}`。
 - 关联计划：计划父任务关联目标时，子任务同步写入 `context.goalId`（子任务本身不带 `goalId`，仍以继承父任务目标为准）；通过 `POST /api/tasks {goalId}` 创建普通/计划任务，或对已关联任务「继续此任务」创建跟进任务，新任务都会自动继承并登记到目标 `taskIds`。
 - 回写去重：`_goalTaskFinished` 按 `taskId` 去重 `checks`（同一条任务的失败→重试→成功只保留一条并更新状态）；计划父任务无输出时用子任务进度生成合成摘要（`计划「…」共 N 步：完成 X，失败 Y（失败步骤：…）`），并仅在「没有其他关联任务在执行」时清空 `runningTaskId/pendingApproval`。
@@ -319,7 +321,7 @@ flowchart TD
 - **Mandate（自主任务授权，`task.mandate`）**：任务新增 `mandate` 字段，记录这次自主执行的授权来源与强度：`{ origin, action, strength: 'explicit'|'inferred', ruleId, policyVersion, createdAt, hold, holdReason, hand:{policyVersion,ruleId,action,allowedAt,revalidatedAt,bypass} }`。`origin` 取值：`owner`（主人直接在控制台/手机下令）、`goal-approval`（目标跟进=主人批准过）、`brain`（大脑 create_task）、`brain-plan`、`brain-followup`（续做线程）、`brain-consult`（只读咨询）。人工来源记 `explicit`；大脑来源记 `inferred`，必须过 Policy 评估。
 - **授权闸门**：`createTask` 创建时盖章（`_buildMandate` + `_applyMandatePolicy`）；`routeTask` 派发前复核一次（策略可能在排队期间被收紧）；`updatePolicy` 时对**排队中的**自主任务重新裁定（`_applyMandatePolicy`），被扣下的任务置 `hold:true` 并停在 `queued`，`route.reason` 写成「自主授权待确认：…」，任务事件 `mandate.hold`；已派发/执行中的任务不打断（继续按派发时记录的 `hand` 版本执行）。`POST /api/tasks/:id/authorize { allowed }` 是人在收件箱里的明确放行（`hold=false`、`strength='explicit'`、`hand.bypass=true`，事件 `mandate.allowed`）；`allowed:false` 等价取消任务。`observe` 模式下大脑照常评估，只是 `_applyBrainActions` 把动作记成 skipped（`skippedReason` 为策略原因），不会落地。
 - **Report 七态（`hub/lib/attention.js`）**：任务新增 `report: {status,note,at}`，`status ∈ progress|waiting|ready|blocked|failed|dropped`，描述「这件工作结果如何」，与任务状态机分离。Hub 在终态推导（`completed→ready`、`failed/timeout→failed`、`cancelled→dropped`、`waiting→waiting`），设备可以在 `progress`/`result`/`external-result` 里携带显式 `report` 覆盖推导（例如 `blocked`：被上游卡住，不是失败）。原则：Hub 绝不伪造 `progress`，只有能确证的状态才推导。
-- **注意力收件箱**：`GET /api/attention` 聚合五类「需要你」：`approval`（目标到点待批准）、`question`（任务等待回答）、`owner_ask`（管家提问）、`blocked`（策略扣下的自主任务、计划依赖卡住超过 5 分钟、执行者显式报告 blocked）、`failed`（24h 内、重试用尽的顶层任务失败）。条目带稳定的 `id`、`kind`、`title/detail/at`、`taskId/goalId` 与可执行按钮；`POST /api/attention/dismiss {id}` 可暂时忽略，条件消失后自动失效。健康时收件箱为空并整块隐藏，不占首屏。
+- **注意力收件箱**：`GET /api/attention` 聚合五类「需要你」：`approval`（旧版目标到点待确认，通常为空；目标已改为到点自主运行）、`question`（任务等待回答）、`owner_ask`（管家提问）、`blocked`（策略扣下的自主任务、计划依赖卡住超过 5 分钟、执行者显式报告 blocked）、`failed`（24h 内、重试用尽的顶层任务失败）。条目带稳定的 `id`、`kind`、`title/detail/at`、`taskId/goalId` 与可执行按钮；`POST /api/attention/dismiss {id}` 可暂时忽略，条件消失后自动失效。健康时收件箱为空并整块隐藏，不占首屏。
 - **控制台**：总览首屏顶部是收件箱（有内容才显示）；设置页新增「自主策略」分块（全局模式 + 每个动作的启用/模式，带风险标记与最近历史，保存后立即生效）；任务卡片显示「报告：可验收/失败/卡住了」与「自主执行待授权 / 自主推断授权」标记，并在卡上直接「允许执行」。
 - **与原型的关系**：本增量对齐了原型的 Policy 版本化、Mandate 强度与失效复核、Report 七态、面板只呈现需要人的事；尚未实现的是 Source/Trigger/Eval/Ticket/Assignment/Subscription 那条事件驱动准入链（多设备调度、Goal、soul/skill、提醒、回收站是 BattleStar 自己的增量，不打算抄掉）。
 
@@ -363,8 +365,8 @@ flowchart TD
 ### 4.3 长期目标（Goal）
 
 状态机：`active ⇄ paused`，可 `stopped`（用户停止，终态）或 `completed`（目标达成，终态）；`stopped/completed` 不再自动排期。
-字段：`id/title/nickname/description/status/schedule/requirements/deviceId/nextCheckAt/lastCheckAt/lastCheckStatus/lastSummary/runningTaskId/taskIds[]/checks[]/pendingApproval/pausedUntil/guidance[]`（`deviceId` 是可选「固定工作机（硬性指向）」：设备 id 或 null，设置后该目标直接关联的任务都会被锁定到这台设备；`nickname` 是用户给目标起的称呼，≤40 字、可选，控制台卡片/提醒/跟进指令/每日总结优先用它，留空回退 `title`；最近 20 次跟进记录，含时间/任务/状态/摘要/错误；`pendingApproval={id,at,reason,instruction,source}` 表示到点后等待用户同意的跟进提案，持久化并在重启后恢复；`pausedUntil` 仅在 `paused` 时非空，ISO 字符串，到点由调度器自动恢复，`null` 表示一直暂停；`guidance` 是追加式指导指令列表 `{id,text,createdAt}`，最多 20 条，`buildGoalCheckInstruction` 取最近 6 条注入跟进任务）。
-`taskIds[]` 保存已关联任务（最多 50 条，含计划父任务；计划子任务折叠在父任务的 `childProgress` 中），`runningTaskId` 只在关联任务执行中占位；`GET /api/goals` 列表与 `GET /api/goals/:id` 详情附带实时计算的 `linkedStats={total,running,completed,failed,waiting,planTotal,planCompleted}`。
+字段：`id/title/nickname/description/status/schedule/requirements/deviceId/nextCheckAt/lastCheckAt/lastCheckStatus/lastSummary/runningTaskId/taskIds[]/checks[]/stages[]/pendingApproval/pausedUntil/guidance[]`（`deviceId` 是可选「固定工作机（硬性指向）」：设备 id 或 null，设置后该目标直接关联的任务都会被锁定到这台设备；`nickname` 是用户给目标起的称呼，≤40 字、可选，控制台卡片/提醒/跟进指令/每日总结优先用它，留空回退 `title`；最近 20 次跟进记录，含时间/任务/状态/摘要/错误；`stages` 是拆分步骤 `{id,title,done}`，最多 12 步、标题 ≤80 字，只由用户手动勾选，卡片据此显示分段进度条；`pendingApproval={id,at,reason,instruction,source}` 表示到点后等待用户同意的跟进提案，持久化并在重启后恢复；`pausedUntil` 仅在 `paused` 时非空，ISO 字符串，到点由调度器自动恢复，`null` 表示一直暂停；`guidance` 是追加式指导指令列表 `{id,text,createdAt}`，最多 20 条，`buildGoalCheckInstruction` 取最近 6 条注入跟进任务）。
+`taskIds[]` 保存已关联任务（最多 50 条，含计划父任务；计划子任务折叠在父任务的 `childProgress` 中），`runningTaskId` 只在关联任务执行中占位；`GET /api/goals` 列表与 `GET /api/goals/:id` 详情附带实时计算的 `linkedStats={total,running,completed,failed,waiting,planTotal,planCompleted}` 与 `progress={mode,done,total,percent,checks}`（`mode` 取 `stages|subgoals|plan|none`：拆分步骤完成数 → 子目标达成数 → 关联计划完成数依次回退，`checks` 是已跟进次数，用于循环目标展示当前周期位置）。
 `schedule` 为 `{type:'daily',time:'HH:mm'}`（本地时区，默认 09:00）或 `{type:'interval',minutes}`（5 分钟–7 天）。
 `state.json` 顶层 `nightlyReview` 保存每晚总结：`{date,taskId,status,startedAt,finishedAt,summary,error}`。
 

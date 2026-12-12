@@ -201,6 +201,25 @@ test('chat falls back to cwd creation when no workspace registry is available', 
   assert.equal(payload.sessionWorkspaceId, '')
 })
 
+test('dev job cancel route: unknown job is 404, finished job is 409', async (t) => {
+  const session = makeSessionStub()
+  const { handler } = await setup(t, { session })
+
+  const missing = await callRoute(handler, { method: 'POST', pathname: '/api/dsh/job/dev_999_0/cancel' })
+  assert.equal(missing.statusCode, 404, 'unknown dev job id should be 404')
+
+  const created = await callRoute(handler, {
+    method: 'POST',
+    pathname: '/api/dsh/chat',
+    body: { message: '检查一下 hub 日志' },
+  })
+  const jobId = JSON.parse(created.text).job.id
+  await waitForJob(handler, jobId)
+
+  const finished = await callRoute(handler, { method: 'POST', pathname: `/api/dsh/job/${jobId}/cancel` })
+  assert.equal(finished.statusCode, 409, 'finished dev job should refuse cancel')
+})
+
 test('explicit devWorkspacePath setting overrides ancestor detection and resets the session', async (t) => {
   const explicit = workspace('ws-explicit', path.join(os.tmpdir(), 'dev-workspace-explicit'), 'explicit workspace')
   const session = makeSessionStub()

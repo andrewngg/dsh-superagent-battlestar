@@ -125,6 +125,14 @@ Copy-Item device-agent/configs/cli-machine.example.json device-agent/configs/wor
 - 是否允许 shell：`allowShell` 默认 `false`；只有用户明确允许本机命令时才改 `true`；
 - 不再使用的模型/技能可删除，保留本机真实具备的。
 
+需要人工登录/扫码的网页任务（WhatsApp Web 等）：Hermes 的 `browser_exec` 默认无头且每次新 profile，窗口不可见、登录态不保留。先在本机执行一次补丁脚本（幂等、改前备份）：
+
+```powershell
+node scripts/patch-hermes-browser-config.js
+```
+
+它会把 `%LOCALAPPDATA%\hermes\config.yaml` 的 `browser.headed` 置 `true`、`browser.user_data_dir` 指向固定 profile（默认 `~/.hermes/browser-profile`）；之后 Hermes 会弹出真实窗口并复用登录。`HERMES_CONFIG` / `HERMES_BROWSER_PROFILE` 可覆盖路径，`--dry-run` 只打印不写文件。
+
 自检：
 
 ```powershell

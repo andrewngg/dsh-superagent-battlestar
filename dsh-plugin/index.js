@@ -180,6 +180,8 @@ export function apply(ctx, rawConfig = {}) {
     'plugin-settings.json',
   )
   const secretsFile = path.join(path.dirname(settingsFile), 'plugin-secrets.json')
+  // Dev 任务不能只存在内存：DSH 重启后 Map 清空，手机端会一直看到“排队/执行中”。
+  const devJobsFile = path.join(path.dirname(settingsFile), 'dev-jobs.json')
   const state = {
     settings: { ...base },
     child: null,
@@ -395,14 +397,147 @@ export function apply(ctx, rawConfig = {}) {
     return devState.sessionId
   }
 
+  // ---- Dev 任务持久化 / 排队状态 / 取消 / 需要回复提醒 ----
+  const DEV_TERMINAL_STATUSES = new Set(['done', 'failed', 'cancelled'])
+  const DEV_QUEUE_POLL_MS = 2500
+  let devJobsPersistTimer = null
+
+  function devJobSnapshot(job) {
+    const copy = { ...job }
+    delete copy.abort
+    return copy
+  }
+
+  function persistDevJobsSoon() {
+    if (devJobsPersistTimer) return
+    devJobsPersistTimer = setTimeout(() => {
+      devJobsPersistTimer = null
+      void persistDevJobs()
+    }, 250)
+  }
+
+  async function persistDevJobs() {
+    try {
+      const jobs = Array.from(devState.jobs.values()).map(devJobSnapshot)
+      await writeJsonFile(devJobsFile, { jobs })
+    } catch (err) {
+      log('保存 Dev 任务失败：', err && err.message ? err.message : String(err))
+    }
+  }
+
+  async function restoreDevJobs() {
+    const stored = await readJsonFile(devJobsFile, {})
+    const jobs = Array.isArray(stored && stored.jobs) ? stored.jobs : []
+    let maxSeq = 0
+    for (const raw of jobs.slice(-40)) {
+      if (!raw || typeof raw !== 'object' || !raw.id) continue
+      const job = { ...raw }
+      job.logs = Array.isArray(job.logs) ? job.logs : []
+      if (!DEV_TERMINAL_STATUSES.has(String(job.status || ''))) {
+        job.status = 'failed'
+        job.error = 'DSH 重启，任务已中断，请重新发送'
+        job.finishedAt = new Date().toISOString()
+      }
+      job.queuePosition = 0
+      job.queueLength = 0
+      const seqMatch = /^dev_(\d+)_/.exec(String(job.id))
+      if (seqMatch) maxSeq = Math.max(maxSeq, Number(seqMatch[1]))
+      devState.jobs.set(job.id, job)
+    }
+    if (maxSeq) devState.jobSeq = Math.max(devState.jobSeq, maxSeq)
+    if (devState.jobs.size) log(`已恢复 ${devState.jobs.size} 个 Dev 任务（未结束的已标记为中断）`)
+  }
+
+  async function notifyDevNeedsReply(job, detail) {
+    try {
+      const out = await hubRequest('/api/notices', {
+        method: 'POST',
+        body: {
+          source: 'dsh-dev',
+          key: `dev-job:${job.id}`,
+          title: 'Dev 任务需要你的回复',
+          detail,
+          tab: 'dev',
+          ttlSec: 3600,
+        },
+      })
+      if (out.status >= 200 && out.status < 300 && out.data && out.data.notice && out.data.notice.id) {
+        job.noticeId = String(out.data.notice.id)
+        persistDevJobsSoon()
+      }
+    } catch {
+      /* Hub 不在线时静默，下次轮询再试 */
+    }
+  }
+
+  async function clearDevNotice(job) {
+    if (!job.noticeId) return
+    const id = job.noticeId
+    job.noticeId = ''
+    persistDevJobsSoon()
+    try {
+      await hubRequest(`/api/notices/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async function refreshDevQueueState(session, job) {
+    if (!job.sessionId) return
+    let st = null
+    try {
+      st = await session.state({ sessionId: job.sessionId })
+    } catch {
+      return
+    }
+    const queue = Array.isArray(st && st.queue) ? st.queue : []
+    const idx = queue.findIndex((item) => {
+      if (!item) return false
+      if (job.queueItemId && String(item.id) === String(job.queueItemId)) return true
+      return String(item.rpcId || '') === String(job.requestId || '')
+    })
+    job.queueLength = queue.length
+    job.queuePosition = idx >= 0 ? idx + 1 : 0
+    if (idx >= 0 && queue[idx] && queue[idx].id) job.queueItemId = String(queue[idx].id)
+    job.pendingInput = Boolean(st && Array.isArray(st.pendingInput) && st.pendingInput.length > 0)
+    if (job.pendingInput) {
+      await notifyDevNeedsReply(job, 'DSH 正在等待你的确认或回答，请打开 Dev 页面处理。')
+    } else if (job.noticeId) {
+      await clearDevNotice(job)
+    }
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms))
+  }
+
+  async function waitForDevTurnStart(session, job, controller) {
+    // 旧版/测试桩的 sessionController 没有 state()，无法观察队列：prompt 已入队，直接开始跟进。
+    if (typeof session.state !== 'function') return
+    const startedAt = Date.now()
+    let sawQueued = false
+    while (!controller.signal.aborted) {
+      if (job.cancelRequested) throw new Error('DEV_CANCELLED')
+      await refreshDevQueueState(session, job)
+      if (job.queuePosition > 0) sawQueued = true
+      // 已不在排队列表里：说明轮到我们执行（或已经被插件侧取消/出队）。
+      if (job.queuePosition === 0) return
+      if (Date.now() - startedAt > 30 * 60 * 1000) throw new Error('Developer Mode 排队超时（30 分钟）')
+      await sleep(DEV_QUEUE_POLL_MS)
+    }
+    throw new Error('DEV_CANCELLED')
+  }
+
   async function runDevJob(job, message, scope = 'global') {
     let abort
+    let monitor = null
     try {
       const session = resolveSessionController()
       if (!session) throw new Error('DSH sessionController 不可用：宿主插件还没拿到该服务，请完全重启 DeepSeek Harness 后重试')
       const sessionId = await ensureDevSession()
       job.sessionId = sessionId
       job.scope = normalizeDevScope(scope)
+      if (job.cancelRequested) throw new Error('DEV_CANCELLED')
       const approval = resolveApproval()
       if (approval) {
         try {
@@ -414,16 +549,31 @@ export function apply(ctx, rawConfig = {}) {
       }
       job.status = 'running'
       job.startedAt = new Date().toISOString()
+      job.queueItemId = ''
       const controller = new AbortController()
       abort = controller
       job.abort = controller
+      job.requestId = randomUUID()
+      persistDevJobsSoon()
       const content = [{ type: 'text', text: `${devPrefix(job.scope)}\n\n用户请求：\n${message}` }]
       await session.prompt({
-        requestId: randomUUID(),
+        requestId: job.requestId,
         sessionId,
         mode: 'queue',
         content,
       }, controller.signal)
+      await waitForDevTurnStart(session, job, controller)
+      monitor = setInterval(() => {
+        if (job.cancelRequested) {
+          try {
+            controller.abort()
+          } catch {
+            /* ignore */
+          }
+          return
+        }
+        void refreshDevQueueState(session, job)
+      }, DEV_QUEUE_POLL_MS)
       let finalText = ''
       let ended = false
       const deadline = Date.now() + 30 * 60 * 1000
@@ -433,6 +583,7 @@ export function apply(ctx, rawConfig = {}) {
           address: { kind: 'session', sessionId },
           assistantStream: true,
         }, controller.signal)) {
+          if (job.cancelRequested) throw new Error('DEV_CANCELLED')
           summarizeFrame(job, frame)
           const text = extractAssistantText(frame)
           if (text.trim()) finalText = text.trim()
@@ -448,10 +599,18 @@ export function apply(ctx, rawConfig = {}) {
       job.status = 'done'
       job.finishedAt = new Date().toISOString()
     } catch (err) {
-      job.status = 'failed'
-      job.error = err && err.message ? err.message : String(err)
+      if (job.cancelRequested || (err && err.message === 'DEV_CANCELLED')) {
+        job.status = 'cancelled'
+        job.error = '已取消'
+      } else {
+        job.status = 'failed'
+        job.error = err && err.message ? err.message : String(err)
+      }
       job.finishedAt = new Date().toISOString()
     } finally {
+      if (monitor) clearInterval(monitor)
+      await clearDevNotice(job)
+      persistDevJobsSoon()
       if (abort) {
         try {
           abort.abort()
@@ -459,6 +618,7 @@ export function apply(ctx, rawConfig = {}) {
           /* ignore */
         }
       }
+      job.abort = null
     }
   }
 
@@ -472,7 +632,14 @@ export function apply(ctx, rawConfig = {}) {
       error: job.error || '',
       logs: job.logs.slice(-20),
       createdAt: job.createdAt,
+      startedAt: job.startedAt || '',
       finishedAt: job.finishedAt || '',
+      queuePosition: Number(job.queuePosition) || 0,
+      queueLength: Number(job.queueLength) || 0,
+      pendingInput: Boolean(job.pendingInput),
+      needsReply: Boolean(job.pendingInput),
+      cancelRequested: Boolean(job.cancelRequested),
+      noticeId: job.noticeId || '',
     }
   }
 
@@ -1164,6 +1331,8 @@ export function apply(ctx, rawConfig = {}) {
           workspaceTitle: workspace ? String(workspace.title) : '',
           projectRoot: state.settings.projectRoot,
           runningJobs: Array.from(devState.jobs.values()).filter((job) => job.status === 'running').length,
+          queuedJobs: Array.from(devState.jobs.values()).filter((job) => job.status === 'queued').length,
+          pendingInputJobs: Array.from(devState.jobs.values()).filter((job) => job.status !== 'done' && job.status !== 'failed' && job.status !== 'cancelled' && job.pendingInput).length,
         })
       }
       if (method === 'POST' && sub === '/api/dsh/chat') {
@@ -1188,11 +1357,57 @@ export function apply(ctx, rawConfig = {}) {
           error: '',
           logs: [],
           createdAt: new Date().toISOString(),
+          startedAt: '',
           finishedAt: '',
+          requestId: '',
+          queueItemId: '',
+          queuePosition: 0,
+          queueLength: 0,
+          pendingInput: false,
+          cancelRequested: false,
+          noticeId: '',
         }
         devState.jobs.set(job.id, job)
+        persistDevJobsSoon()
         void runDevJob(job, message, scope)
         return json(res, 202, { job: publicJob(job) })
+      }
+      const devJobCancelMatch = /^\/api\/dsh\/job\/([^/]+)\/cancel$/.exec(sub)
+      if (method === 'POST' && devJobCancelMatch) {
+        const job = devState.jobs.get(decodeURIComponent(devJobCancelMatch[1]))
+        if (!job) return json(res, 404, { error: { code: 'not_found', message: 'Developer Mode 任务不存在' } })
+        if (DEV_TERMINAL_STATUSES.has(String(job.status || ''))) {
+          return json(res, 409, { error: { code: 'already_finished', message: '任务已结束，无法取消' } })
+        }
+        job.cancelRequested = true
+        try {
+          const session = resolveSessionController()
+          if (session && job.sessionId) {
+            if (job.status === 'queued' && job.queueItemId) {
+              await session.updateQueue({ sessionId: job.sessionId, itemId: job.queueItemId, action: { kind: 'remove' } })
+            } else if (job.status === 'running') {
+              try {
+                if (job.abort) job.abort.abort()
+              } catch {
+                /* ignore */
+              }
+              try {
+                await session.cancel({ sessionId: job.sessionId })
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+        } catch (err) {
+          log('取消 Dev 任务失败：', err && err.message ? err.message : String(err))
+        }
+        if (job.status !== 'running') {
+          job.status = 'cancelled'
+          job.error = '已取消'
+          job.finishedAt = new Date().toISOString()
+        }
+        persistDevJobsSoon()
+        return json(res, 200, { job: publicJob(job) })
       }
       const devJobMatch = /^\/api\/dsh\/job\/([^/]+)$/.exec(sub)
       if (method === 'GET' && devJobMatch) {
@@ -1401,7 +1616,9 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.effect(() => {
     void loadSettings()
-      .then(() => {
+      .then(async () => {
+        // 先恢复 Dev 任务，避免 DSH 重启后手机端永远停在“排队/执行中”。
+        await restoreDevJobs()
         // 先把当前 DSH 端口写给 Hub（含即将由本插件启动的 Hub），再确保 Hub 在跑。
         scheduleBridgeSync()
         if (state.settings.autoStart) return ensureHub()

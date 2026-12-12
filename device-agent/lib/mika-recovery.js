@@ -317,6 +317,21 @@ function describeChecks(state, { appLabel = DEFAULT_APP_LABEL } = {}) {
       info: !state.appPid,
       detail: state.appPid ? `pid=${state.appPid}` : '没在运行（任务时会自动拉起）',
     },
+    {
+      id: 'wifi',
+      name: '手机网络（Wi-Fi）',
+      ok: true,
+      info: true,
+      detail: state.airplaneMode
+        ? '飞行模式开着（自愈不会替你关飞行模式，需要手动关）'
+        : state.wifiEnabled === false
+          ? 'Wi-Fi 关着：自愈会尝试打开并重连'
+          : state.wifiConnected === false
+            ? 'Wi-Fi 已开但未连上：自愈会尝试重连'
+            : state.wifiConnected
+              ? 'Wi-Fi 已连接'
+              : 'Wi-Fi 状态未知（旧版 Android 可能没有 cmd wifi）',
+    },
   ];
   if (!state.adbWifi) {
     items.push({
@@ -329,6 +344,24 @@ function describeChecks(state, { appLabel = DEFAULT_APP_LABEL } = {}) {
   }
   void appLabel;
   return items;
+}
+
+/** 从一次 adb 探测文本里解析手机网络状态（Wi-Fi 开关/是否连接/飞行模式）。 */
+function parseWifiProbe(raw) {
+  const text = String(raw || '');
+  const onText = takeSection(text, 'wifion').trim();
+  const airplaneText = takeSection(text, 'airplane').trim();
+  const statusText = takeSection(text, 'wifistatus');
+  const wifiEnabled = onText === '1' ? true : onText === '0' ? false : null;
+  const airplaneMode = airplaneText === '1' ? true : airplaneText === '0' ? false : null;
+  let wifiConnected = null;
+  if (wifiEnabled === false || airplaneMode === true) {
+    wifiConnected = false;
+  } else if (statusText) {
+    if (/(not connected|disconnected|Wi-?Fi is disabled|Wifi is disabled)/i.test(statusText)) wifiConnected = false;
+    else if (/(connected to|is connected|CONNECTED)/i.test(statusText)) wifiConnected = true;
+  }
+  return { wifiEnabled, wifiConnected, airplaneMode, wifiStatusText: statusText };
 }
 
 function isAbortError(err) {
@@ -506,6 +539,9 @@ function createMikaRecovery(options = {}) {
       `echo __enabled__; settings get secure ${A11Y_ENABLED_KEY}`,
       `echo __list__; settings get secure ${A11Y_LIST_KEY}`,
       'echo __wifi__; settings get global adb_wifi_enabled',
+      'echo __wifion__; settings get global wifi_on',
+      'echo __airplane__; settings get global airplane_mode_on',
+      'echo __wifistatus__; cmd wifi status 2>/dev/null | head -8',
       'echo __boot__; settings get global boot_count',
       `echo __app__; pidof ${packageName} 2>/dev/null`,
       `echo __helper__; pidof ${helperName} 2>/dev/null`,
@@ -527,6 +563,9 @@ function createMikaRecovery(options = {}) {
         bound: false,
         dump: '',
         adbWifi: false,
+        wifiEnabled: null,
+        wifiConnected: null,
+        airplaneMode: null,
         bootId: 0,
         appPid: 0,
         helperPid: 0,
@@ -563,6 +602,7 @@ function createMikaRecovery(options = {}) {
       dump,
       raw,
       adbWifi: takeSection(raw, 'wifi') === '1',
+      ...parseWifiProbe(raw),
       bootId: firstInt(bootText),
       appPid,
       helperPid,
@@ -927,6 +967,79 @@ function createMikaRecovery(options = {}) {
    * @param {boolean} [opt.force] 即使看起来正常也走一遍修复（用于「已经空了就直接修」的场合）
    * @param {Function} [opt.onStep] (step) => void 进度回调
    */
+  /** 单独读取手机 Wi-Fi 状态（连接失败时优先查这里：手机断网会让 Mika 任务全失败）。 */
+  async function readWifiState({ signal = null } = {}) {
+    const probe = await shell([
+      'echo __wifion__; settings get global wifi_on',
+      'echo __airplane__; settings get global airplane_mode_on',
+      'echo __wifistatus__; cmd wifi status 2>/dev/null | head -8',
+    ].join('; '), { signal, timeout: Math.min(timeoutMs, 10000) });
+    const text = probe.text || '';
+    const offline = offlineReason(text);
+    if (offline && !text.includes('__wifistatus__')) {
+      return { reachable: false, reason: offline, wifiEnabled: null, wifiConnected: null, airplaneMode: null };
+    }
+    return { reachable: true, reason: '', ...parseWifiProbe(text) };
+  }
+
+  /**
+   * 确保手机联网（Wi-Fi）：关闭 → 打开；已开未连 → 关闭再打开后轮询等待重连。
+   * 不碰飞行模式（那属于用户偏好，自动关闭可能影响用户）。
+   */
+  async function ensureWifi({ signal = null, onStep = null } = {}) {
+    const steps = [];
+    const add = (item) => {
+      if (!item) return;
+      steps.push(item);
+      log(item.detail ? `${item.name}：${item.detail}` : String(item.name), item);
+      if (onStep) {
+        try {
+          onStep(item);
+        } catch {
+          /* 进度回调失败不影响修复 */
+        }
+      }
+    };
+    const before = await readWifiState({ signal });
+    if (!before.reachable) {
+      add({ name: 'wifi', ok: false, detail: `Wi-Fi 自检失败：adb 不可用（${before.reason || 'unknown'}）` });
+      return { ok: false, repaired: false, reason: before.reason || 'adb-unreachable', steps, state: before };
+    }
+    if (before.wifiConnected === true) {
+      add({ name: 'wifi', ok: true, detail: '手机 Wi-Fi 已连接' });
+      return { ok: true, repaired: false, reason: '', steps, state: before };
+    }
+    if (before.airplaneMode === true) {
+      add({ name: 'wifi', ok: false, detail: '手机在飞行模式，无法自动联网（需要手动关闭飞行模式）' });
+      return { ok: false, repaired: false, reason: 'airplane-mode-on', steps, state: before };
+    }
+    const wasEnabled = before.wifiEnabled !== false;
+    add({
+      name: 'wifi',
+      ok: true,
+      detail: wasEnabled ? '手机 Wi-Fi 已开但未连接，正在重连…' : '手机 Wi-Fi 关闭，正在打开…',
+    });
+    if (wasEnabled) {
+      await shell('svc wifi disable', { signal, timeout: 8000 });
+      await wait(Math.max(700, rebindGapMs), { signal });
+    }
+    await shell('svc wifi enable', { signal, timeout: 8000 });
+    const deadline = Date.now() + 20000;
+    let state = await readWifiState({ signal });
+    while (!state.wifiConnected && Date.now() < deadline) {
+      if (signal && signal.aborted) throw makeAbortError(signal);
+      await wait(1500, { signal });
+      state = await readWifiState({ signal });
+    }
+    const connected = state.wifiConnected === true;
+    add({
+      name: 'wifi',
+      ok: connected,
+      detail: connected ? '手机 Wi-Fi 已重新连接' : '手机 Wi-Fi 仍无法连接：可能需要手动选网络/密码（已放弃自动修复）',
+    });
+    return { ok: connected, repaired: connected, reason: connected ? '' : 'wifi-disconnected', steps, state };
+  }
+
   async function ensure({ signal = null, force = false, onStep = null } = {}) {
     const emit = (step) => {
       const list = Array.isArray(step) ? step : [step];
@@ -951,10 +1064,26 @@ function createMikaRecovery(options = {}) {
 
     const before = await readState({ signal });
     const initial = diagnoseState(before);
-    if (initial.ok && !force) return { ok: true, repaired: false, steps, report: initial };
+    const wifiNeedsRepair = Boolean(before.reachable) && before.wifiConnected === false;
+    if (initial.ok && !force && !wifiNeedsRepair) return { ok: true, repaired: false, steps, report: initial };
     if (!before.reachable) {
       add({ name: 'adb', ok: false, detail: `adb 不可用：${before.detail || before.reason}` });
       return { ok: false, repaired: false, steps, report: initial, reason: before.reason };
+    }
+    // 手机断网会让 Mika 的所有联网任务失败；即使无障碍都正常也要先把 Wi-Fi 修回来。
+    let wifi = null;
+    if (wifiNeedsRepair) {
+      wifi = await ensureWifi({ signal, onStep: (item) => add(item) });
+      if (initial.ok && !force) {
+        return {
+          ok: initial.ok,
+          repaired: Boolean(wifi && wifi.repaired),
+          steps,
+          report: initial,
+          wifi,
+          reason: wifi && !wifi.ok ? wifi.reason : '',
+        };
+      }
     }
 
     add((await wake({ signal })).steps);
@@ -986,7 +1115,16 @@ function createMikaRecovery(options = {}) {
 
     await wait(800, { signal });
     const report = await diagnose({ signal });
-    return { ok: report.ok, repaired: report.ok && !initial.ok, steps, report, a11yFixed, helperOk };
+    return {
+      ok: report.ok,
+      repaired: (report.ok && !initial.ok) || Boolean(wifi && wifi.repaired),
+      steps,
+      report,
+      a11yFixed,
+      helperOk,
+      wifi,
+      reason: wifi && !wifi.ok ? wifi.reason : '',
+    };
   }
 
   return {
@@ -1000,6 +1138,8 @@ function createMikaRecovery(options = {}) {
     connectScriptPath,
     shell,
     readState,
+    readWifiState,
+    ensureWifi,
     diagnose,
     diagnoseState,
     ensure,

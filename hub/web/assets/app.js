@@ -313,6 +313,14 @@
   let deviceNicknameDraft = null;
   /** 设备网页服务草稿：和昵称一样，防止快照轮询重建抽屉时把未保存的地址覆盖掉。 */
   let deviceServicesDraft = null;
+  /**
+   * 设备抽屉里「添加服务 / 在设备上打开网页」输入框的草稿。
+   * 设备每次心跳都会刷新 lastSeenAt，抽屉指纹随之变化并触发重建；
+   * 没有这份草稿时，输入到一半的端口/路径会被清空（看起来像页面一直在刷新）。
+   */
+  let deviceServiceFormDraft = null;
+  /** 抽屉因输入框聚焦而推迟重建的定时器（避免定时刷新打断输入）。 */
+  let deviceDrawerRefreshTimer = null;
   /** 设备抽屉各模块的展开状态：默认全部收起，用户点开过的模块在本次会话里保持展开。 */
   const deviceSectionsOpen = new Map();
   let taskRecoveryBusy = false;
@@ -382,6 +390,8 @@
     reviewBusy: false,
     /* 老板批注：对某个目标/要点的评价，保存后进入自主大脑的上下文 */
     reviewNotes: [],
+    /* 按目标汇总的老板近期评价（快照里带，供目标卡/抽屉/复盘页展示） */
+    reviewNoteSummary: [],
     reviewNotesLoaded: false,
     reviewNotesLoading: false,
     reviewNotesSupported: false,
@@ -402,12 +412,13 @@
     brainView: 'card',
     autoOpenDone: false,
     sendBusy: false,
+    taskFormCollapsed: true,
     drawer: { open: false, kind: null, id: null, returnFocus: null },
     sse: { es: null, status: 'idle', attempts: 0, retryTimer: 0, disabled: false, lastEventAt: 0 },
     poll: { timer: 0, inFlight: false },
     snapshotTimer: 0,
     relTimer: 0,
-    sigs: { stats: '', devices: '', tasks: '', composer: '', activity: '', settings: '', goals: '', reminders: '', attention: '', policy: '', nightly: '', review: '', reviewNotes: '' },
+    sigs: { stats: '', devices: '', tasks: '', composer: '', activity: '', settings: '', goals: '', reminders: '', attention: '', tasksAttention: '', policy: '', nightly: '', review: '', reviewNotes: '' },
     records: { items: [], total: 0, recordDir: '', q: '', status: '', loading: false, error: '', detail: null },
   };
   const taskNotifyState = new Map();
@@ -578,7 +589,7 @@
     }
   }
 
-  function confirmDialog({ title, message, okText = '确认', danger = true }) {
+  function confirmDialog({ title, message, okText = '确认', danger = true, cancelText = '取消', hideCancel = false }) {
     return new Promise((resolve) => {
       const root = $('#modal-root');
       const ok = $('#modal-ok');
@@ -588,6 +599,8 @@
       $('#modal-message').textContent = tx(message);
       ok.textContent = tx(okText);
       ok.className = 'btn ' + (danger ? 'btn-danger' : 'btn-primary');
+      cancel.textContent = tx(cancelText);
+      cancel.hidden = hideCancel;
 
       const cleanup = (result) => {
         root.hidden = true;
@@ -612,6 +625,152 @@
       root.hidden = false;
       ok.focus();
     });
+  }
+
+  /* ==================================================================
+   * 任务完成后的主人提问（P0-5）：自动弹「是 / 否 / 其它」
+   * 执行设备常在结果末尾问一句「要我…吗？」，以前那句话没有回答入口。
+   * 现在后端把它存成 task.pendingQuestion，前端在任务完成时直接弹窗：
+   * 是 → 把回答变成跟进任务继续跑；否 → 只关掉提问；其它 → 带上填写的回答继续。
+   * ================================================================== */
+  const QUESTION_MAX_AGE_MS = 30 * 60 * 1000;
+  const questionSeen = new Set();
+  const questionQueue = [];
+  let questionActive = null;
+  let questionBusy = false;
+
+  function pendingQuestionOf(task) {
+    const question = task && task.pendingQuestion;
+    if (!question || typeof question !== 'object') return null;
+    if (!str(question.text)) return null;
+    if (question.answeredAt) return null;
+    return question;
+  }
+
+  /** 新完成的提问才主动弹窗；历史遗留的问题留在注意力收件箱里，不打扰。 */
+  function enqueueTaskQuestion(task, { force = false } = {}) {
+    if (!task || !task.id || !pendingQuestionOf(task)) return;
+    if (questionSeen.has(task.id)) return;
+    if (questionActive && questionActive.task.id === task.id) return;
+    if (questionQueue.includes(task.id)) return;
+    if (!force) {
+      const at = parseIso(task.pendingQuestion.at);
+      if (at !== null && Date.now() - at > QUESTION_MAX_AGE_MS) return;
+    }
+    questionQueue.push(task.id);
+    flushTaskQuestion();
+  }
+
+  function syncTaskQuestions() {
+    for (const task of state.tasks) enqueueTaskQuestion(task);
+  }
+
+  function flushTaskQuestion() {
+    if (questionActive || questionBusy || !questionQueue.length) return;
+    while (questionQueue.length) {
+      const id = questionQueue.shift();
+      const task = state.tasks.find((item) => item.id === id);
+      if (!pendingQuestionOf(task)) {
+        questionSeen.add(id);
+        continue;
+      }
+      questionSeen.add(id);
+      openQuestionModal(task);
+      return;
+    }
+  }
+
+  function openQuestionModal(task) {
+    if (!task || !task.id || !pendingQuestionOf(task)) return false;
+    const root = $('#question-root');
+    if (!root) return false;
+    questionActive = { task };
+    $('#question-title').textContent = tx('任务完成后在问你');
+    $('#question-task').textContent = `#${task.id} · ${shorten(task.instruction || '', 40)}`;
+    $('#question-text').textContent = task.pendingQuestion.text;
+    const input = $('#question-other-input');
+    if (input) input.value = '';
+    setQuestionBusy(false);
+    root.hidden = false;
+    if (input) input.focus();
+    return true;
+  }
+
+  function setQuestionBusy(busy) {
+    questionBusy = busy;
+    for (const id of ['#question-yes', '#question-no', '#question-other', '#question-close']) {
+      const btn = $(id);
+      if (btn) btn.disabled = busy;
+    }
+    const input = $('#question-other-input');
+    if (input) input.disabled = busy;
+  }
+
+  function closeQuestionModal() {
+    const root = $('#question-root');
+    if (root) root.hidden = true;
+    questionActive = null;
+    setQuestionBusy(false);
+    flushTaskQuestion();
+  }
+
+  /** 把回答交给 Hub：是/其它 会生成跟进任务自动继续，否 只关闭提问。 */
+  async function submitTaskQuestion(task, choice, text = '') {
+    if (!task || !task.id || questionBusy) return false;
+    if (!pendingQuestionOf(task)) {
+      toast('这个提问已经处理过了', 'warn');
+      return false;
+    }
+    setQuestionBusy(true);
+    try {
+      const data = await api(`/api/tasks/${encodeURIComponent(task.id)}/reply-question`, {
+        method: 'POST',
+        body: { choice, text },
+      });
+      if (data && data.task) upsertTask(data.task);
+      if (data && data.followUp) upsertTask(data.followUp);
+      if (questionActive && questionActive.task.id === task.id) closeQuestionModal();
+      if (choice === 'no') toast('好的，这个方向不再继续', 'success');
+      else toast('已按你的回答继续执行', 'success');
+      renderAll();
+      scheduleSnapshot(120);
+      return true;
+    } catch (err) {
+      toast(err && err.message ? err.message : String(err), 'error');
+      return false;
+    } finally {
+      setQuestionBusy(false);
+      flushTaskQuestion();
+    }
+  }
+
+  async function submitQuestionAnswer(choice) {
+    if (!questionActive) return;
+    const task = questionActive.task;
+    const input = $('#question-other-input');
+    const text = input ? input.value.trim() : '';
+    if (choice === 'other' && !text) {
+      toast('选「其它」时需要填写回答内容', 'warn');
+      if (input) input.focus();
+      return;
+    }
+    await submitTaskQuestion(task, choice, text);
+  }
+
+  /** 任务抽屉里的「任务在问你」提示条：一键打开回答弹窗。 */
+  function taskQuestionSectionNode(task) {
+    if (!pendingQuestionOf(task)) return null;
+    const actions = el('div', { className: 'detail-head-actions' },
+      el('button', {
+        type: 'button',
+        className: 'btn btn-primary btn-sm',
+        onClick: () => openQuestionModal(task),
+      }, el('span', { text: '快速回答' })),
+    );
+    return el('section', { className: 'detail-section task-question-section' },
+      el('div', { className: 'detail-section-head' }, el('h3', { text: '任务在问你' }), actions),
+      el('blockquote', { className: 'task-question-quote', text: task.pendingQuestion.text }),
+    );
   }
 
   /* ==================================================================
@@ -1067,6 +1226,10 @@
       state.reviewNotesSupported = true;
       state.reviewNotesLoaded = true;
     }
+    if (Array.isArray(data.reviewNoteSummary)) {
+      state.reviewNoteSummary = data.reviewNoteSummary;
+      state.sigs.goals = '';
+    }
     if (!state.health || !state.health.version) {
       state.health = {
         ...(state.health || {}),
@@ -1078,6 +1241,7 @@
     maybeAutoOpen();
     if (state.drawer.open) refreshOpenDrawer();
     syncTaskNotifications();
+    syncTaskQuestions();
     ensureGoalsLoaded();
     ensureRemindersLoaded();
     if (state.remindersLoaded) syncRemindersToApk();
@@ -1184,6 +1348,7 @@
       else if (current.status === 'failed') toast(`任务失败：${shorten(current.error || current.instruction, 30)}`, 'error');
       else if (current.status === 'timeout') toast(`任务超时：${shorten(current.instruction, 24)}`, 'warn');
     }
+    enqueueTaskQuestion(current);
     renderAll();
     if (state.drawer.open && state.drawer.kind === 'task' && state.drawer.id === current.id) refreshOpenDrawer();
     if (isGoalDrawerOpen()) scheduleGoalDetailRefresh(state.drawer.id);
@@ -1723,6 +1888,31 @@
     panel.hidden = false;
     if (sub) sub.textContent = `${items.length} 件事在等你处理，处理完会自动消失`;
     for (const item of items) list.appendChild(attentionItemNode(item));
+    renderTasksAttention();
+  }
+
+  /** 任务页也常驻展示需要人处理的事（待裁决/待回答/失败），不必切回概览。 */
+  function renderTasksAttention() {
+    const host = $('#tasks-attention');
+    if (!host) return;
+    const items = arr(state.attentionItems).slice(0, 3);
+    const sig = JSON.stringify(items);
+    if (sig === state.sigs.tasksAttention && host.childElementCount) return;
+    state.sigs.tasksAttention = sig;
+    host.replaceChildren();
+    if (!items.length) {
+      host.hidden = true;
+      return;
+    }
+    const head = el('div', { className: 'tasks-attention-head' },
+      icon('alert'),
+      el('strong', { text: `${state.attentionItems.length} 项需要你处理` }),
+      el('span', { className: 'tasks-attention-hint', text: '完整内容可直接在这里查看并处理' }),
+    );
+    const list = el('ul', { className: 'attention-list' });
+    for (const item of items) list.appendChild(attentionItemNode(item));
+    host.replaceChildren(head, list);
+    host.hidden = false;
   }
 
   function attentionItemNode(item) {
@@ -1742,14 +1932,18 @@
       item.detail ? el('small', { className: 'attention-detail', text: item.detail }) : null,
     );
     node.appendChild(body);
-    const actions = el('div', { className: 'attention-actions' });
-    for (const action of arr(item.actions)) {
-      actions.appendChild(el('button', {
+    const actionList = arr(item.actions);
+    const hasRich = actionList.some((action) => action.detail);
+    if (hasRich) node.classList.add('attention-item-rich');
+    const actions = el('div', { className: `attention-actions${hasRich ? ' attention-actions-rich' : ''}` });
+    for (const action of actionList) {
+      const btn = el('button', {
         type: 'button',
-        className: `btn btn-sm ${action.tone === 'ghost' ? 'btn-ghost' : 'btn-primary'}`,
-        text: action.label,
+        className: `btn btn-sm ${action.tone === 'ghost' ? 'btn-ghost' : 'btn-primary'}${action.detail ? ' attention-action-rich' : ''}`,
         onClick: () => onAttentionAction(item, action),
-      }));
+      }, el('span', { className: 'attention-action-label', text: action.label }));
+      if (action.detail) btn.appendChild(el('span', { className: 'attention-action-detail', text: action.detail }));
+      actions.appendChild(btn);
     }
     node.appendChild(actions);
     return node;
@@ -1766,6 +1960,29 @@
         return openTaskDrawer(item.taskId);
       }
       if (kind === 'open' && item.taskId) return openTaskDrawer(item.taskId);
+      // 任务完成后的提问（P0-5）：收件箱里直接 是/否，其它 再弹窗填写。
+      if ((kind === 'answer-yes' || kind === 'answer-no' || kind === 'answer-other') && item.taskId) {
+        let task = state.tasks.find((entry) => entry.id === item.taskId);
+        // 快照只带最近 50 个任务，老任务的提问不在本地列表里，按需拉一次。
+        if (!task) {
+          try {
+            const data = await api(`/api/tasks/${encodeURIComponent(item.taskId)}`);
+            if (data && data.task) {
+              upsertTask(data.task);
+              task = state.tasks.find((entry) => entry.id === item.taskId);
+            }
+          } catch (err) {
+            task = null;
+          }
+        }
+        if (!pendingQuestionOf(task)) {
+          toast('这个提问已经处理过了', 'warn');
+          return refreshNow();
+        }
+        if (kind === 'answer-yes') return submitTaskQuestion(task, 'yes');
+        if (kind === 'answer-no') return submitTaskQuestion(task, 'no');
+        return openQuestionModal(task);
+      }
       if (kind === 'allow' && item.taskId) return authorizeTask(item.taskId, true);
       if (kind === 'cancel' && item.taskId) {
         const ok = await confirmDialog({
@@ -1783,12 +2000,34 @@
         toast('已重新排队', 'success');
         return refreshNow();
       }
-      if (kind === 'choose' || kind === 'reply') {
-        setTab('brain');
-        if (kind === 'choose' && action.optionId) {
-          await api('/api/brain/owner-ask/choose', { method: 'POST', body: { optionId: action.optionId } });
-          toast('已把选择告诉管家', 'success');
+      if (kind === 'view') {
+        const lines = [];
+        if (item.detail) lines.push(item.detail);
+        const options = arr(item.options).length ? arr(item.options) : arr(item.actions).filter((entry) => entry.optionId);
+        if (options.length) {
+          lines.push('');
+          lines.push('可选方案：');
+          for (const option of options) {
+            lines.push(`• ${option.label || ''}`);
+            if (option.detail) lines.push(`  ${option.detail}`);
+          }
         }
+        await confirmDialog({
+          title: item.title || '查看完整内容',
+          message: lines.join('\n') || '暂无更多内容',
+          okText: '关闭',
+          danger: false,
+          hideCancel: true,
+        });
+        return;
+      }
+      if (kind === 'choose' && action.optionId) {
+        await api('/api/brain/owner-ask/choose', { method: 'POST', body: { optionId: action.optionId } });
+        toast('已把选择告诉管家', 'success');
+        return refreshNow();
+      }
+      if (kind === 'reply') {
+        setTab('brain');
         return;
       }
       if (kind === 'dismiss') return dismissAttention(item.id);
@@ -2233,6 +2472,27 @@
     node.appendChild(document.createTextNode(tx(model || skills.length ? '匹配要求的在线设备：' : '自动路由：')));
     node.appendChild(el('b', { text: `${matched.length} / ${agg.devices.length} 台` }));
     if (!matched.length) node.appendChild(document.createTextNode(tx(' · 将排队等待设备')));
+  }
+
+  /* 发指令表单折叠：每次打开任务页都默认收起，把空间留给任务列表。 */
+  function setTaskFormCollapsed(collapsed, options = {}) {
+    state.taskFormCollapsed = collapsed === true;
+    const form = $('#task-form');
+    const btn = $('#task-form-toggle');
+    const label = $('#task-form-toggle-label');
+    if (form) form.hidden = state.taskFormCollapsed;
+    if (btn) {
+      btn.setAttribute('aria-expanded', state.taskFormCollapsed ? 'false' : 'true');
+      btn.title = state.taskFormCollapsed ? '展开发指令表单' : '收起发指令表单';
+    }
+    if (label) label.textContent = state.taskFormCollapsed ? '展开' : '收起';
+    if (options.focus === true && !state.taskFormCollapsed) {
+      const textarea = $('#instruction');
+      if (textarea) {
+        textarea.focus();
+        textarea.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+    }
   }
 
   function setSendBusy(busy) {
@@ -3041,6 +3301,7 @@
 
   function renderTasks() {
     const list = $('#task-list');
+    renderTasksAttention();
     list.classList.toggle('is-expanded', state.taskFilter === 'failed');
     const tasks = filteredTasks();
     const sig = JSON.stringify({
@@ -3085,12 +3346,83 @@
     return state.goals.find((goal) => goal && goal.id === id) || null;
   }
 
+  /** 目标的上一级（主目标）；没有则 null。 */
+  function goalParent(goal) {
+    const parentId = str(goal && goal.parentId);
+    return parentId ? goalById(parentId) : null;
+  }
+
+  /** 某个主目标下的子目标（保持快照顺序）。 */
+  function goalChildren(goalId) {
+    const id = str(goalId);
+    if (!id) return [];
+    return state.goals.filter((goal) => goal && str(goal.parentId) === id);
+  }
+
+  /** 一级目标（没有 parentId，或父目标已不存在）。 */
+  function goalTopLevelList() {
+    return state.goals.filter((goal) => {
+      if (!goal || !goal.id) return false;
+      const parentId = str(goal.parentId);
+      return !parentId || !goalById(parentId);
+    });
+  }
+
+  /**
+   * 快照里「按目标汇总的老板近期评价」。
+   * 主目标会把子目标的评价一起带上，展示时标注是哪个子目标。
+   */
+  function reviewEvalGroupsForGoal(goal) {
+    if (!goal || !goal.id) return [];
+    const ids = new Set([goal.id]);
+    for (const child of goalChildren(goal.id)) ids.add(child.id);
+    const groups = [];
+    for (const group of arr(state.reviewNoteSummary)) {
+      if (!group || !group.goalId || !ids.has(group.goalId)) continue;
+      const owner = group.goalId === goal.id ? null : goalById(group.goalId);
+      groups.push({
+        key: str(group.key) || group.goalId,
+        goalId: group.goalId,
+        goalName: str(group.goalName) || (owner ? goalDisplayName(owner) : ''),
+        openCount: num(group.openCount),
+        handledCount: num(group.handledCount),
+        latestAt: str(group.latestAt),
+        items: arr(group.items),
+      });
+    }
+    return groups.sort((a, b) => b.openCount - a.openCount
+      || (parseIso(b.latestAt) || 0) - (parseIso(a.latestAt) || 0));
+  }
+
+  /** 某目标（含子目标）还有多少条未处理评价。 */
+  function reviewEvalOpenCount(goal) {
+    return reviewEvalGroupsForGoal(goal).reduce((sum, group) => sum + group.openCount, 0);
+  }
+
+  /** 复盘阅读页里某个目标对应的页 key（复盘里没有这一页时返回空）。 */
+  function reviewPageKeyForGoal(goalId) {
+    return `goal:${str(goalId)}`;
+  }
+
+  /** 打开某个目标对应的复盘页；复盘里没有该目标时退回总览并提示。 */
+  function openReviewPageForGoal(goalId) {
+    const key = reviewPageKeyForGoal(goalId);
+    const exists = reviewPagesList().some((page) => page && page.key === key);
+    if (!exists) toast('这次复盘里还没有这个目标的小节，先看总览', 'warn');
+    openReviewPage(exists ? key : 'overview');
+  }
+
   function goalPlanText(schedule) {
     const value = schedule && typeof schedule === 'object' ? schedule : {};
     if (value.type === 'interval') {
       const minutes = Math.max(1, Math.round(num(value.minutes, 60)));
       if (minutes % 60 === 0) return `每 ${minutes / 60} 小时`;
       return `每 ${minutes} 分钟`;
+    }
+    if (value.type === 'monthly') {
+      const day = Math.max(1, Math.min(31, Math.round(num(value.day, 1))));
+      const time = /^\d{2}:\d{2}$/.test(str(value.time)) ? str(value.time) : '09:00';
+      return `每月 ${day} 日 ${time}`;
     }
     if (value.type === 'daily') {
       const time = /^\d{2}:\d{2}$/.test(str(value.time)) ? str(value.time) : '09:00';
@@ -3128,6 +3460,147 @@
     }, icon(iconName), el('span', { text: label }));
   }
 
+  /* ---- 目标进度条：拆分步骤 / 子目标 / 计划，并显示循环目标的当前跟进位置 ---- */
+
+  function goalStageEntries(goal) {
+    return arr(goal && goal.stages).filter((stage) => stage && typeof stage === 'object' && str(stage.title));
+  }
+
+  /**
+   * 目标进度：优先用户拆分的步骤，其次子目标达成数，最后关联计划的完成度。
+   * 返回 null 表示没有可展示的进度条。
+   */
+  function goalProgress(goal) {
+    const stages = goalStageEntries(goal);
+    const checks = arr(goal && goal.checks).length;
+    const raw = goal && goal.progress && typeof goal.progress === 'object' ? goal.progress : null;
+    if (raw && num(raw.total) > 0 && str(raw.mode) !== 'none') {
+      const total = Math.max(1, Math.round(num(raw.total)));
+      const done = Math.max(0, Math.min(total, Math.round(num(raw.done))));
+      return { mode: str(raw.mode) || 'stages', done, total, percent: Math.round((done / total) * 100), checks, stages };
+    }
+    if (stages.length) {
+      const done = stages.filter((stage) => stage.done === true).length;
+      return {
+        mode: 'stages',
+        done,
+        total: stages.length,
+        percent: Math.round((done / stages.length) * 100),
+        checks,
+        stages,
+      };
+    }
+    return null;
+  }
+
+  /** 卡片里的进度条：拆分步骤用分段条，一步一段；其它模式用普通填充条。 */
+  function goalProgressBlock(goal) {
+    const info = goalProgress(goal);
+    if (!info) return null;
+    const segmented = info.mode === 'stages' && info.stages.length === info.total;
+    const bar = el('div', {
+      className: `goal-progress-bar${segmented ? ' is-segmented' : ''}`,
+      attrs: {
+        role: 'progressbar',
+        'aria-valuemin': '0',
+        'aria-valuemax': '100',
+        'aria-valuenow': String(info.percent),
+      },
+    });
+    if (segmented) {
+      for (const stage of info.stages) {
+        bar.appendChild(el('span', {
+          className: `goal-progress-seg${stage.done === true ? ' is-done' : ''}`,
+          attrs: { title: `${stage.title}${stage.done === true ? '（已完成）' : '（未完成）'}` },
+        }));
+      }
+    } else {
+      bar.appendChild(el('span', { className: 'goal-progress-fill', style: { width: `${info.percent}%` } }));
+    }
+    const label = info.mode === 'subgoals' ? '子目标进度' : (info.mode === 'plan' ? '计划进度' : '拆分进度');
+    const current = info.stages.find((stage) => stage.done !== true) || null;
+    const bits = [];
+    if (info.mode === 'stages') {
+      bits.push(info.done >= info.total ? ['全部步骤已完成'] : [`第 ${info.done + 1}/${info.total} 步${current ? `：${current.title}` : ''}`]);
+    } else {
+      bits.push([`${info.done}/${info.total}`]);
+    }
+    if (info.checks > 0) bits.push([`已跟进 ${info.checks} 次`]);
+    if ((goal.status || 'active') === 'active' && goal.nextCheckAt) bits.push(['下次', fmtRelFuture(goal.nextCheckAt)]);
+    const position = el('span', { className: 'goal-progress-position' });
+    bits.forEach((bit, index) => {
+      if (index) position.appendChild(document.createTextNode(' · '));
+      bit.forEach((part, partIndex) => {
+        if (partIndex) position.appendChild(document.createTextNode(' '));
+        position.appendChild(document.createTextNode(part));
+      });
+    });
+    return el('div', { className: 'goal-progress', dataset: { mode: info.mode } },
+      el('div', { className: 'goal-progress-head' },
+        el('span', { className: 'goal-progress-label', text: label }),
+        el('span', { className: 'goal-progress-percent', text: `${info.percent}%` }),
+      ),
+      bar,
+      el('div', { className: 'goal-progress-meta' },
+        el('span', { className: 'goal-progress-value', text: `${info.done}/${info.total}` }),
+        position,
+      ),
+    );
+  }
+
+  /** 拆分步骤区：逐项打勾，PATCH 整体回传 stages 更新进度条。 */
+  function goalStageSection(goal) {
+    const stages = goalStageEntries(goal);
+    if (!stages.length) return null;
+    const done = stages.filter((stage) => stage.done === true).length;
+    const section = el('section', { className: 'detail-section goal-stage-section' },
+      el('div', { className: 'detail-section-head' },
+        el('h3', { text: '拆分步骤' }),
+        el('span', { className: 'detail-section-note', text: `已完成 ${done}/${stages.length}` }),
+      ),
+    );
+    const list = el('div', { className: 'goal-stage-list' });
+    for (const stage of stages) {
+      const checkbox = el('input', { type: 'checkbox', attrs: { 'aria-label': stage.title } });
+      checkbox.checked = stage.done === true;
+      checkbox.addEventListener('change', () => { void toggleGoalStage(goal, stage, checkbox); });
+      list.appendChild(el('label', { className: 'goal-stage-item' },
+        checkbox,
+        goalRawText('span', 'goal-stage-title', stage.title),
+      ));
+    }
+    section.appendChild(list);
+    return section;
+  }
+
+  /** 勾选/取消一步：把最新 stages 整体 PATCH 回 Hub（已勾选状态以此为准）。 */
+  async function toggleGoalStage(goal, stage, checkbox) {
+    const next = goalStageEntries(goal).map((item) => ({
+      id: item.id,
+      title: item.title,
+      done: item.title === stage.title ? checkbox.checked : item.done === true,
+    }));
+    checkbox.disabled = true;
+    try {
+      const res = await api(`/api/goals/${encodeURIComponent(goal.id)}`, {
+        method: 'PATCH',
+        body: { stages: next },
+        timeout: 12000,
+      });
+      if (res && res.goal) upsertGoal(res.goal);
+      state.sigs.goals = '';
+      renderGoals();
+      renderGoalDrawer({ preserveScroll: true });
+    } catch (err) {
+      if (err.status === 401) {
+        handleAuthLost(err.message);
+        return;
+      }
+      toast(err.message || '更新拆分进度失败', 'error');
+      checkbox.checked = stage.done === true;
+    }
+  }
+
   /**
    * 目标卡片默认收起：只显示昵称（无昵称回退标题）、达成状态、最近进度和下次执行细节。
    * 其它信息都在点击卡片后打开的详情抽屉里。
@@ -3137,8 +3610,10 @@
     const nickname = str(goal.nickname);
     const displayName = nickname || str(goal.title) || '未命名目标';
     const achieved = status === 'completed';
+    const parent = goalParent(goal);
+    const children = goalChildren(goal.id);
     const card = el('article', {
-      className: 'goal-card goal-card-compact',
+      className: `goal-card goal-card-compact${parent ? ' goal-card-sub' : ''}`,
       dataset: { id: goal.id, status },
       attrs: { role: 'button', tabindex: '0', 'aria-label': displayName },
     });
@@ -3149,6 +3624,15 @@
         icon(achieved ? 'check' : 'clock'),
         el('span', { text: achieved ? '已达成' : '未达成' })),
     ));
+    if (parent) {
+      card.appendChild(el('p', { className: 'goal-compact-parent' },
+        el('span', { text: '主目标：' }),
+        goalRawText('span', 'goal-compact-parent-name', goalDisplayName(parent)),
+      ));
+    }
+
+    const progressBlock = goalProgressBlock(goal);
+    if (progressBlock) card.appendChild(progressBlock);
 
     const progressText = str(goal.lastSummary) ? shorten(goal.lastSummary, 160) : '还没有进度记录';
     card.appendChild(el('p', { className: 'goal-compact-line' },
@@ -3174,9 +3658,9 @@
 
     let nextText;
     if (goal.pendingApproval) {
-      nextText = `${str(goal.pendingApproval.reason) || '到点跟进'} · 等你同意后才执行`;
+      nextText = `${str(goal.pendingApproval.reason) || '到点跟进'} · 旧版待确认提案（到点或重启后自动清理）`;
     } else if (status === 'active' && goal.nextCheckAt) {
-      nextText = `${fmtRelFuture(goal.nextCheckAt)}（${goalPlanText(goal.schedule)}）· 到点先征求你的同意`;
+      nextText = `${fmtRelFuture(goal.nextCheckAt)}（${goalPlanText(goal.schedule)}）· 到点自动执行`;
     } else if (status === 'paused') {
       nextText = goal.pausedUntil
         ? `已暂停至 ${fmtDateTime(goal.pausedUntil)} · 到点自动恢复`
@@ -3202,12 +3686,95 @@
       ));
     }
     card.appendChild(nextRow);
+    if (children.length) {
+      const active = children.filter((child) => child.status === 'active').length;
+      card.appendChild(el('p', { className: 'goal-compact-line goal-subgoal-line' },
+        el('span', { className: 'goal-compact-label', text: '子目标' }),
+        goalRawText('span', 'goal-compact-text', `${children.length} 个${active ? ` · ${active} 个进行中` : ''}`),
+      ));
+    }
+    const evalGroups = reviewEvalGroupsForGoal(goal);
+    const evalOpen = evalGroups.reduce((sum, group) => sum + num(group.openCount), 0);
+    if (evalOpen > 0) {
+      card.appendChild(el('p', { className: 'goal-compact-line goal-eval-line' },
+        el('span', { className: 'goal-compact-label', text: '老板批注' }),
+        goalRawText('span', 'goal-compact-text', `${evalOpen} 条待处理，大脑会按它们调整`),
+      ));
+    }
     return card;
   }
 
   function updateGoalsSub(goals) {
     const active = goals.filter((goal) => goal && goal.status === 'active').length;
-    setText('#goals-sub', `${active} 个进行中 · 共 ${goals.length} 个目标`);
+    const subCount = goals.filter((goal) => goal && str(goal.parentId)).length;
+    const subText = subCount ? ` · ${subCount} 个子目标` : '';
+    setText('#goals-sub', `${active} 个进行中 · 共 ${goals.length} 个目标${subText}`);
+  }
+
+  function goalSubgoalsId(id) {
+    return `goal-subgoals-${str(id)}`;
+  }
+
+  /** 子目标是否展开：默认收起，本次会话里点开过的目标才展开（刷新后恢复默认收起）。 */
+  function goalSubgoalsOpen(id) {
+    if (!(state.subgoalOpen instanceof Set)) state.subgoalOpen = new Set();
+    return state.subgoalOpen.has(str(id));
+  }
+
+  function goalSubgoalToggleText(open, count) {
+    return open ? `收起 ${count} 个子目标` : `展开 ${count} 个子目标`;
+  }
+
+  /** 子目标折叠开关：放在主目标卡片和子目标列表之间，避免一打开目标页就被子目标刷满。 */
+  function goalSubgoalToggle(id, count, open) {
+    return el('button', {
+      type: 'button',
+      className: 'goal-subgoal-toggle',
+      dataset: { action: 'toggle-subgoals' },
+      attrs: {
+        'aria-expanded': open ? 'true' : 'false',
+        'aria-controls': goalSubgoalsId(id),
+        title: goalSubgoalToggleText(open, count),
+      },
+      onclick: (event) => {
+        event.stopPropagation();
+        toggleGoalSubgoals(event.currentTarget);
+      },
+    },
+    icon('chevron'),
+    el('span', { className: 'goal-subgoal-toggle-label', text: goalSubgoalToggleText(open, count) }));
+  }
+
+  function toggleGoalSubgoals(button) {
+    const wrap = button && button.closest ? button.closest('.goal-tree') : null;
+    if (!wrap) return;
+    const id = str(wrap.dataset.id);
+    const open = !wrap.classList.contains('is-open');
+    wrap.classList.toggle('is-open', open);
+    if (!(state.subgoalOpen instanceof Set)) state.subgoalOpen = new Set();
+    if (open) state.subgoalOpen.add(id);
+    else state.subgoalOpen.delete(id);
+    button.setAttribute('aria-expanded', open ? 'true' : 'false');
+    const count = wrap.querySelectorAll('.goal-subgoals .goal-card').length;
+    const label = button.querySelector('.goal-subgoal-toggle-label');
+    if (label) label.textContent = tx(goalSubgoalToggleText(open, count));
+    button.title = tx(goalSubgoalToggleText(open, count));
+  }
+
+  /** 主目标卡片 + 它下面的子目标卡片（缩进一层，最多两级；子目标默认折叠）。 */
+  function goalTreeCard(goal) {
+    const wrap = el('div', { className: 'goal-tree', dataset: { id: goal.id } });
+    wrap.appendChild(goalCard(goal));
+    const children = goalChildren(goal.id);
+    if (children.length) {
+      const open = goalSubgoalsOpen(goal.id);
+      wrap.classList.toggle('is-open', open);
+      wrap.appendChild(goalSubgoalToggle(goal.id, children.length, open));
+      const sublist = el('div', { className: 'goal-subgoals', attrs: { id: goalSubgoalsId(goal.id) } });
+      for (const child of children) sublist.appendChild(goalCard(child));
+      wrap.appendChild(sublist);
+    }
+    return wrap;
   }
 
   function renderGoals() {
@@ -3260,7 +3827,7 @@
       setText('#goals-sub', 'Hub 会按计划定时创建任务检查进度并给出建议。');
       return;
     }
-    for (const goal of goals) list.appendChild(goalCard(goal));
+    for (const goal of goalTopLevelList()) list.appendChild(goalTreeCard(goal));
     updateGoalsSub(goals);
   }
 
@@ -3314,7 +3881,22 @@
 
   function reviewPagesList() {
     const model = reviewPagesModel();
-    return model && Array.isArray(model.pages) ? model.pages : [];
+    const pages = model && Array.isArray(model.pages) ? model.pages : [];
+    if (pages.length <= 2) return pages;
+    // 分页顺序：总览 → 主目标 → 它的子目标 → 其余（避免子目标排在主目标前面）
+    const byKey = new Map(pages.map((page) => [page.key, page]));
+    const ordered = [];
+    const push = (key) => {
+      const page = byKey.get(key);
+      if (page && !ordered.includes(page)) ordered.push(page);
+    };
+    push('overview');
+    for (const top of goalTopLevelList()) {
+      push(`goal:${top.id}`);
+      for (const child of goalChildren(top.id)) push(`goal:${child.id}`);
+    }
+    for (const page of pages) if (!ordered.includes(page)) ordered.push(page);
+    return ordered;
   }
 
   function reviewRememberedPage() {
@@ -3510,6 +4092,42 @@
     reviewGoto(pages[next].key);
   }
 
+  /** 复盘页里的「老板近期评价」卡：本目标 + 子目标的评价一起显示，标注来源。 */
+  function reviewEvalCard(goal) {
+    const groups = reviewEvalGroupsForGoal(goal);
+    const totalOpen = groups.reduce((sum, group) => sum + num(group.openCount), 0);
+    if (!groups.length) return null;
+    const section = el('section', { className: 'review-evals' });
+    section.appendChild(el('header', { className: 'review-evals-head' },
+      el('h4', { className: 'review-evals-title', text: '老板近期评价' }),
+      el('span', {
+        className: 'review-evals-sub',
+        text: totalOpen ? `${totalOpen} 条待处理，大脑每轮先读` : '都已处理',
+      }),
+    ));
+    const list = el('div', { className: 'review-evals-list' });
+    for (const group of groups) {
+      for (const item of group.items) {
+        const status = str(item.status) === 'handled' ? 'handled' : 'open';
+        list.appendChild(el('article', { className: 'review-eval-item', dataset: { status } },
+          el('div', { className: 'review-eval-head' },
+            group.goalName ? goalRawText('span', 'review-eval-goal', group.goalName) : null,
+            str(item.blockLabel) ? goalRawText('span', 'review-eval-where', shorten(str(item.blockLabel), 22)) : null,
+            el('span', { className: 'goal-eval-status', dataset: { status }, text: status === 'open' ? '待处理' : '已处理' }),
+            el('span', { className: 'review-eval-time', text: item.at ? fmtDateTime(str(item.at)) : '' }),
+          ),
+          goalRawText('p', 'review-eval-text', str(item.text)),
+        ));
+      }
+    }
+    section.appendChild(list);
+    section.appendChild(el('p', {
+      className: 'review-evals-hint',
+      text: '写评价会进入自主大脑的上下文，下一轮思考先读这份汇总再调整。',
+    }));
+    return section;
+  }
+
   function reviewPageNode(page) {
     const card = el('article', { className: 'review-card', dataset: { kind: page.kind } });
     const head = el('header', { className: 'review-card-head' });
@@ -3520,6 +4138,17 @@
     if (page.kind === 'goal') {
       const goal = page.goal || goalById(page.goalId) || null;
       if (goal) {
+        const parent = goalParent(goal);
+        if (parent) {
+          head.appendChild(el('p', { className: 'review-card-parent' },
+            el('span', { text: '主目标：' }),
+            el('button', {
+              type: 'button',
+              className: 'link-btn review-card-parent-link',
+              onclick: () => openGoalDrawer(parent.id),
+            }, el('span', { text: goalDisplayName(parent) })),
+          ));
+        }
         const meta = el('div', { className: 'review-card-meta' });
         meta.appendChild(goalStatusBadge(goal));
         meta.appendChild(el('span', { className: 'review-card-meta-item', text: `计划：${goalPlanText(goal.schedule)}` }));
@@ -3555,6 +4184,11 @@
       }));
     }
     card.appendChild(head);
+    if (page.kind === 'goal') {
+      const goal = page.goal || goalById(page.goalId) || null;
+      const evals = goal ? reviewEvalCard(goal) : null;
+      if (evals) card.appendChild(evals);
+    }
     if (!page.blocks.length) {
       card.appendChild(el('p', {
         className: 'review-empty',
@@ -3623,7 +4257,7 @@
         chips.appendChild(chip);
       });
     }
-    setText('#review-page-counter', `${pages.length ? index + 1 : 0} / ${Math.max(pages.length, 1)}`);
+    setText('#review-page-counter', pages.length ? `${index >= 0 ? index + 1 : 1} / ${pages.length}` : '0 / 0');
     const prev = ['#review-page-prev', '#review-page-prev2'];
     const next = ['#review-page-next', '#review-page-next2'];
     for (const sel of prev) {
@@ -3635,7 +4269,7 @@
       if (node) node.disabled = index >= pages.length - 1;
     }
     const note = $('#review-page-foot-note');
-    if (note) note.textContent = pages.length ? tx(`第 ${index + 1} 页，共 ${pages.length} 页`) : '';
+    if (note) note.textContent = pages.length ? tx(`第 ${index >= 0 ? index + 1 : 1} 页，共 ${pages.length} 页`) : '';
   }
 
   function renderReviewPage({ resetScroll = false } = {}) {
@@ -3644,7 +4278,12 @@
     if (!body) return;
     const review = state.nightlyReview;
     const pages = reviewPagesList();
-    const page = reviewCurrentPage();
+    let page = reviewCurrentPage();
+    // 记住的页可能已不存在（目标被删/复盘结构变了），回落到第一页
+    if (!page && pages.length) {
+      page = pages[0];
+      state.reviewPageKey = page.key;
+    }
     setText('#review-page-date', review && review.date ? review.date : '—');
     const statusNode = $('#review-page-status');
     if (statusNode) {
@@ -4648,10 +5287,12 @@
     }
   }
 
-  function openGoalFormDrawer(goalId) {
+  function openGoalFormDrawer(goalId, options = {}) {
     const goal = goalId ? goalById(goalId) : null;
     const schedule = goal && goal.schedule && typeof goal.schedule === 'object' ? goal.schedule : {};
-    const scheduleType = schedule.type === 'interval' ? 'interval' : 'daily';
+    const scheduleType = schedule.type === 'interval'
+      ? 'interval'
+      : (schedule.type === 'monthly' ? 'monthly' : 'daily');
 
     const form = el('form', { className: 'goal-form', attrs: { novalidate: 'novalidate' } });
 
@@ -4672,8 +5313,18 @@
     });
     descInput.value = goal ? str(goal.description) : '';
 
+    // 拆分步骤（进度条）：一行一步；没填步骤时卡片进度条会回退到子目标/计划完成度。
+    const stagesInput = el('textarea', {
+      attrs: {
+        rows: '4',
+        placeholder: '一行一个步骤，例如：\n调研需求\n设计方案\n开发实现\n测试上线',
+        'aria-label': '拆分步骤（可选）',
+      },
+    });
+    stagesInput.value = goal ? goalStageEntries(goal).map((stage) => stage.title).join('\n') : '';
+
     const typeSelect = el('select', { attrs: { 'aria-label': '检查计划' } });
-    for (const [value, label] of [['daily', '每天'], ['interval', '每 N 小时']]) {
+    for (const [value, label] of [['daily', '每天'], ['interval', '每 N 分钟'], ['monthly', '每月']]) {
       const option = el('option', { value, text: label });
       if (value === scheduleType) option.selected = true;
       typeSelect.appendChild(option);
@@ -4685,28 +5336,46 @@
 
     const intervalInput = el('input', {
       type: 'number',
-      attrs: { min: '1', max: '720', step: '1', inputmode: 'numeric', 'aria-label': '间隔小时数' },
+      attrs: { min: '5', max: '10080', step: '1', inputmode: 'numeric', 'aria-label': '间隔分钟数' },
     });
-    const intervalHours = schedule.type === 'interval' ? Math.max(1, Math.round(num(schedule.minutes, 180) / 60)) : 3;
-    intervalInput.value = String(intervalHours);
+    const intervalMinutes = schedule.type === 'interval'
+      ? Math.max(5, Math.min(10080, Math.round(num(schedule.minutes, 60))))
+      : 60;
+    intervalInput.value = String(intervalMinutes);
 
-    const dailyRow = el('div', { className: 'field-row goal-schedule-row' },
+    const dayInput = el('input', {
+      type: 'number',
+      attrs: { min: '1', max: '31', step: '1', inputmode: 'numeric', 'aria-label': '每月几号执行' },
+    });
+    const scheduleDay = schedule.type === 'monthly' ? Math.max(1, Math.min(31, Math.round(num(schedule.day, 1)))) : 1;
+    dayInput.value = String(scheduleDay);
+
+    const dayRow = el('div', { className: 'field-row goal-schedule-row' },
+      el('div', { className: 'field' },
+        el('label', { text: '每月几号' }),
+        dayInput,
+        el('span', { className: 'field-hint', text: '1–31 号；当月没有该日期时按当月最后一天' }),
+      ),
+    );
+    const timeRow = el('div', { className: 'field-row goal-schedule-row' },
       el('div', { className: 'field' },
         el('label', { text: '执行时间' }),
         timeInput,
-        el('span', { className: 'field-hint', text: '按 Hub 本机时间每天执行' }),
+        el('span', { className: 'field-hint', text: '按 Hub 本机时间执行；每天或每月计划使用' }),
       ),
     );
     const intervalRow = el('div', { className: 'field-row goal-schedule-row' },
       el('div', { className: 'field' },
-        el('label', { text: '间隔小时数' }),
+        el('label', { text: '间隔分钟数' }),
         intervalInput,
-        el('span', { className: 'field-hint', text: '最小 1 小时' }),
+        el('span', { className: 'field-hint', text: '5–10080 分钟；30 = 每半小时，60 = 每小时，1440 = 每天' }),
       ),
     );
     const syncScheduleRows = () => {
       const interval = typeSelect.value === 'interval';
-      dailyRow.hidden = interval;
+      const monthly = typeSelect.value === 'monthly';
+      dayRow.hidden = !monthly;
+      timeRow.hidden = interval;
       intervalRow.hidden = !interval;
     };
     typeSelect.addEventListener('change', syncScheduleRows);
@@ -4731,13 +5400,48 @@
     }
     deviceSelect.value = currentGoalDeviceId;
 
+    // 上一级目标（可选）：只能挂在没有上级的主目标下，最多两级。
+    const children = goal ? goalChildren(goal.id) : [];
+    const parentSelect = el('select', { attrs: { 'aria-label': '上一级主目标（可选）' } });
+    parentSelect.appendChild(el('option', { value: '', text: '无（作为一级目标）' }));
+    const parentCandidates = goalTopLevelList().filter((item) => !goal || item.id !== goal.id);
+    for (const candidate of parentCandidates) {
+      parentSelect.appendChild(el('option', {
+        value: candidate.id,
+        text: goalDisplayName(candidate),
+      }));
+    }
+    const currentParentId = goal ? str(goal.parentId) : str(options && options.parentId);
+    if (currentParentId && !Array.from(parentSelect.options).some((option) => option.value === currentParentId)) {
+      parentSelect.appendChild(el('option', { value: currentParentId, text: `${currentParentId}（主目标已删除）` }));
+    }
+    parentSelect.value = currentParentId;
+    const lockedAsParent = children.length > 0;
+    if (lockedAsParent) {
+      parentSelect.disabled = true;
+      parentSelect.value = '';
+    }
+    const parentHint = el('span', {
+      className: 'field-hint',
+      text: lockedAsParent
+        ? '这个目标下已经有子目标，不能再挂到别的目标下（只支持两级）'
+        : '选一个主目标，它就会出现在主目标下面的「子目标」里；只支持两级',
+    });
+
     const nicknameHint = el('span', { className: 'field-hint', text: '列表和提醒里优先用这个称呼；留空则显示标题' });
     form.append(
       el('div', { className: 'field' }, el('label', { text: '昵称（可选）' }), nicknameInput, nicknameHint),
       el('div', { className: 'field' }, el('label', { text: '目标标题' }), titleInput),
       el('div', { className: 'field' }, el('label', { text: '描述（可选）' }), descInput),
+      el('div', { className: 'field' }, el('label', { text: '拆分步骤（可选）' }), stagesInput,
+        el('span', {
+          className: 'field-hint',
+          text: '一行一个步骤（最多 12 步）。保存后卡片显示进度条；在目标详情里逐项勾选推进。',
+        })),
+      el('div', { className: 'field' }, el('label', { text: '上一级主目标（可选）' }), parentSelect, parentHint),
       el('div', { className: 'field' }, el('label', { text: '检查计划' }), typeSelect),
-      dailyRow,
+      dayRow,
+      timeRow,
       intervalRow,
       el('div', { className: 'field' }, el('label', { text: '指定工作机（硬性，可选）' }), deviceSelect,
         el('span', {
@@ -4760,9 +5464,14 @@
       }
       let scheduleBody;
       if (typeSelect.value === 'interval') {
-        const hours = Math.max(1, Math.min(720, Math.round(Number(intervalInput.value) || 1)));
-        intervalInput.value = String(hours);
-        scheduleBody = { type: 'interval', minutes: hours * 60 };
+        const minutes = Math.max(5, Math.min(10080, Math.round(Number(intervalInput.value) || 60)));
+        intervalInput.value = String(minutes);
+        scheduleBody = { type: 'interval', minutes };
+      } else if (typeSelect.value === 'monthly') {
+        const day = Math.max(1, Math.min(31, Math.round(Number(dayInput.value) || 1)));
+        dayInput.value = String(day);
+        const time = /^\d{2}:\d{2}$/.test(timeInput.value) ? timeInput.value : '09:00';
+        scheduleBody = { type: 'monthly', day, time };
       } else {
         const time = /^\d{2}:\d{2}$/.test(timeInput.value) ? timeInput.value : '09:00';
         scheduleBody = { type: 'daily', time };
@@ -4770,12 +5479,21 @@
       saving = true;
       saveBtn.disabled = true;
       try {
+        // 拆分步骤：保留同名已勾选步骤的状态，其余按新顺序重建。
+        const previousStages = goal ? goalStageEntries(goal) : [];
+        const stageLines = stagesInput.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(0, 12);
+        const stages = stageLines.map((line, index) => {
+          const previous = previousStages.find((stage) => stage.title === line);
+          return { id: `stage-${index + 1}`, title: line.slice(0, 80), done: Boolean(previous && previous.done === true) };
+        });
         const body = {
           title,
           nickname: nicknameInput.value.trim(),
           description: descInput.value.trim(),
+          stages,
           schedule: scheduleBody,
           deviceId: deviceSelect.value || null,
+          parentId: parentSelect.disabled ? null : (parentSelect.value || null),
         };
         const res = goal
           ? await api(`/api/goals/${encodeURIComponent(goal.id)}`, { method: 'PATCH', body, timeout: 15000 })
@@ -4783,8 +5501,9 @@
         if (res && res.goal) upsertGoal(res.goal);
         state.sigs.goals = '';
         renderGoals();
-        toast(goal ? '目标已保存' : '目标已创建', 'success');
+        toast(goal ? '目标已保存' : (body.parentId ? '子目标已创建' : '目标已创建'), 'success');
         hideDrawer();
+        if (!goal && body.parentId && goalById(body.parentId)) openGoalDrawer(body.parentId);
       } catch (err) {
         if (err.status === 401) {
           handleAuthLost(err.message);
@@ -4805,7 +5524,7 @@
     openDrawer({
       kind: 'goal-form',
       id: goal ? goal.id : null,
-      title: goal ? '编辑目标' : '新建目标',
+      title: goal ? '编辑目标' : (options.parentId ? '新建子目标' : '新建目标'),
       subNodes: [el('span', { text: 'Hub 会按计划定时创建任务检查进度并给出建议。' })],
       body: form,
       footerNodes: [
@@ -4837,6 +5556,113 @@
     });
     renderGoalDrawer();
     void refreshGoalDetail(goal.id);
+  }
+
+  /** 子目标区：主目标详情里列出它下面的小目标，并提供「新建子目标」入口。 */
+  function goalSubgoalSection(goal) {
+    const children = goalChildren(goal.id);
+    const section = el('section', { className: 'detail-section goal-subgoal-section' },
+      el('div', { className: 'detail-section-head' },
+        el('h3', { text: '子目标' }),
+        el('span', { className: 'detail-section-note', text: children.length ? `${children.length} 个` : '' }),
+      ),
+    );
+    if (!children.length) {
+      section.appendChild(el('p', {
+        className: 'goal-checks-empty',
+        text: '还没有子目标。可以把这个大目标拆成几个能分别推进的小目标。',
+      }));
+    } else {
+      const list = el('div', { className: 'goal-subgoal-list' });
+      for (const child of children) {
+        const item = el('button', {
+          type: 'button',
+          className: 'goal-subgoal-item',
+          dataset: { id: child.id, status: child.status || 'active' },
+          onclick: () => openGoalDrawer(child.id),
+        },
+          el('span', { className: 'goal-subgoal-name', text: goalDisplayName(child) }),
+          goalStatusBadge(child),
+          el('span', {
+            className: 'goal-subgoal-summary',
+            text: str(child.lastSummary) ? shorten(child.lastSummary, 60) : '还没有进度记录',
+          }),
+        );
+        list.appendChild(item);
+      }
+      section.appendChild(list);
+    }
+    section.appendChild(el('div', { className: 'goal-subgoal-actions' },
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        onclick: () => openGoalFormDrawer(null, { parentId: goal.id }),
+      }, icon('target'), el('span', { text: '新建子目标' })),
+    ));
+    return section;
+  }
+
+  /** 老板近期评价：按目标汇总的批注（主目标把子目标的评价一起带出来）。 */
+  function goalEvalSection(goal) {
+    const groups = reviewEvalGroupsForGoal(goal);
+    const section = el('section', { className: 'detail-section goal-eval-section' },
+      el('div', { className: 'detail-section-head' },
+        el('h3', { text: '老板近期评价' }),
+        el('span', { className: 'detail-section-note', text: '大脑每轮先读这份汇总' }),
+      ),
+    );
+    const totalOpen = groups.reduce((sum, group) => sum + group.openCount, 0);
+    if (!groups.length) {
+      section.appendChild(el('p', {
+        className: 'goal-checks-empty',
+        text: '还没有针对这个目标的评价。写下评价后，下一轮思考会先读它再调整方向。',
+      }));
+    } else {
+      section.appendChild(el('p', {
+        className: 'goal-eval-meta',
+        text: totalOpen
+          ? `${totalOpen} 条待处理 · 已处理 ${groups.reduce((sum, group) => sum + group.handledCount, 0)} 条`
+          : '都已处理 · 大脑仍会参考最近几条',
+      }));
+      const list = el('div', { className: 'goal-eval-list' });
+      for (const group of groups) {
+        for (const item of group.items) {
+          const status = str(item.status) === 'handled' ? 'handled' : 'open';
+          list.appendChild(el('article', { className: 'goal-eval-item', dataset: { status } },
+            el('div', { className: 'goal-eval-head' },
+              group.goalName ? goalRawText('span', 'goal-eval-goal', group.goalName) : null,
+              str(item.blockLabel) ? goalRawText('span', 'goal-eval-where', shorten(str(item.blockLabel), 26)) : null,
+              el('span', { className: 'goal-eval-status', dataset: { status }, text: status === 'open' ? '待处理' : '已处理' }),
+              el('span', { className: 'goal-eval-time', text: item.at ? fmtDateTime(str(item.at)) : '' }),
+            ),
+            goalRawText('p', 'goal-eval-text', str(item.text)),
+          ));
+        }
+      }
+      section.appendChild(list);
+    }
+    section.appendChild(el('div', { className: 'goal-eval-actions' },
+      el('button', {
+        type: 'button',
+        className: 'btn btn-primary btn-sm',
+        onclick: () => openReviewPageForGoal(goal.id),
+      }, icon('target'), el('span', { text: '去复盘页写评价' })),
+    ));
+    return section;
+  }
+
+  /** 子目标抽屉里显示它挂在哪个主目标下。 */
+  function goalParentLinkSection(goal) {
+    const parent = goalParent(goal);
+    if (!parent) return null;
+    return el('section', { className: 'detail-section goal-parent-section' },
+      el('div', { className: 'detail-section-head' }, el('h3', { text: '所属主目标' })),
+      el('button', {
+        type: 'button',
+        className: 'goal-parent-link',
+        onclick: () => openGoalDrawer(parent.id),
+      }, icon('target'), goalRawText('span', 'goal-parent-name', goalDisplayName(parent))),
+    );
   }
 
   function renderGoalDrawer({ preserveScroll = false } = {}) {
@@ -4915,7 +5741,15 @@
     info.appendChild(grid);
     wrap.appendChild(info);
 
+    const stageSection = goalStageSection(goal);
+    if (stageSection) wrap.appendChild(stageSection);
+
     wrap.appendChild(goalLinkedSection(goal));
+
+    const parentSection = goalParentLinkSection(goal);
+    if (parentSection) wrap.appendChild(parentSection);
+    wrap.appendChild(goalEvalSection(goal));
+    if (!goalParent(goal)) wrap.appendChild(goalSubgoalSection(goal));
 
     if (str(goal.description)) {
       wrap.appendChild(el('section', { className: 'detail-section' },
@@ -8158,6 +8992,39 @@
     }
   }
 
+  /**
+   * 打开设备网页服务地址：APK 内交给系统浏览器（ButlerBridge.openExternal），
+   * 普通浏览器里仍用新标签打开。桌面/手机浏览器行为不变。
+   */
+  function openServiceUrl(url) {
+    const target = String(url || '');
+    if (!target) return;
+    const bridge = window.ButlerBridge;
+    if (bridge && typeof bridge.openExternal === 'function') {
+      try {
+        bridge.openExternal(target);
+        return;
+      } catch {
+        /* 桥调用失败则回退浏览器新标签 */
+      }
+    }
+    window.open(target, '_blank', 'noopener');
+  }
+
+  /** 服务地址 <a> 的点击处理：APK 内阻止 WebView 导航，改走系统浏览器。 */
+  function serviceLinkHandler(url) {
+    return (event) => {
+      const bridge = window.ButlerBridge;
+      if (!bridge || typeof bridge.openExternal !== 'function') return;
+      try {
+        event.preventDefault();
+        bridge.openExternal(String(url || ''));
+      } catch {
+        /* 让默认的 target=_blank 行为兜底 */
+      }
+    };
+  }
+
   function diagnostics() {
     const view = statsView();
     return [
@@ -8612,6 +9479,11 @@
   function hideDrawer() {
     if (!state.drawer.open) return;
     deviceNicknameDraft = null;
+    clearDeviceServiceFormDraft(state.drawer.id);
+    if (deviceDrawerRefreshTimer) {
+      clearTimeout(deviceDrawerRefreshTimer);
+      deviceDrawerRefreshTimer = null;
+    }
     clearTimeout(goalDetailTimer);
     goalDetailTimer = 0;
     unbindDrawerViewport();
@@ -9130,6 +10002,41 @@
     statusSection.appendChild(metricsGrid);
     body.appendChild(statusSection);
 
+    /* 正在执行：手机端打开设备详情就能看到这台主机上有什么任务在跑，以及最新进度，
+       不用再为「主机现在在忙什么」专门发一条检查任务。 */
+    const runningTasks = activeTasksOfDevice(device.id)
+      .sort((a, b) => String(b.startedAt || b.updatedAt || '').localeCompare(String(a.startedAt || a.updatedAt || '')));
+    const liveSection = el('section', { className: 'detail-section' },
+      el('div', { className: 'detail-section-head' },
+        el('h3', { text: '正在执行' }),
+        el('span', { className: 'detail-live-hint', text: '任务与最新进度 · 点击看详情' }),
+      ),
+    );
+    if (!runningTasks.length) {
+      liveSection.appendChild(el('div', { className: 'detail-empty', text: '当前没有在这台设备上执行的任务。' }));
+    } else {
+      const liveList = el('div', { className: 'mini-task-list' });
+      for (const task of runningTasks) {
+        const progressMessage = task.progress && task.progress.message ? shorten(String(task.progress.message), 90) : '';
+        const shownAt = (task.progress && task.progress.at) ? task.progress.at : (task.startedAt || task.updatedAt);
+        liveList.appendChild(el('button', {
+          type: 'button',
+          className: 'mini-task mini-task-live',
+          dataset: { taskId: task.id },
+          onclick: () => openTaskDrawer(task.id),
+        },
+          statusBadge(task.status),
+          el('span', { className: 'mini-task-body' },
+            el('span', { className: 'mini-task-text', text: shorten(task.instruction, 50) }),
+            progressMessage ? el('span', { className: 'mini-task-progress', text: progressMessage }) : null,
+          ),
+          relNode(shownAt),
+        ));
+      }
+      liveSection.appendChild(liveList);
+    }
+    body.appendChild(liveSection);
+
     /* 能力清单 */
     const capSection = el('section', { className: 'detail-section' },
       el('div', { className: 'detail-section-head' }, el('h3', { text: '能力清单' })),
@@ -9255,10 +10162,10 @@
               el('span', { text: service.name }),
               el('span', { className: 'device-net-port', text: `:${service.port}` }),
             ),
-            el('a', { className: 'device-net-link', attrs: { href: url, target: '_blank', rel: 'noopener noreferrer' }, text: url }),
+            el('a', { className: 'device-net-link', onclick: serviceLinkHandler(url), attrs: { href: url, target: '_blank', rel: 'noopener noreferrer' }, text: url }),
           ),
           el('div', { className: 'device-net-actions' },
-            el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: '打开', onclick: () => window.open(url, '_blank', 'noopener') }),
+            el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: '打开', onclick: () => openServiceUrl(url) }),
             el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: '复制', onclick: () => copyText(url, '服务地址已复制') }),
           ),
         ));
@@ -9276,10 +10183,10 @@
               el('span', { text: service.name }),
               el('span', { className: 'device-net-port', text: `:${service.port}` }),
             ),
-            el('a', { className: 'device-net-link', attrs: { href: url, target: '_blank', rel: 'noopener noreferrer' }, text: url }),
+            el('a', { className: 'device-net-link', onclick: serviceLinkHandler(url), attrs: { href: url, target: '_blank', rel: 'noopener noreferrer' }, text: url }),
           ),
           el('div', { className: 'device-net-actions' },
-            el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: '打开', onclick: () => window.open(url, '_blank', 'noopener') }),
+            el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: '打开', onclick: () => openServiceUrl(url) }),
             el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: '复制', onclick: () => copyText(url, '服务地址已复制') }),
             el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: '删除', onclick: () => removeDeviceService(device, service) }),
           ),
@@ -9287,17 +10194,67 @@
       }
       netSection.appendChild(list);
     }
+    const formDraft = deviceServiceFormOf(device.id) || {};
+    const serviceNameInput = el('input', {
+      type: 'text',
+      className: 'device-net-input',
+      dataset: { role: 'service-name' },
+      attrs: { 'aria-label': '服务名称', maxlength: '40', placeholder: '名称，如 DSH Web' },
+      oninput: (event) => saveDeviceServiceFormDraft(device.id, { serviceName: event.target.value }),
+    });
+    serviceNameInput.value = String(formDraft.serviceName || '');
+    const servicePortInput = el('input', {
+      type: 'number',
+      className: 'device-net-input device-net-num',
+      dataset: { role: 'service-port' },
+      attrs: { 'aria-label': '端口', min: '1', max: '65535', placeholder: '端口 53032' },
+      oninput: (event) => saveDeviceServiceFormDraft(device.id, { servicePort: event.target.value }),
+    });
+    servicePortInput.value = String(formDraft.servicePort || '');
+    const servicePathInput = el('input', {
+      type: 'text',
+      className: 'device-net-input device-net-path-input',
+      dataset: { role: 'service-path' },
+      attrs: { 'aria-label': '路径', maxlength: '200', placeholder: '路径（可选）' },
+      oninput: (event) => saveDeviceServiceFormDraft(device.id, { servicePath: event.target.value }),
+    });
+    servicePathInput.value = String(formDraft.servicePath || '');
+    const serviceSchemeSelect = el('select', {
+      className: 'device-net-input device-net-scheme',
+      dataset: { role: 'service-scheme' },
+      attrs: { 'aria-label': '协议' },
+      onchange: (event) => saveDeviceServiceFormDraft(device.id, { serviceScheme: event.target.value === 'https' ? 'https' : 'http' }),
+    },
+      el('option', { value: 'http', text: 'http' }),
+      el('option', { value: 'https', text: 'https' }),
+    );
+    serviceSchemeSelect.value = formDraft.serviceScheme === 'https' ? 'https' : 'http';
     const serviceForm = el('div', { className: 'device-net-form' },
-      el('input', { type: 'text', className: 'device-net-input', dataset: { role: 'service-name' }, attrs: { 'aria-label': '服务名称', maxlength: '40', placeholder: '名称，如 DSH Web' } }),
-      el('input', { type: 'number', className: 'device-net-input device-net-num', dataset: { role: 'service-port' }, attrs: { 'aria-label': '端口', min: '1', max: '65535', placeholder: '端口 53032' } }),
-      el('input', { type: 'text', className: 'device-net-input device-net-path-input', dataset: { role: 'service-path' }, attrs: { 'aria-label': '路径', maxlength: '200', placeholder: '路径（可选）' } }),
-      el('select', { className: 'device-net-input device-net-scheme', dataset: { role: 'service-scheme' }, attrs: { 'aria-label': '协议' } },
-        el('option', { value: 'http', text: 'http' }),
-        el('option', { value: 'https', text: 'https' }),
-      ),
+      serviceNameInput,
+      servicePortInput,
+      servicePathInput,
+      serviceSchemeSelect,
       el('button', { type: 'button', className: 'btn btn-primary btn-sm', text: '添加', onclick: () => addDeviceService(device, serviceForm) }),
     );
     netSection.appendChild(serviceForm);
+
+    /* 在本设备上用「可见浏览器」打开网页：WhatsApp Web 等需要扫码/登录授权时用 */
+    const openUrlInput = el('input', {
+      type: 'text',
+      className: 'device-net-input',
+      dataset: { role: 'device-open-url' },
+      attrs: { 'aria-label': '网址', maxlength: '2000', placeholder: 'https://web.whatsapp.com' },
+      oninput: (event) => saveDeviceServiceFormDraft(device.id, { openUrl: event.target.value }),
+    });
+    openUrlInput.value = String(formDraft.openUrl || '');
+    const openUrlForm = el('div', { className: 'device-net-form' },
+      openUrlInput,
+      el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: 'WhatsApp Web', onclick: () => openUrlOnRemoteDevice(device, 'https://web.whatsapp.com') }),
+      el('button', { type: 'button', className: 'btn btn-primary btn-sm', text: '在设备上打开', onclick: () => openUrlOnDevice(device, openUrlForm) }),
+    );
+    netSection.appendChild(el('div', { className: 'device-net-subtitle', text: '在设备上打开可见浏览器（扫码/登录）' }));
+    netSection.appendChild(openUrlForm);
+
     netSection.appendChild(el('div', { className: 'device-net-foot' },
       el('span', { className: 'muted', style: { fontSize: '10.5px' }, text: '服务清单保存在 Hub，重启后仍在' }),
       el('button', { type: 'button', className: 'btn btn-primary btn-sm', text: '保存服务', onclick: () => { void saveDeviceServices(device.id, currentDeviceServices(device)); } }),
@@ -9384,6 +10341,7 @@
     }
     services.push({ name, port, scheme, path });
     setDeviceServicesDraft(device, services);
+    saveDeviceServiceFormDraft(device.id, { serviceName: '', servicePort: '', servicePath: '', serviceScheme: 'http' });
     renderDeviceDrawer(device, true);
   }
 
@@ -9422,6 +10380,34 @@
       if (err.status === 401) return handleAuthLost(err.message);
       toast(err.message || '保存网页服务失败', 'error');
     }
+  }
+
+  async function openUrlOnRemoteDevice(device, url) {
+    const target = String(url || '').trim();
+    if (!/^https?:\/\//i.test(target)) {
+      toast('只支持 http/https 网址', 'warn');
+      return;
+    }
+    try {
+      const res = await api(`/api/devices/${encodeURIComponent(device.id)}/open-url`, {
+        method: 'POST',
+        body: { url: target },
+        timeout: 10000,
+      });
+      if (!res || res.ok !== true) {
+        toast('打开失败：Hub 未返回成功', 'error');
+        return;
+      }
+      toast('已通知设备打开浏览器（在该设备屏幕上扫码/登录）', 'success', 6000);
+    } catch (err) {
+      if (err.status === 401) return handleAuthLost(err.message);
+      toast(err.message || '在设备上打开网页失败', 'error');
+    }
+  }
+
+  function openUrlOnDevice(device, form) {
+    const input = form ? form.querySelector('[data-role="device-open-url"]') : null;
+    void openUrlOnRemoteDevice(device, input ? input.value : '');
   }
 
   function metricBox(label, value, sub, percent, status) {
@@ -9541,6 +10527,49 @@
     return JSON.stringify(deviceServicesDraft.services) !== JSON.stringify(deviceServicesOf(device));
   }
 
+  /** 添加服务表单 + 打开网页表单的草稿：所有输入都实时写进这里，重建后原样回填。 */
+  function deviceServiceFormOf(id) {
+    if (!deviceServiceFormDraft || deviceServiceFormDraft.deviceId !== id) return null;
+    return deviceServiceFormDraft;
+  }
+
+  function saveDeviceServiceFormDraft(id, patch) {
+    const current = deviceServiceFormOf(id) || {
+      deviceId: id,
+      serviceName: '',
+      servicePort: '',
+      servicePath: '',
+      serviceScheme: 'http',
+      openUrl: '',
+    };
+    Object.assign(current, patch || {});
+    deviceServiceFormDraft = current;
+  }
+
+  function clearDeviceServiceFormDraft(id) {
+    if (deviceServiceFormDraft && deviceServiceFormDraft.deviceId === id) deviceServiceFormDraft = null;
+  }
+
+  /** 抽屉里是否有正在聚焦的输入框：有就不重建 DOM，否则会打断输入法与光标。 */
+  function deviceFormInputFocused() {
+    const bodyEl = $('#drawer-body');
+    if (!bodyEl) return false;
+    const active = document.activeElement;
+    if (!active || !bodyEl.contains(active)) return false;
+    return active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT';
+  }
+
+  /** 输入期间收到快照更新：先记下，等输入结束（失焦）后再补一次重建。 */
+  function scheduleDeviceDrawerRefresh(id) {
+    if (deviceDrawerRefreshTimer) clearTimeout(deviceDrawerRefreshTimer);
+    deviceDrawerRefreshTimer = setTimeout(() => {
+      deviceDrawerRefreshTimer = null;
+      if (!state.drawer.open || state.drawer.kind !== 'device' || state.drawer.id !== id) return;
+      if (deviceFormInputFocused()) return;
+      refreshDeviceDrawer(id, false);
+    }, 1200);
+  }
+
   /** 链接使用的主机：设备 IP 是回环（本机）时改用当前页面的 hostname，手机/其他电脑访问才不会指回自己。 */
   function networkHostFor(device) {
     const ip = String((device && device.remoteAddress) || '').trim();
@@ -9598,6 +10627,11 @@
     }
     deviceNicknameDraft = null;
     deviceServicesDraft = null;
+    deviceServiceFormDraft = null;
+    if (deviceDrawerRefreshTimer) {
+      clearTimeout(deviceDrawerRefreshTimer);
+      deviceDrawerRefreshTimer = null;
+    }
     openDrawer({
       kind: 'device',
       id,
@@ -9614,6 +10648,10 @@
     /* 用户正在输入或还有未保存的昵称时不要重建抽屉：重建会打断输入法组合（中文昵称）并让输入框闪空 */
     if (!force && deviceNicknameBusy(id)) return;
     if (!force && deviceServicesBusy(id)) return;
+    if (!force && deviceFormInputFocused()) {
+      scheduleDeviceDrawerRefresh(id);
+      return;
+    }
     const device = state.devices.get(id);
     if (!device) {
       hideDrawer();
@@ -9814,6 +10852,9 @@
     if (requirements.deviceId) reqChips.appendChild(el('span', { className: 'chip', text: `设备 ${deviceName(requirements.deviceId)}` }));
     if (!reqChips.childElementCount) reqChips.appendChild(el('span', { className: 'chip chip-more', text: '无特殊要求' }));
     instructionSection.appendChild(reqChips);
+    // 任务完成后的提问（P0-5）：抽屉里也常驻一条，方便事后补答。
+    const questionSectionNode = taskQuestionSectionNode(task);
+    if (questionSectionNode) body.appendChild(questionSectionNode);
     body.appendChild(instructionSection);
 
     const metaSection = el('section', { className: 'detail-section' },
@@ -10333,6 +11374,7 @@
 
   function editTaskInstruction(id) {    const task = state.tasks.find((item) => item.id === id);
     if (!task) return;
+    setTaskFormCollapsed(false);
     cancelFollowUp();
     const requirements = task.requirements || {};
     state.selectedSkills = new Set(Array.isArray(requirements.skills) ? requirements.skills : []);
@@ -10384,6 +11426,7 @@
 
   function startFollowUp(id) {    const task = state.tasks.find((item) => item.id === id);
     if (!task) return;
+    setTaskFormCollapsed(false);
     state.followUpTaskId = id;
     const step = Number.isFinite(task.threadStep) ? task.threadStep + 1 : 2;
     // 跟进任务不沿用上一步手动选择的“目标设备”，否则会像 task_bphrnvpm 那样把新指令硬钉在母机上。
@@ -10514,12 +11557,10 @@
     if (!job) return false;
     devState.jobId = job.id;
     devRememberJob(job.id);
-    devState.busy = true;
+    setDevBusy(true);
     devState.pollFailures = 0;
-    const button = $('#dev-send');
-    if (button) button.disabled = true;
-    setDevStatus(`恢复 DSH 任务 · ${job.status === 'running' ? '正在执行' : '等待执行'}…`);
-    if (job.status === 'done' || job.status === 'failed') {
+    setDevStatus(`恢复 DSH 任务 · ${devStatusText(job)}`);
+    if (job.status === 'done' || job.status === 'failed' || job.status === 'cancelled') {
       applyDevJobResult(job);
     } else {
       pollDevJob(job.id);
@@ -10528,11 +11569,14 @@
   }
 
   function applyDevJobResult(job) {
-    devState.busy = false;
+    setDevBusy(false);
     devState.pollFailures = 0;
     devRememberJob('');
-    const button = $('#dev-send');
-    if (button) button.disabled = false;
+    if (job.status === 'cancelled') {
+      devPush('assistant', '已取消当前 Dev 任务。');
+      setDevStatus('已取消');
+      return;
+    }
     if (job.status === 'failed') {
       devPush('error', job.error || 'DSH 执行失败');
       setDevStatus('失败');
@@ -10573,6 +11617,54 @@
     setText('#dev-status', text);
   }
 
+  /** 统一管理 Dev 表单的忙碌态与「取消任务」按钮。 */
+  function setDevBusy(busy) {
+    devState.busy = Boolean(busy);
+    const send = $('#dev-send');
+    if (send) send.disabled = devState.busy;
+    const cancel = $('#dev-cancel');
+    if (cancel) {
+      cancel.hidden = !devState.busy;
+      cancel.disabled = !devState.busy;
+    }
+  }
+
+  /** 把 job 状态翻译成一句人话：排队位置 / 等待回复 / 执行中。 */
+  function devStatusText(job) {
+    if (!job) return 'DSH 等待执行…';
+    if (job.status === 'queued') {
+      const pos = Number(job.queuePosition) || 0;
+      const len = Number(job.queueLength) || 0;
+      return pos > 0
+        ? `已排队：第 ${pos}/${Math.max(len, 1)} 位，DSH 正在处理前面的请求…`
+        : 'DSH 排队中…';
+    }
+    if (job.pendingInput) return 'DSH 正在等待你的回复，请打开 Dev 页面处理…';
+    if (job.status === 'running') return 'DSH 正在修改代码…';
+    return 'DSH 等待执行…';
+  }
+
+  async function cancelDevJob() {
+    if (!devState.busy) return;
+    const jobId = devState.jobId;
+    if (!jobId) {
+      setDevBusy(false);
+      return;
+    }
+    try {
+      await api(`/api/dsh/job/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', body: {}, timeout: 15000 });
+      if (devState.timer) clearTimeout(devState.timer);
+      devState.jobId = '';
+      devRememberJob('');
+      devPush('assistant', '已取消当前 Dev 任务。');
+      setDevStatus('已取消');
+      setDevBusy(false);
+      toast('已取消 Dev 任务', 'success');
+    } catch (err) {
+      toast(err.message || '取消失败', 'error');
+    }
+  }
+
   async function sendDevMessage(event) {
     if (event) event.preventDefault();
     if (devState.busy) return;
@@ -10582,15 +11674,13 @@
       toast('请先输入要修改的内容', 'warn');
       return;
     }
-    devState.busy = true;
+    setDevBusy(true);
     const scopeSelect = $('#dev-scope');
     const scope = scopeSelect ? scopeSelect.value : 'global';
     const scopeLabel = { global: '全局', plugin: 'DSH 插件', apk: 'APK', localhost: 'Localhost 界面' }[scope] || '全局';
     devPush('user', `[${scopeLabel}] ${message}`);
     input.value = '';
     setDevStatus(`${scopeLabel} · DSH 正在处理…`);
-    const button = $('#dev-send');
-    if (button) button.disabled = true;
     try {
       const res = await api('/api/dsh/chat', { method: 'POST', body: { message, scope }, timeout: 30000 });
       const job = res && res.job;
@@ -10598,18 +11688,17 @@
       devState.jobId = job.id;
       devState.pollFailures = 0;
       devRememberJob(job.id);
-      if (job.status === 'done') {
+      if (job.status === 'done' || job.status === 'failed' || job.status === 'cancelled') {
         applyDevJobResult(job);
         return;
       }
-      setDevStatus('DSH 正在修改代码…');
+      setDevStatus(devStatusText(job));
       pollDevJob(job.id);
     } catch (err) {
       if (await resumeDevJob()) return;
       devPush('error', err.message || '启动 DSH 会话失败');
-      devState.busy = false;
       setDevStatus('失败');
-      if (button) button.disabled = false;
+      setDevBusy(false);
     }
   }
 
@@ -10621,12 +11710,17 @@
         devState.pollFailures = 0;
         const job = res && res.job;
         if (!job) throw new Error('DSH 任务状态丢失');
-        if (job.logs && job.logs.length) setDevStatus(job.logs[job.logs.length - 1]);
-        if (job.status === 'done' || job.status === 'failed') {
+        if (job.pendingInput || job.status === 'queued') {
+          setDevStatus(devStatusText(job));
+        } else if (job.logs && job.logs.length) {
+          setDevStatus(job.logs[job.logs.length - 1]);
+        } else {
+          setDevStatus(devStatusText(job));
+        }
+        if (job.status === 'done' || job.status === 'failed' || job.status === 'cancelled') {
           applyDevJobResult(job);
           return;
         }
-        setDevStatus(job.status === 'running' ? 'DSH 正在修改代码…' : 'DSH 等待执行…');
         pollDevJob(jobId);
       } catch (err) {
         devState.pollFailures += 1;
@@ -10639,8 +11733,7 @@
         devRememberJob('');
         devPush('error', err.message || '查询 DSH 任务失败');
         setDevStatus('失败');
-        const button = $('#dev-send');
-        if (button) button.disabled = false;
+        setDevBusy(false);
       }
     }, 1800);
   }
@@ -10906,6 +11999,25 @@
     $('#drawer-close').addEventListener('click', hideDrawer);
     $('#drawer-backdrop').addEventListener('click', hideDrawer);
 
+    /* 任务提问弹窗（P0-5）：是 / 否 / 其它 */
+    $('#question-yes').addEventListener('click', () => submitQuestionAnswer('yes'));
+    $('#question-no').addEventListener('click', () => submitQuestionAnswer('no'));
+    $('#question-other').addEventListener('click', () => submitQuestionAnswer('other'));
+    $('#question-close').addEventListener('click', closeQuestionModal);
+    $('#question-root .modal-backdrop').addEventListener('click', closeQuestionModal);
+    $('#question-other-input').addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        submitQuestionAnswer('other');
+      }
+    });
+    $('#question-root').addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        closeQuestionModal();
+      }
+    });
+
     /* 每日复盘阅读页（按目标分页） */
     bindReviewPageEvents();
 
@@ -10991,8 +12103,16 @@
 
     /* 指令表单 */
     $('#task-form').addEventListener('submit', sendTask);
+    const taskFormToggle = $('#task-form-toggle');
+    if (taskFormToggle) {
+      taskFormToggle.addEventListener('click', () => {
+        setTaskFormCollapsed(!state.taskFormCollapsed, { focus: state.taskFormCollapsed });
+      });
+    }
     const devForm = $('#dev-form');
     if (devForm) devForm.addEventListener('submit', sendDevMessage);
+    const devCancel = $('#dev-cancel');
+    if (devCancel) devCancel.addEventListener('click', () => void cancelDevJob());
     const devOpen = $('#dev-open');
     if (devOpen) {
       devOpen.addEventListener('click', () => {
@@ -11490,6 +12610,7 @@
       }
     }
     bindStaticEvents();
+    setTaskFormCollapsed(true);
     scheduleRelativeRefresh();
 
     let session = { base: '', token: '' };

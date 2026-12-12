@@ -1391,7 +1391,7 @@ function mikaErrorText(payload) {
 function looksLikeMikaPhoneFailure(text) {
   const value = String(text || '');
   if (!value) return false;
-  return /phone_unavailable|NO_ACCESSIBILITY|NO_PHONE_HELPER|UsbHelperStopped|helper_available|stale_connection|connection_info|\bconnection\b|Could not read a valid response|run mika connect|adb_unavailable|device_offline|手机助手|无障碍|accessibility/i.test(
+  return /phone_unavailable|NO_ACCESSIBILITY|NO_PHONE_HELPER|UsbHelperStopped|helper_available|stale_connection|connection_info|\bconnection\b|Could not read a valid response|run mika connect|adb_unavailable|device_offline|手机助手|无障碍|accessibility|Wi-?Fi|wifi|\bnetwork\b|ENETUNREACH|ECONNREFUSED|无网络|网络不可用|网络连接|断网/i.test(
     value,
   );
 }
@@ -1898,12 +1898,40 @@ function createMikaExecutor(options = {}) {
         return { ok: true, error: null };
       };
 
+      /** 只检查/修复手机 Wi-Fi（联网类失败时先跑，避免任务因手机断网反复失败）。 */
+      const ensurePhoneWifi = async () => {
+        if (!recovery || typeof recovery.ensureWifi !== 'function') return null;
+        try {
+          await progress('检查手机 WiFi…', 9);
+          const wifi = await recovery.ensureWifi({
+            signal,
+            onStep: (step) => {
+              const name = step && step.name ? step.name : '步骤';
+              const detail = step && step.detail ? `：${step.detail}` : '';
+              Promise.resolve(progress(`手机 WiFi ${name}${detail}`, 10)).catch(() => {});
+            },
+          });
+          if (wifi && wifi.ok) {
+            await progress(wifi.repaired ? '手机 WiFi 已重新连接' : '手机 WiFi 已连接', 10);
+          } else {
+            await progress(`手机 WiFi 未连接（${(wifi && wifi.reason) || 'unknown'}），继续尝试其它修复…`, 10);
+          }
+          return wifi;
+        } catch (err) {
+          if (err && err.name === 'AbortError') throw err;
+          await progress(`手机 WiFi 检查失败：${err.message}`, 10);
+          return null;
+        }
+      };
+
       /** 走 USB ADB 自愈手机控制（无障碍 + 手机助手），成功后刷新 CLI 连接信息。 */
       const heal = async (reason) => {
         if (healState === 'failed') return false;
         if (healState === 'ok') {
           // 已经修过一次：连接类错误再刷一次 connect 就够，避免重复整套自愈。
           if (!looksLikeMikaConnectionFailure(reason)) return true;
+          // 连着失败也可能是手机断网：先检查/重连 Wi-Fi，再刷新连接。
+          await ensurePhoneWifi();
           const refreshed = await refreshConnection();
           return refreshed.ok;
         }
@@ -1965,6 +1993,7 @@ function createMikaExecutor(options = {}) {
       // 修好后才会把指令交给手机，避免「手机息屏/锁屏时任务直接失败」。
       if (connectPreflight) {
         await progress('正在通过母机 ADB 检查并修复 Mika 连接…', 9);
+        await ensurePhoneWifi();
         let conn = await refreshConnection();
         if (!conn.ok) {
           await progress(`Mika 连接未就绪（${conn.error}），正在执行手机自愈后再派发…`, 10);

@@ -82,6 +82,20 @@ function clampInt(value, min, max, fallback) {
   return Math.min(max, Math.max(min, n));
 }
 
+/**
+ * `open_url` 命令的目标网址：只接受 http/https，最长 2000 字符；非法返回空字符串。
+ * 用于「在设备可见浏览器里打开网页」的扫码/登录授权（Hub POST /api/devices/:id/open-url）。
+ * @param {{payload?: object, url?: string}} command
+ * @returns {string}
+ */
+function openUrlTarget(command) {
+  const payload = isPlainObject(command) && isPlainObject(command.payload) ? command.payload : {};
+  const raw = isPlainObject(command) && typeof command.url === 'string' ? command.url : payload.url;
+  const url = typeof raw === 'string' ? raw.trim() : '';
+  if (!url || url.length > 2000) return '';
+  return /^https?:\/\//i.test(url) ? url : '';
+}
+
 function shorten(text, maxLength) {
   const value = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
   return value.length > maxLength ? `${value.slice(0, maxLength)}…` : value;
@@ -878,6 +892,27 @@ class Agent {
     });
   }
 
+  /**
+   * 在设备上用「可见浏览器」打开网址（扫码/登录用）：Windows 走 url.dll 协议处理器，
+   * macOS 用 open，Linux 用 xdg-open；子进程分离，不阻塞代理。
+   * @param {string} url 已校验的 http/https 网址
+   */
+  _openVisibleUrl(url) {
+    const options = { detached: true, stdio: 'ignore', windowsHide: false };
+    let child;
+    try {
+      if (process.platform === 'win32') child = spawn('rundll32', ['url.dll,FileProtocolHandler', url], options);
+      else if (process.platform === 'darwin') child = spawn('open', [url], options);
+      else child = spawn('xdg-open', [url], options);
+    } catch (err) {
+      this.log.warn(`打开浏览器失败：${err && err.message ? err.message : err}`);
+      return;
+    }
+    child.on('error', (err) => this.log.warn(`打开浏览器失败：${err && err.message ? err.message : err}`));
+    if (child.unref) child.unref();
+    this.log.info(`已在可见浏览器中打开：${url}`);
+  }
+
   _materializeAttachments(task) {
     if (!Array.isArray(task.attachments) || !task.attachments.length) return;
     const dir = path.join(this.stateDir, 'attachments', task.id);
@@ -970,6 +1005,15 @@ class Agent {
     }
     if (type === 'restart_agent' || type === 'restart') {
       this._relaunchSelf((isPlainObject(command.payload) && command.payload.reason) || 'hub-request');
+      return;
+    }
+    if (type === 'open_url') {
+      const target = openUrlTarget(command);
+      if (!target) {
+        this.log.warn('open_url 命令缺少合法网址（只支持 http/https），已忽略');
+        return;
+      }
+      this._openVisibleUrl(target);
       return;
     }
     if (type === 'answer_task') {
@@ -1610,4 +1654,5 @@ module.exports = {
   parseArgs,
   printHelp,
   main,
+  openUrlTarget,
 };

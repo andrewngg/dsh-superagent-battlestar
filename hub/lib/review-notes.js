@@ -33,6 +33,14 @@ const GOAL_NOTE_LIMIT = 6;
 const NIGHTLY_NOTE_LIMIT = 20;
 const NIGHTLY_NOTE_TEXT = 300;
 
+/** 按目标汇总（snapshot / 大脑共用）的默认参数。 */
+const SUMMARY_GROUP_LIMIT = 8;
+const SUMMARY_PER_GOAL = 3;
+const SUMMARY_TEXT_LIMIT = 240;
+const SUMMARY_INCLUDE_HANDLED = 2;
+/** 大脑提示词里每条批注正文的最大长度。 */
+const SUMMARY_BRAIN_TEXT_LIMIT = 280;
+
 function bad(errors) {
   return { ok: false, errors };
 }
@@ -271,6 +279,113 @@ function brainReviewNotes(notes, options = {}) {
     }));
 }
 
+/**
+ * 按目标汇总老板批注：目标批注按 goalId 分组，其余归入总览。
+ * 每组给出未处理/已处理计数（全量），items 为最新若干条（未处理在前、已处理在后）。
+ * 排序：仍有未处理批注的组优先，其次按最近更新时间倒序；最多返回 groupLimit 组。
+ * @param {Array<object>} notes 内部批注数组（oldest → newest）
+ * @param {{groupLimit?:number, perGoal?:number, textLimit?:number, includeHandled?:number}} [options]
+ * @returns {Array<object>}
+ */
+function summarizeReviewNotesByGoal(notes, options = {}) {
+  const groupLimit = util.clampInt(options.groupLimit, SUMMARY_GROUP_LIMIT, 1, MAX_REVIEW_NOTES);
+  const perGoal = util.clampInt(options.perGoal, SUMMARY_PER_GOAL, 1, MAX_REVIEW_NOTES);
+  const textLimit = util.clampInt(options.textLimit, SUMMARY_TEXT_LIMIT, 1, MAX_REVIEW_NOTE_TEXT);
+  const includeHandled = util.clampInt(options.includeHandled, SUMMARY_INCLUDE_HANDLED, 0, MAX_REVIEW_NOTES);
+  const groups = new Map();
+  for (const note of sortReviewNotesNewestFirst(notes)) {
+    const key = note.scope === 'goal' && note.goalId ? `goal:${note.goalId}` : 'overview';
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        key,
+        goalId: key === 'overview' ? null : note.goalId,
+        goalName: key === 'overview'
+          ? null
+          : (util.str(note.goalName, MAX_REVIEW_NOTE_GOAL_NAME) || note.goalId),
+        openCount: 0,
+        handledCount: 0,
+        latestAt: null,
+        open: [],
+        handled: [],
+      };
+      groups.set(key, group);
+    }
+    if (note.status === 'handled') {
+      group.handledCount += 1;
+      if (group.handled.length < includeHandled) group.handled.push(note);
+    } else {
+      group.openCount += 1;
+      if (group.open.length < perGoal) group.open.push(note);
+    }
+    const at = note.updatedAt || note.createdAt || null;
+    if (at && (!group.latestAt || String(at).localeCompare(String(group.latestAt)) > 0)) {
+      group.latestAt = at;
+    }
+  }
+  const ordered = [...groups.values()].sort((a, b) => {
+    const byOpen = (b.openCount > 0 ? 1 : 0) - (a.openCount > 0 ? 1 : 0);
+    if (byOpen) return byOpen;
+    const byLatest = String(b.latestAt || '').localeCompare(String(a.latestAt || ''));
+    if (byLatest) return byLatest;
+    return String(a.key).localeCompare(String(b.key));
+  });
+  return ordered.slice(0, groupLimit).map((group) => ({
+    key: group.key,
+    goalId: group.goalId,
+    goalName: group.goalName,
+    openCount: group.openCount,
+    handledCount: group.handledCount,
+    latestAt: group.latestAt,
+    items: [...group.open, ...group.handled].map((note) => {
+      const text = typeof note.text === 'string' ? note.text : '';
+      return {
+        id: note.id,
+        text: util.truncate(text, textLimit),
+        truncated: text.length > textLimit,
+        blockLabel: note.blockLabel || null,
+        blockKind: note.blockKind || null,
+        at: note.createdAt || null,
+        status: note.status === 'handled' ? 'handled' : 'open',
+      };
+    }),
+  }));
+}
+
+/**
+ * 大脑提示词片段：按目标汇总的老板批注，放在「长期目标」之前，提示模型优先响应。
+ * @param {Array<object>} groups summarizeReviewNotesByGoal() 的结果
+ * @returns {string[]}
+ */
+function buildBrainReviewSummaryLines(groups) {
+  const list = util
+    .arr(groups)
+    .filter((group) => util.isPlainObject(group) && util.arr(group.items).length);
+  if (!list.length) return [];
+  const lines = ['', '## 老板的批注（按目标汇总；这是主人对你判断的修正，必须优先响应）'];
+  for (const group of list) {
+    const openCount = Number.isFinite(Number(group.openCount)) ? Math.max(0, Math.trunc(Number(group.openCount))) : 0;
+    const handledCount = Number.isFinite(Number(group.handledCount)) ? Math.max(0, Math.trunc(Number(group.handledCount))) : 0;
+    const goalName = util.str(group.goalName, MAX_REVIEW_NOTE_GOAL_NAME)
+      || util.str(group.goalId, MAX_REVIEW_NOTE_ID);
+    if (group.key === 'overview' || !goalName) {
+      lines.push('### 总览（全局方向）');
+    } else {
+      lines.push(`### ${goalName}（${openCount} 条未处理 / ${handledCount} 条已处理）`);
+    }
+    for (const item of util.arr(group.items)) {
+      if (!util.isPlainObject(item)) continue;
+      const text = util.truncate(item.text || '', SUMMARY_BRAIN_TEXT_LIMIT);
+      if (!text) continue;
+      const label = util.str(item.blockLabel, MAX_REVIEW_NOTE_LABEL)
+        || util.str(item.blockKind, 40)
+        || '批注';
+      lines.push(`- [${label}] ${text}${item.at ? `（${item.at}）` : ''}`);
+    }
+  }
+  return lines;
+}
+
 /** 大脑提示词片段：主人对你判断的修正，必须优先响应。 */
 function buildBrainReviewNotesLines(notes) {
   const list = util.arr(notes).filter((note) => util.isPlainObject(note) && util.str(note.text, MAX_REVIEW_NOTE_TEXT));
@@ -361,6 +476,8 @@ module.exports = {
   capReviewNotes,
   snapshotReviewNotes,
   brainReviewNotes,
+  summarizeReviewNotesByGoal,
+  buildBrainReviewSummaryLines,
   buildBrainReviewNotesLines,
   buildNightlyReviewNotesLines,
   buildGoalReviewNotesLines,

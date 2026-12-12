@@ -5,9 +5,9 @@
 
 - 包名：`com.superbutler.app`
 - 名称：**BattleStar**
-- 版本：`versionCode 9` / `versionName 0.1.8`
+- 版本：`versionCode 11` / `versionName 0.1.10`
 - minSdk **26**（Android 8.0）/ targetSdk **36**
-- 产物：`dist/BattleStar-0.1.8.apk`（约 **0.14 MB**，远低于 5 MB 目标）
+- 产物：`dist/BattleStar-0.1.10.apk`（约 **0.14 MB**，远低于 5 MB 目标）
 - 自动发现：扫描当前 Wi-Fi `/24` 的 7317 端口，找到 Hub 后只填令牌
 - 任务通知：通知栏进度条、完成/失败提醒；进度通知 30 分钟无更新 / 完成通知 10 分钟后自动消失；设置中可开启**常驻通知**，空闲时显示在线/待命主机数
 - 任务提示音：任务开始与完成/失败时响一声；系统免打扰/静音模式自动不响；控制台设置里可一键静音（`taskSoundEnabled`）
@@ -16,6 +16,8 @@
 - 决策通知：自主大脑需要主人拍板时，通知栏「管家需要你决定」直接带最多 3 个选项按钮（点选回传 Hub），无选项时点通知打开 App 的决策卡片
 - 任务页默认筛选：打开「任务」时默认选中「进行中」（APK 与浏览器控制台一致；用户仍可手动切到其它筛选）
 - 失败提示校正：任务页「N 个失败任务可重试」按「失败」列表实际可见的根任务重算；没有可重试失败任务时自动隐藏（仅 APK）。
+- 外部链接：设备详情「网络与网页服务」里的网页服务地址（母机上的 ComfyUI 8188、DSH Web 53032 等其它端口）改由系统浏览器打开，不再在 APK 的 WebView 里内嵌打开（0.1.9）。
+- Dev 回复提醒：Developer Mode 的 Dev 任务需要主人回复（DSH 等待确认/回答）时，插件写入 Hub 的 notices，APK 后台轮询到后弹系统通知「Dev 任务需要你的回复」，点击直达 Developer Mode 的 Dev 面板；用户处理完插件删除 notice 后通知自动消失（0.1.10）。
 
 ---
 
@@ -48,7 +50,7 @@ android/
 └─ build/                       # 中间产物（可删除，构建时重建）
 
 dist/
-├─ BattleStar-0.1.8.apk        # 可安装 APK
+├─ BattleStar-0.1.10.apk        # 可安装 APK
 └─ icon-512.png                 # 512×512 商店/展示图
 ```
 
@@ -124,7 +126,7 @@ JDK          : ...\super-butler\toolchain\jdk
 Build-Tools  : ...\super-butler\toolchain\android-sdk\build-tools\36.0.0
 Platform JAR : ...\super-butler\toolchain\android-sdk\platforms\android-36\android.jar
 
-package: name='com.superbutler.app' versionCode='9' versionName='0.1.8' ... compileSdkVersion='36'
+package: name='com.superbutler.app' versionCode='11' versionName='0.1.10' ... compileSdkVersion='36'
 minSdkVersion:'26'
 targetSdkVersion:'36'
 uses-permission: name='android.permission.INTERNET'
@@ -139,11 +141,11 @@ launchable-activity: name='com.superbutler.app.MainActivity'  label='BattleStar'
 Signer #1 certificate DN: CN=Super Butler, OU=Home Lab, O=Super Butler, L=KL, C=MY
 Signer #1 certificate SHA-256 digest: 45658ac253be038ab8dc6da60a99743afc7a3a5ac9c6b04d9f498cb7f914bb5a
 
-APK : dist\BattleStar-0.1.8.apk
+APK : dist\BattleStar-0.1.10.apk
 大小: 144309 bytes (0.14 MB)    # 上限目标 5 MB
 ```
 
-APK 关键条目（`jar tf dist/BattleStar-0.1.8.apk`）：
+APK 关键条目（`jar tf dist/BattleStar-0.1.10.apk`）：
 
 ```
 AndroidManifest.xml
@@ -164,22 +166,22 @@ Verified using v2 scheme (APK Signature Scheme v2): true
 Verified using v3 scheme (APK Signature Scheme v3): true
 ```
 
-对齐校验：`zipalign -c -v 4 dist\BattleStar-0.1.8.apk` → `Verification successful`。
+对齐校验：`zipalign -c -v 4 dist\BattleStar-0.1.10.apk` → `Verification successful`。
 
 > 每次重新构建 APK 的 SHA-256 可能不同（zip 时间戳/签名块），以 `build-apk.ps1` 末尾打印的值为准。
 >
-> 清单校验：`aapt2 dump xmltree --file AndroidManifest.xml dist\BattleStar-0.1.8.apk` 中可见
+> 清单校验：`aapt2 dump xmltree --file AndroidManifest.xml dist\BattleStar-0.1.10.apk` 中可见
 > `.ReminderReceiver` 与 `.BootReceiver` 均声明为 `exported="false"`，并带 `BOOT_COMPLETED` /
 > `MY_PACKAGE_REPLACED` intent-filter。
 
 ## 5. 安装与使用
 
-APK 在本目录 `dist/BattleStar-0.1.8.apk`。安装方式（任选其一）：
+APK 在本目录 `dist/BattleStar-0.1.10.apk`。安装方式（任选其一）：
 
 ```powershell
 # 手机开启「开发者选项 → USB 调试」并连接后：
 adb devices
-adb install -r "dist\BattleStar-0.1.8.apk"
+adb install -r "dist\BattleStar-0.1.10.apk"
 ```
 
 - 也可以把 APK 拷到手机（微信/网盘/数据线）直接点击安装，需允许「安装未知来源应用」。
@@ -200,9 +202,9 @@ adb install -r "dist\BattleStar-0.1.8.apk"
 ## 6. 实现要点
 
 - **WebView 配置**：JS、DOM storage、database、宽视口（`useWideViewPort` + `loadWithOverviewMode`）、
-  混合内容 `MIXED_CONTENT_ALWAYS_ALLOW`、自定义 UA 追加 `SuperButlerApp/0.1.8`。
+  混合内容 `MIXED_CONTENT_ALWAYS_ALLOW`、自定义 UA 追加 `SuperButlerApp/0.1.10`。
 - **JS Bridge**（对象名 `ButlerBridge`）：`getConfig` / `saveConfig` / `clearConfig` / `openDashboard` /
-  `openSetup` / `appVersion` / `toast` / `testConnection` / `setPersistentNotification` /
+  `openExternal(url)` / `openSetup` / `appVersion` / `toast` / `testConnection` / `setPersistentNotification` /
   `getNotificationSettings()` / `setTaskSound(boolean)` / `taskProgress(json)` / `taskFinished(json)` /
   `syncReminders(json)` / `getReminderStatus()`。
   - 仅在**本地 assets 页面**与**已配置 Hub 同主机页面**注入：`addJavascriptInterface` 前用
@@ -210,8 +212,7 @@ adb install -r "dist\BattleStar-0.1.8.apk"
   - 每个方法内部再次检查 `bridgeAllowed`，非受信页面调用一律拒绝。
   - Hub 地址只接受 `http(s)`，拒绝 `javascript:`/`file:`/带 userinfo 的 URL、长度上限 2048；
     测试连接只请求 `<hub>/api/health`。
-- **导航安全**：仅 Hub 同主机的 http(s) 在 WebView 内加载；其他 http(s) 链接交给系统浏览器；
-  其余 scheme（`javascript:`、`intent:`、`file:` 等）直接拦截。
+- **导航安全**：仅与 Hub 完全同源（host + 端口一致）的 http(s) 在 WebView 内加载；其他地址（包括母机上其它端口的网页服务）交给系统浏览器；其余 scheme（`javascript:`、`intent:`、`file:` 等）直接拦截。页面里的「网络与网页服务」链接也会主动走 `ButlerBridge.openExternal(url)`，确保 0.1.9 起在系统浏览器打开。
 - **任务页默认筛选（APK 兜底）**：新版控制台本身已默认「进行中」（`hub/web/assets/app.js` 的
   `state.taskFilter = 'active'` 与 `index.html` 初始 `is-active` chip）。APK 仍保留一段兜底注入：
   `onPageFinished` 后若 `#task-filters .filter-chip[data-filter="active"]` 未选中就 `chip.click()`，

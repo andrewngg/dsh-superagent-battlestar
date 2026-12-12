@@ -67,6 +67,37 @@ test('队列寿命：queuedTtlMs=0 时关闭失效，任务继续排队', async 
   assert.equal((await getTask(env, task.id)).status, 'queued');
 });
 
+test('重试老任务：排队寿命从重试时刻重新计时，不会一重试就判排队超时', async (t) => {
+  const env = await startTestHub(t, { queuedTtlMs: 400, sweepIntervalMs: 20 });
+  const task = await queueTask(env, '需要不存在设备的任务（先超时再重试）');
+  const first = await waitFor(
+    async () => {
+      const current = await getTask(env, task.id);
+      return current.status === 'failed' ? current : null;
+    },
+    { label: '首次排队超时', timeout: 5000 },
+  );
+  assert.match(first.error, /排队超时/);
+
+  const res = await request(env.base, 'POST', `/api/tasks/${task.id}/retry`, {
+    headers: adminHeaders(env),
+  });
+  assert.equal(res.status, 200, res.text);
+  const retried = res.json.task;
+  assert.notEqual(retried.status, 'failed', '重试后不应因为「创建得很早」而立刻失败');
+  assert.ok(retried.queuedAt, '重试应写入新的 queuedAt');
+
+  // 新的排队时间照样受 TTL 约束：再等一个周期仍会超时失败。
+  const again = await waitFor(
+    async () => {
+      const current = await getTask(env, task.id);
+      return current.status === 'failed' ? current : null;
+    },
+    { label: '重试后按新排队时间超时', timeout: 5000 },
+  );
+  assert.match(again.error, /排队超时/);
+});
+
 test('重派节流：设备注册时一次最多补派 redispatchBudget 条历史排队任务', async (t) => {
   const env = await startTestHub(t, { redispatchBudget: 1 });
   const tasks = [];

@@ -383,9 +383,15 @@ test('老板的批注注入：大脑提示词 / 夜间复盘 / 目标跟进', as
   assert.equal(brainSnap.reviewNotes.length, 3);
   assert.deepEqual(Object.keys(brainSnap.reviewNotes[0]).sort(), ['at', 'blockLabel', 'goalName', 'text']);
   const prompt = buildBrainPrompt(brainSnap);
-  assert.match(prompt.user, /## 老板的批注（来自每日复盘；这是主人对你判断的修正，必须优先响应）/);
-  assert.match(prompt.user, /A 目标：A 的批注：先做作品集/);
+  assert.match(prompt.user, /## 老板的批注（按目标汇总；这是主人对你判断的修正，必须优先响应）/);
+  assert.match(prompt.user, /### A 目标（1 条未处理 \/ 0 条已处理）/);
+  assert.match(prompt.user, /A 的批注：先做作品集/);
+  assert.match(prompt.user, /### 总览（全局方向）/);
   assert.match(prompt.user, /总览批注：节奏放慢一点/);
+  // 汇总放在「长期目标」之前，模型先看到老板的修正再看目标。
+  assert.ok(prompt.user.indexOf('按目标汇总') < prompt.user.indexOf('## 长期目标'));
+  assert.ok(Array.isArray(brainSnap.reviewNotesSummary));
+  assert.equal(brainSnap.reviewNotesSummary.length, 3);
   assert.match(prompt.system, /未处理批注/);
 
   // 已处理批注不再喂给大脑。

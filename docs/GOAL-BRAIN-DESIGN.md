@@ -35,7 +35,13 @@
 - `linkedStats`: `{ total, running, completed, failed, waiting, planTotal, planCompleted }`（从 `goal.taskIds` 对应的任务计算；`planTotal/planCompleted` 取最大的关联计划父任务的子任务数/完成数）。
 - `getGoal` 保持纯 `goalToJson`（HTTP 详情接口负责附带 tasks）。
 
-### 1.5 任务创建侧的归属继承
+### 1.5 目标进度条（拆分步骤 `stages`）
+- `goal.stages`: `[{ id, title, done }]`，最多 12 步、标题 ≤80 字；创建时可传数组或换行文本（一行一步），`normalizeGoalStages` 归一化，`restoreGoal`/`goalToJson` 透传。
+- Hub 视图 `_goalJson(goal)`（列表、详情、实时推送共用）在 `goalToJson` 基础上附带 `linkedStats` 与 `progress`: `{ mode:'stages'|'subgoals'|'plan'|'none', done, total, percent, checks }`。优先级：拆分步骤完成数 → 子目标达成数 → 关联计划完成数；都没有时 mode=none，不显示进度条。`checks` 为已跟进次数，用于循环目标显示「第 N 次跟进」+ 下次执行时间。
+- 控制台：卡片显示分段进度条（一步一段）与「第 k/N 步：当前步骤 / 已跟进 N 次 / 下次 X」；详情抽屉新增「拆分步骤」区，逐项勾选后 PATCH `/api/goals/:id { stages }` 整体回传。
+- 拆分步骤只由主人手动勾选；跟进任务提示词（`buildGoalCheckInstruction`）只读注入勾选状态并要求对照汇报，不允许设备自行改写进度。
+
+### 1.6 任务创建侧的归属继承
 - `createFollowUp(source, input)`：新任务带 `goalId: source.goalId`，并把新任务 id 加入 `source.goalId` 对应目标的 `taskIds`（若目标存在）。这样“继续此任务”的后续流程不会脱离目标。
 - `createPlanTask(input)`：父任务带 `goalId: input.goalId`；子任务 `context.goalId = parent.goalId`（不写 `child.goalId`）。父任务完成后 `_goalTaskFinished` 回写目标。
 - `_goalTaskFinished(task)`：

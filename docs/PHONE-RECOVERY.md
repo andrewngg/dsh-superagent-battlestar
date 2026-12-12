@@ -100,22 +100,27 @@ node .\scripts\mika-phone-recovery.js --repair --force --adb <adb路径> --seria
 
 1. **先自检**；健康且没加 `--force` 直接退出 0，不动手机。
 2. `wake`：`input keyevent 224` + `wm dismiss-keyguard`（安全锁屏解不开，见 §10）。
-3. `battery-whitelist`：`cmd deviceidle whitelist` 里没有就 `+<包名>`（防休眠被杀）。
-4. `grant-secure-settings`：`pm grant <包名> android.permission.WRITE_SECURE_SETTINGS`（best-effort；
+3. **Wi-Fi 自愈**（`wifi-disconnected`）：手机断网会让 Mika 的联网任务全部失败，所以即使无障碍正常也要修。
+   - `settings get global wifi_on` 为 0 → `svc wifi enable`；已开但未连（`cmd wifi status` 无 `connected to`）→
+     `svc wifi disable` → 等 `rebindGapMs` → `svc wifi enable`，随后轮询最多 20s 等重连。
+   - 飞行模式开着时**不自动关闭**（那是用户偏好），返回 `airplane-mode-on` 并提示手动关。
+   - 修复结果写进 ensure 的 `wifi` 字段与步骤列表（成功/失败原因都会显示在进度里）。
+4. `battery-whitelist`：`cmd deviceidle whitelist` 里没有就 `+<包名>`（防休眠被杀）。
+5. `grant-secure-settings`：`pm grant <包名> android.permission.WRITE_SECURE_SETTINGS`（best-effort；
    ColorOS 上**必失败**，见 §3.2，失败不致命）。
-5. **无障碍修复**（仅当第 2–5 项有任何失败）：
+6. **无障碍修复**（仅当第 2–5 项有任何失败）：
    - 先试 `repairBySettings`：需要重绑时「先摘掉再放回」——`enabled_accessibility_services` 去掉 Mika、
      等 `rebindGapMs`（默认 700ms）、再写回，最后 `accessibility_enabled=1`。
    - 写设置被系统拒绝（`SecurityException: Permission denial ... WRITE_SECURE_SETTINGS`）→
      **改走系统设置界面自动化** `repairByUi`：`am start -a android.settings.ACCESSIBILITY_SETTINGS` →
      `uiautomator dump` 找 Mika 行 → 点进服务详情页 → 若开关是开着的先关掉并确认「停止」（清掉崩溃标记）→
      再打开 → 用 `settings`/`dumpsys` 复验。
-6. `launch`：`monkey -p <包名> -c android.intent.category.LAUNCHER 1`，失败回退
+7. `launch`：`monkey -p <包名> -c android.intent.category.LAUNCHER 1`，失败回退
    `cmd package resolve-activity --brief` + `am start -n <组件>`。
-7. **手机助手**（`helper-not-running` 时）：`adb shell sh /sdcard/Android/data/<包名>/files/usb-start.sh`
+8. **手机助手**（`helper-not-running` 时）：`adb shell sh /sdcard/Android/data/<包名>/files/usb-start.sh`
    → 按 Mika 的三态文案判定（`Mika helper starting...` / `already running` / `did not start`）→
    复查 `pidof <包名>:helper`。脚本缺失/口令过期时 `am force-stop` 冷启动 App（App 会重写脚本）后重试，最多 3 次。
-8. 终验：再跑一遍自检，全绿才算修好。
+9. 终验：再跑一遍自检，全绿才算修好。
 
 每一步都会打印（`--repair` 时）：
 
@@ -202,6 +207,7 @@ py -3 .\worker-workspace\Mika\tools\mika\scripts\mika_cli.py --device <序列号
 | --- | --- |
 | 派发前 preflight | `recovery.diagnose()` **发现无障碍不健康**（总开关/列表/崩溃/绑定）→ 先自愈再派发（进度里可见「先自愈再派发」）。只有手机助手没跑时不提前修：实测本机不少任务在无助手时仍能跑完（Mika 退化到纯无障碍操作），提前拉起要多花十几秒，留到真失败再修 |
 | 派发前连接预检 | `connectPreflight`（默认开启，需配 `adb`）：把指令发给手机之前，先在母机侧跑一次 `mika connect`（进度「正在通过母机 ADB 检查并修复 Mika 连接…」）。报 `bootstrap did not complete / Unlock the phone` 时先唤醒 + 拉起 Mika 再试一次；仍失败则**不把指令发到手机**，任务直接失败并提示「Mika 连接未就绪（已在母机执行 ADB 修复仍失败…）；本次指令没有发送到手机，请解锁手机并打开 Mika 后重试」 |
+| 手机断网（Wi-Fi） | 自愈时先跑 `recovery.ensureWifi()`：`wifi_on=0` → `svc wifi enable`；已开但未连 → `svc wifi disable` + `svc wifi enable` 并轮询最多 20s 等重连；进度里可见「检查手机 WiFi…」「手机 WiFi 已重新连接」。飞行模式**不自动关闭**（返回 `airplane-mode-on`，提示手动关）。连接类/网络类错误会先走这里，避免手机断网导致任务全失败 |
 | 任务报手机类错误 | 命中 `phone_unavailable` / `NO_ACCESSIBILITY` / `NO_PHONE_HELPER` / `UsbHelperStopped` / `stale_connection` / `connection_info` / `connection`（CLI 报 `Could not read a valid response from Mika; … run mika connect` 也属于这类）/ `adb_unavailable` / `device_offline` 等 → 自愈（此时连同手机助手一起修）→ `mika connect` 刷新连接信息 → **重试一次原任务** |
 | 刷新连接时被息屏/锁屏挡住 | `mika connect` 报 `Mika's phone bootstrap did not complete. Unlock the phone, open Mika once, then retry connect.` → 先 `wake`（唤醒屏幕 + 解除 keyguard）并拉起 Mika，再 `mika connect` 一次；仍失败则进度提示「请解锁手机并保持 Mika 在前台」。有 PIN/图案锁时 adb 解不开，仍需人工解锁（§10） |
 | 自愈后仍失败 | 原错误追加「（已通过 USB ADB 自愈并重试 N 次仍失败；可运行 `node scripts/mika-phone-recovery.js --check` 查看手机状态）」 |
@@ -259,6 +265,7 @@ Mika 的远程任务接口**只传文本**（`task run --goal-file`），没有�
 | `phone_unavailable` / `NO_PHONE_HELPER(_USB)` | — | 手机助手没跑 | `--check` 应报 `helper-not-running`；`--repair` 会跑 `usb-start.sh` |
 | `UsbHelperStopped` | 手机侧重启/被清理后助手停了 | 同上 | 同上；若反复出现看 §11 |
 | `connection` | `Could not read a valid response from Mika; check the connection and run mika connect.` | CLI 说不上话：休眠/锁屏/Mika 进程被杀 | 设备代理会自动唤醒屏幕/拉起 Mika → `mika connect` → 重试一次（§5）；手工排查：`-Check` → 唤醒手机 → 拉起 Mika → `mika connect` |
+| `wifi-disconnected`（自愈内部原因） | 手机 Wi-Fi 断开 / 已开但未连上（`cmd wifi status` 无 `connected to`） | 手机断网：Mika 联网任务会全部失败，但 ADB 仍通 | 设备代理自愈会先尝试 `svc wifi enable`/重连（§5）；失败时手动打开 Wi-Fi 并选网络；飞行模式需手动关 |
 | `stale_connection` | `The phone has rebooted; run mika connect ...` | 手机重启过，连接信息过期 | `mika connect` 刷新（代理自愈时会自动做） |
 | `connection_info` | `Mika's connection information is invalid. Unlock the phone, open Mika once, then retry connect.` | 手机端连接信息文件缺失/损坏 | 解锁 → 打开一次 Mika → `connect` |
 | `adb_unavailable` | `adb was not found or cannot be run.` | adb 路径不对 | 检查 `-Adb` / `recovery.adb` |

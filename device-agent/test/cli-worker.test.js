@@ -12,6 +12,9 @@ test('chooseBackend：默认 hermes，代码任务走 opencode，shell 需显式
   assert.equal(worker.chooseBackend({ instruction: '只输出 pong' }), 'hermes');
   assert.equal(worker.chooseBackend({ mode: 'hermes', instruction: '写代码' }), 'hermes');
   assert.equal(worker.chooseBackend({ mode: 'opencode' }), 'opencode');
+  // 浏览器/扫码任务即使带 node/脚本 等代码词也走 Hermes（browser_exec 是 Hermes 工具）
+  assert.equal(worker.chooseBackend({ instruction: '用 browser_exec 打开 https://web.whatsapp.com 等我扫码' }), 'hermes');
+  assert.equal(worker.chooseBackend({ instruction: '先跑 node scripts/patch-hermes-browser-config.js，再打开网页', profile: '' }), 'hermes');
 });
 
 test('chooseBackend：profile 可强制指定后端', () => {
@@ -368,4 +371,86 @@ test('withRuntimeGuard：追加「不要起常驻服务」约束，且不重复�
   assert.match(guarded, /常驻服务/);
   assert.equal(worker.withRuntimeGuard(guarded), guarded, '已有约束时不重复追加');
   assert.equal(worker.withRuntimeGuard(''), '');
+  assert.doesNotMatch(guarded, /【ADB 授权守则】/, '没有 adb 的任务不该追加 ADB 守则');
+});
+
+test('withRuntimeGuard：指令里出现 adb 时追加授权守则（防止未授权时卡到超时）', () => {
+  const guarded = worker.withRuntimeGuard('adb devices 确认在线后 adb install -r dist/MalayPro.apk');
+  assert.match(guarded, /adb devices 确认在线/);
+  assert.match(guarded, /【运行约束】/);
+  assert.match(guarded, /【ADB 授权守则】/);
+  assert.match(guarded, /unauthorized/);
+  assert.match(guarded, /允许/);
+  assert.equal(worker.withRuntimeGuard(guarded), guarded, '已有 ADB 守则时不重复追加');
+  // ADB 守则只在有 adb 的任务里追加；大小写不敏感。
+  assert.match(worker.withRuntimeGuard('用 ADB 装包'), /【ADB 授权守则】/);
+  assert.doesNotMatch(worker.withRuntimeGuard('备份资料到 GitHub'), /【ADB 授权守则】/);
+});
+
+test('withRuntimeGuard：涉及网页登录/扫码时追加登录守则（无头浏览器看不到二维码）', () => {
+  const guarded = worker.withRuntimeGuard('打开 web whatsapp 等主人扫码登录，然后总结聊天记录');
+  assert.match(guarded, /打开 web whatsapp 等主人扫码登录/);
+  assert.match(guarded, /【登录\/扫码守则】/);
+  assert.match(guarded, /无头浏览器/);
+  assert.match(guarded, /browser\.headed/);
+  assert.equal(worker.withRuntimeGuard(guarded), guarded, '已有登录守则时不重复追加');
+
+  // 各种登录语境都命中；纯文本处理任务不追加。
+  assert.match(worker.withRuntimeGuard('登录公司邮箱导出发票'), /【登录\/扫码守则】/);
+  assert.match(worker.withRuntimeGuard('帮我输入验证码后继续'), /【登录\/扫码守则】/);
+  assert.match(worker.withRuntimeGuard('Generate a weekly report from the CSV'), /^Generate a weekly report/, '英文普通任务只加运行约束');
+  assert.doesNotMatch(worker.withRuntimeGuard('Generate a weekly report from the CSV'), /【登录\/扫码守则】/);
+});
+
+test('openUrlTarget：只接受 http/https 网址，命令 payload 缺失返回空串', () => {
+  const agent = require('../agent.js');
+  assert.equal(agent.openUrlTarget({ payload: { url: 'https://web.whatsapp.com' } }), 'https://web.whatsapp.com');
+  assert.equal(agent.openUrlTarget({ payload: { url: '  http://192.168.1.10:8010/x  ' } }), 'http://192.168.1.10:8010/x');
+  assert.equal(agent.openUrlTarget({ url: 'https://example.com' }), 'https://example.com');
+  assert.equal(agent.openUrlTarget({ payload: { url: 'https://example.com' }, url: 'https://x.com' }), 'https://x.com', '顶层 url 优先');
+  for (const bad of [
+    undefined,
+    {},
+    { payload: {} },
+    { payload: { url: 'javascript:alert(1)' } },
+    { payload: { url: 'file:///C:/Windows' } },
+    { payload: { url: 'web.whatsapp.com' } },
+    { payload: { url: 42 } },
+    { payload: { url: `https://x.com/${'a'.repeat(2100)}` } },
+  ]) {
+    assert.equal(agent.openUrlTarget(bad), '', `应拒绝：${JSON.stringify(bad)}`);
+  }
+});
+
+test('baseEnv：自动把 platform-tools 补进 PATH，CLI 里才能直接跑 adb', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'butler-adb-'));
+  const tools = path.join(dir, 'Android', 'platform-tools');
+  fs.mkdirSync(tools, { recursive: true });
+  fs.writeFileSync(path.join(tools, process.platform === 'win32' ? 'adb.exe' : 'adb'), '');
+  const saved = {
+    LOCALAPPDATA: process.env.LOCALAPPDATA,
+    ADB_HOME: process.env.ADB_HOME,
+    ANDROID_HOME: process.env.ANDROID_HOME,
+    ANDROID_SDK_ROOT: process.env.ANDROID_SDK_ROOT,
+  };
+  try {
+    delete process.env.ADB_HOME;
+    delete process.env.ANDROID_HOME;
+    delete process.env.ANDROID_SDK_ROOT;
+    process.env.LOCALAPPDATA = dir;
+    assert.deepEqual(worker.adbPathDirs(process.env), [tools]);
+    const env = worker.baseEnv();
+    const sep = process.platform === 'win32' ? ';' : ':';
+    assert.equal(env.PATH.split(sep)[0], tools, 'PATH 第一个应是 platform-tools');
+    assert.equal(worker.baseEnv({ PATH: 'x' }).PATH, 'x', '显式 extra 仍可覆盖 PATH');
+  } finally {
+    process.env.LOCALAPPDATA = saved.LOCALAPPDATA;
+    if (saved.ADB_HOME === undefined) delete process.env.ADB_HOME; else process.env.ADB_HOME = saved.ADB_HOME;
+    if (saved.ANDROID_HOME === undefined) delete process.env.ANDROID_HOME; else process.env.ANDROID_HOME = saved.ANDROID_HOME;
+    if (saved.ANDROID_SDK_ROOT === undefined) delete process.env.ANDROID_SDK_ROOT; else process.env.ANDROID_SDK_ROOT = saved.ANDROID_SDK_ROOT;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

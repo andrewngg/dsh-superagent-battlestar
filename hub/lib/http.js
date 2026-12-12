@@ -15,6 +15,7 @@ const errors = require('./errors');
 const util = require('./util');
 const { listRecords, readRecord } = require('./records');
 const { serveStatic } = require('./static');
+const systemMap = require('./system-map');
 
 const { toHttpError, unauthorized, forbidden, notFound, badRequest } = errors;
 const { LIMITS } = protocol;
@@ -23,6 +24,8 @@ const TASK_ACTION_RE = /^tasks\/([^/]+)\/(ack|progress|result)$/;
 const TASK_ADMIN_RE = /^\/api\/tasks\/([^/]+)(?:\/(cancel|retry|authorize|archive|unarchive|trash|restore|purge))?$/;
 const TASK_FOLLOW_RE = /^\/api\/tasks\/([^/]+)\/follow-up$/;
 const TASK_ANSWER_RE = /^\/api\/tasks\/([^/]+)\/answer$/;
+// 任务完成后的主人提问回答（P0-5）：是/否/其它 一键回复，回答会转成跟进任务。
+const TASK_QUESTION_RE = /^\/api\/tasks\/([^/]+)\/reply-question$/;
 const TASK_EXTERNAL_RE = /^\/api\/tasks\/([^/]+)\/external-result$/;
 const GOAL_ADMIN_RE = /^\/api\/goals\/([^/]+)(?:\/(check|link|unlink|approve|reject|skip|guidance))?$/;
 const REMINDER_ADMIN_RE = /^\/api\/reminders\/([^/]+)(?:\/(fire))?$/;
@@ -369,6 +372,37 @@ async function handleRequest(hub, req, res) {
     });
   }
 
+  // 系统提醒：插件/控制台写入，APK 轮询 snapshot 后弹系统通知；处理完由写入方删除。
+  if (pathname === '/api/notices') {
+    requireAdmin(hub, req, url);
+    if (method === 'GET') {
+      return sendJson(res, 200, { notices: hub.listNotices(), hubTime: protocol.nowIso() });
+    }
+    if (method === 'POST') {
+      const body = await readJsonBody(req);
+      const notice = hub.pushNotice(body);
+      return sendJson(res, 200, { notice, hubTime: protocol.nowIso() });
+    }
+    throw notFound('接口不存在');
+  }
+
+  const noticeMatch = /^\/api\/notices\/([^/]+)$/.exec(pathname);
+  if (noticeMatch) {
+    requireAdmin(hub, req, url);
+    let noticeId;
+    try {
+      noticeId = decodeURIComponent(noticeMatch[1]);
+    } catch {
+      throw notFound('提醒不存在');
+    }
+    if (method === 'DELETE') {
+      const deleted = hub.removeNotice(noticeId);
+      if (!deleted) throw notFound('提醒不存在');
+      return sendJson(res, 200, { deleted: true, noticeId, hubTime: protocol.nowIso() });
+    }
+    throw notFound('接口不存在');
+  }
+
   // 加入码管理：GET 供控制台显示；POST 轮换（母机改一次，在线设备下一次心跳自动同步）。
   if (pathname === '/api/admin/join-code') {
     requireAdmin(hub, req, url);
@@ -458,7 +492,7 @@ async function handleRequest(hub, req, res) {
     requireAdmin(hub, req, url);
     if (method !== 'POST') throw notFound('接口不存在');
     const body = await readJsonBody(req);
-    const brain = hub.chooseBrainOwnerAsk(body && body.optionId);
+    const brain = hub.chooseBrainOwnerAsk(body && body.optionId, body && body.decisionId);
     return sendJson(res, 200, { brain, hubTime: protocol.nowIso() });
   }
 
@@ -466,7 +500,7 @@ async function handleRequest(hub, req, res) {
     requireAdmin(hub, req, url);
     if (method !== 'POST') throw notFound('接口不存在');
     const body = await readJsonBody(req);
-    const brain = hub.replyBrainOwnerAsk(body && body.text);
+    const brain = hub.replyBrainOwnerAsk(body && body.text, body && body.decisionId);
     return sendJson(res, 200, { brain, hubTime: protocol.nowIso() });
   }
 
@@ -623,6 +657,15 @@ async function handleRequest(hub, req, res) {
     });
   }
 
+  // 端口 → 应用 → 目录登记表（方案 3）：前端/大脑可读取，用于核对目标端口归属。
+  if (pathname === '/api/system-map') {
+    requireAdmin(hub, req, url);
+    if (method === 'GET') {
+      return sendJson(res, 200, { entries: systemMap.list(), hubTime: protocol.nowIso() });
+    }
+    throw notFound('接口不存在');
+  }
+
   if (pathname === '/api/goals') {
     requireAdmin(hub, req, url);
     if (method === 'GET') {
@@ -704,8 +747,8 @@ async function handleRequest(hub, req, res) {
     }
     if (action === 'guidance' && method === 'POST') {
       const body = await readJsonBody(req);
-      const goal = hub.addGoalGuidance(goalId, body);
-      return sendJson(res, 200, { goal: hub.getGoal(goal.id), hubTime: protocol.nowIso() });
+      const { goal, warnings } = hub.addGoalGuidance(goalId, body);
+      return sendJson(res, 200, { goal: hub.getGoal(goal.id), warnings, hubTime: protocol.nowIso() });
     }
     if (action === 'approve' && method === 'POST') {
       await readJsonBody(req);
@@ -976,6 +1019,26 @@ async function handleRequest(hub, req, res) {
     return sendJson(res, 200, { task: hub.taskToJson(answered) });
   }
 
+  // 任务完成后的主人提问（P0-5）：是/否/其它 一键回复，回答自动转成跟进任务。
+  const questionMatch = TASK_QUESTION_RE.exec(pathname);
+  if (questionMatch) {
+    requireAdmin(hub, req, url);
+    if (method !== 'POST') throw notFound('接口不存在');
+    let taskId;
+    try {
+      taskId = decodeURIComponent(questionMatch[1]);
+    } catch {
+      throw badRequest('任务 ID 非法');
+    }
+    const body = await readJsonBody(req);
+    const task = hub._requireTask(taskId);
+    const out = hub.replyTaskQuestion(task, body);
+    return sendJson(res, 200, {
+      task: hub.taskToJson(out.task),
+      followUp: out.followUp ? hub.taskToJson(out.followUp) : null,
+    });
+  }
+
   const externalMatch = TASK_EXTERNAL_RE.exec(pathname);
   if (externalMatch) {
     requireAdmin(hub, req, url);
@@ -1143,6 +1206,13 @@ async function handleDeviceScoped(hub, req, res, url, method, deviceId, rest) {
       return sendJson(res, 200, { ok: true });
     }
     throw notFound('接口不存在');
+  }
+
+  if (rest === 'open-url') {
+    requireAdmin(hub, req, url);
+    if (method !== 'POST') throw notFound('接口不存在');
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, hub.openUrlOnDevice(device, body.url));
   }
 
   requireDeviceAccess(hub, req, device);

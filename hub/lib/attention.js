@@ -18,6 +18,7 @@
  */
 
 const util = require('./util');
+const { isPending: isQuestionPending } = require('./owner-question');
 
 const REPORT_STATUSES = ['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped'];
 
@@ -42,6 +43,9 @@ const KIND_RANK = {
 
 const MAX_NOTE = 500;
 const FAILED_WINDOW_MS = 24 * 60 * 60 * 1000;
+// 大脑在后续轮次输出空 ownerAsk 时不会再清掉待裁决项（hub 侧已修）；这里再做一层
+// 收件箱回退：ownerAsk 为空时取最近一次尚未回应的提问，避免提醒凭空消失。
+const OWNER_ASK_FALLBACK_MS = 24 * 60 * 60 * 1000;
 const BLOCKED_GRACE_MS = 5 * 60 * 1000;
 const MAX_ITEMS = 10;
 
@@ -142,7 +146,8 @@ function buildAttention(ctx = {}) {
   const items = [];
   const tasksById = ctx.tasks instanceof Map ? ctx.tasks : new Map();
 
-  // 1) 长期目标到点跟进待确认：批准后才真正建任务。
+  // 1) 长期目标到点跟进：已改为自主运行，正常情况下不会有待确认提案；
+  //    这里只兼容旧版遗留的 pendingApproval（批准后才建任务）。
   for (const goal of ctx.goals instanceof Map ? ctx.goals.values() : []) {
     if (!util.isPlainObject(goal) || !util.isPlainObject(goal.pendingApproval)) continue;
     if (goal.status === 'stopped' || goal.status === 'completed') continue;
@@ -167,7 +172,7 @@ function buildAttention(ctx = {}) {
     const status = String(task.status || '');
 
     if (status === 'waiting') {
-      const question = util.str(task.progress && task.progress.question, 400);
+      const question = util.str(task.progress && task.progress.question, 1000);
       items.push(makeItem({
         id: `task:${task.id}:question:${task.updatedAt || task.createdAt || ''}`,
         kind: 'question',
@@ -176,6 +181,27 @@ function buildAttention(ctx = {}) {
         at: (task.progress && task.progress.at) || task.updatedAt || null,
         taskId: task.id,
         actions: [{ id: 'answer', label: '去回答' }],
+      }));
+    }
+
+    // 任务做完后在输出结尾问了主人一句（P0-5）：直接给「是 / 否 / 其它」三个动作，
+    // 不用再进任务抽屉翻原文、手动点「继续任务」。
+    if (!task.parentTaskId && isQuestionPending(task.pendingQuestion)) {
+      const question = task.pendingQuestion;
+      items.push(makeItem({
+        id: `task:${task.id}:owner-question:${question.at || ''}`,
+        kind: 'question',
+        title: `任务完成后在问你：${taskLabel(task)}`,
+        detail: util.str(question.text, 500),
+        at: question.at || null,
+        taskId: task.id,
+        goalId: task.goalId || null,
+        actions: [
+          { id: 'answer-yes', label: '是' },
+          { id: 'answer-no', label: '否', tone: 'ghost' },
+          { id: 'answer-other', label: '其它…', tone: 'ghost' },
+          { id: 'open', label: '查看任务', tone: 'ghost' },
+        ],
       }));
     }
 
@@ -259,19 +285,53 @@ function buildAttention(ctx = {}) {
   }
 
   // 3) 管家提问：唯一主动打扰通道，回答后进入下一轮思考。
-  const ownerAsk = ctx.brain && util.isPlainObject(ctx.brain.ownerAsk) ? ctx.brain.ownerAsk : null;
+  // 选项说明也必须随条目下发：这是「裁决」的核心内容，不能只给标题让用户盲选。
+  let ownerAsk = ctx.brain && util.isPlainObject(ctx.brain.ownerAsk) ? ctx.brain.ownerAsk : null;
+  let ownerAskHistorical = false;
+  if (!ownerAsk && ctx.brain && Array.isArray(ctx.brain.decisions)) {
+    const reply = util.isPlainObject(ctx.brain.ownerReply) ? ctx.brain.ownerReply : null;
+    const replyAt = reply ? Date.parse(reply.at || '') : NaN;
+    for (let i = ctx.brain.decisions.length - 1; i >= 0; i -= 1) {
+      const decision = ctx.brain.decisions[i];
+      if (!util.isPlainObject(decision)) continue;
+      const askAt = Date.parse(decision.at || '');
+      if (Number.isFinite(askAt) && nowMs - askAt > OWNER_ASK_FALLBACK_MS) break;
+      if (!util.isPlainObject(decision.ownerAsk) || !util.str(decision.ownerAsk.text, 80)) continue;
+      // 只看最近一次「真正的提问」：它已经点过选项/回复过就到此为止，
+      // 不再往回找更早的提问——否则旧问题会被反复翻出来再次打扰主人。
+      if (util.str(decision.ownerAsk.answeredAt, 40)) break;
+      // 主人已经在这次提问之后回应过：不再回退显示。
+      if (Number.isFinite(replyAt) && Number.isFinite(askAt) && replyAt >= askAt) break;
+      ownerAsk = decision.ownerAsk;
+      ownerAskHistorical = true;
+      break;
+    }
+  }
   if (ownerAsk && ownerAsk.text) {
-    const options = util.arr(ownerAsk.options);
+    const options = util.arr(ownerAsk.options)
+      .filter((option) => option && util.str(option.label))
+      .map((option) => ({
+        id: util.str(option.id, 80),
+        label: util.str(option.label, 80),
+        detail: util.str(option.detail, 240),
+      }));
+    const actions = options.map((option) => ({
+      id: 'choose',
+      label: option.label,
+      optionId: option.id,
+      detail: option.detail,
+    }));
+    actions.push({ id: 'view', label: '查看完整内容', tone: 'ghost' });
+    if (!options.length) actions.unshift({ id: 'reply', label: '去回复' });
     items.push(makeItem({
       id: `brain:owner-ask:${ownerAsk.at || ''}`,
       kind: 'owner_ask',
       title: '管家想请你决定',
-      detail: util.truncate(ownerAsk.text, 300),
+      detail: util.str(ownerAsk.text, 500),
+      options,
       at: ownerAsk.at || null,
       goalId: ownerAsk.goalId || null,
-      actions: options.length
-        ? options.map((option) => ({ id: 'choose', label: option.label, optionId: option.id }))
-        : [{ id: 'reply', label: '去回复' }],
+      actions,
     }));
   }
 

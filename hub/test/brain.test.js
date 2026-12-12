@@ -197,6 +197,7 @@ test('normalizeActions：过滤非法动作、截断字段、置信度回退', (
     note: '',
     confidence: 1,
     timeoutSec: null,
+    notBefore: null,
     requirements: null,
   });
   assert.equal(actions[1].action, 'none');
@@ -902,6 +903,41 @@ test('ownerAsk：问题可带 2–4 个可点选项，解析后保留稳定 id',
   assert.ok(longLabel.options[0].label.length <= MAX_OWNER_OPTION_LABEL);
 });
 
+test('ownerAsk：模型把整个对象编码成 JSON 字符串时也能恢复正文与选项', () => {
+  const ask = normalizeOwnerAsk(JSON.stringify({
+    text: '反腐AI需要选定数据源方向',
+    options: [
+      { label: 'A 接政府 API', detail: '真实本地数据，耗时 3-5 天' },
+      { label: 'B 用 USASpending 演示', detail: '当天可上线，美国公开数据' },
+      { label: 'C 先优化前端', detail: '不改数据层' },
+    ],
+  }));
+  assert.ok(ask, '应能解析 JSON 字符串');
+  assert.equal(ask.text, '反腐AI需要选定数据源方向');
+  assert.equal(ask.options.length, 3);
+  assert.match(ask.options[0].detail, /真实本地数据/);
+
+  // 对象外壳正常、text 里塞了整个 JSON：同样应还原选项，而不是把 JSON 当正文给主人看。
+  const nested = normalizeOwnerAsk({
+    at: '2026-12-02T20:36:39.148Z',
+    text: JSON.stringify({
+      text: '反腐AI需要选定数据源方向',
+      options: [
+        { label: 'A 接政府 API', detail: '真实本地数据' },
+        { label: 'B 用 USASpending 演示', detail: '当天可上线' },
+      ],
+    }),
+  });
+  assert.equal(nested.text, '反腐AI需要选定数据源方向');
+  assert.equal(nested.options.length, 2);
+  assert.equal(nested.at, '2026-12-02T20:36:39.148Z');
+
+  // 以 { 开头但不是合法 JSON：仍按普通文本处理，不丢问题。
+  const broken = normalizeOwnerAsk('{这不是 JSON');
+  assert.equal(broken.text, '{这不是 JSON');
+  assert.equal(broken.options, null);
+});
+
 test('ownerAsk：选项可带 detail 细节，旧的纯标签选项 detail 为空', () => {
   const ask = normalizeOwnerAsk({
     text: '求职自动化卡住了，选方向',
@@ -983,4 +1019,7 @@ test('buildBrainPrompt：create_task 要求拆分跨阶段大任务并服从本�
   assert.match(prompt.system, /拆成 2–3 个 create_task/);
   assert.match(prompt.system, /本机 CLI 有硬性执行上限/);
   assert.match(prompt.system, /15 分钟内/);
+  // 未来执行时间与投递查重：防止「请在 09:30 执行」被立即派发、防止重复投递同一岗位。
+  assert.match(prompt.system, /notBefore/);
+  assert.match(prompt.system, /投递查重|You applied on/);
 });

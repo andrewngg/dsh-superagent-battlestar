@@ -22,8 +22,10 @@ const {
   normalizeSchedule,
   computeNextCheckAt,
   computeSkipNextCheckAt,
+  describeSchedule,
   normalizePausedUntil,
   normalizeGuidanceEntry,
+  normalizeGoalStages,
   normalizeGoalRequest,
   restoreGoal,
   goalToJson,
@@ -91,6 +93,64 @@ test('目标计划纯函数：daily/interval 归一化与下一次时间计算',
   assert.match(instruction, /长期目标跟进/);
   assert.match(instruction, /找一份远程工作/);
   assert.match(instruction, /下一步建议/);
+});
+
+test('目标计划纯函数：monthly 月计划归一化、下一次时间与文案', () => {
+  assert.deepEqual(normalizeSchedule({ type: 'monthly' }), { type: 'monthly', day: 1, time: '09:00' });
+  assert.deepEqual(normalizeSchedule({ type: 'monthly', day: 31, time: '7:05' }), {
+    type: 'monthly',
+    day: 31,
+    time: '07:05',
+  });
+  assert.deepEqual(normalizeSchedule({ type: 'monthly', day: 0 }), { type: 'monthly', day: 1, time: '09:00' });
+  assert.deepEqual(normalizeSchedule({ type: 'monthly', day: 99 }), { type: 'monthly', day: 31, time: '09:00' });
+  // 编辑时未给的字段回退到旧计划
+  assert.deepEqual(
+    normalizeSchedule({ day: 15 }, { type: 'monthly', day: 1, time: '08:00' }),
+    { type: 'monthly', day: 15, time: '08:00' },
+  );
+
+  // 2026-01-05 12:00 本地：下一次 1 号 09:00 → 2026-02-01 09:00
+  const noon = new Date(2026, 0, 5, 12, 0, 0, 0);
+  let next = new Date(computeNextCheckAt({ type: 'monthly', day: 1, time: '09:00' }, noon.getTime()));
+  assert.equal(next.getFullYear(), 2026);
+  assert.equal(next.getMonth(), 1);
+  assert.equal(next.getDate(), 1);
+  assert.equal(next.getHours(), 9);
+
+  // 同月 20 号还没到：2026-01-20 09:00
+  next = new Date(computeNextCheckAt({ type: 'monthly', day: 20, time: '09:00' }, noon.getTime()));
+  assert.equal(next.getMonth(), 0);
+  assert.equal(next.getDate(), 20);
+  assert.equal(next.getHours(), 9);
+
+  // 31 号在 2 月按月末（2026-02-28）
+  next = new Date(computeNextCheckAt(
+    { type: 'monthly', day: 31, time: '09:00' },
+    new Date(2026, 1, 1, 0, 0, 0, 0).getTime(),
+  ));
+  assert.equal(next.getMonth(), 1);
+  assert.equal(next.getDate(), 28);
+
+  // 跳过下一次：从 2026-02-01 09:00 推进到 2026-03-01 09:00
+  const skip = new Date(computeSkipNextCheckAt(
+    { type: 'monthly', day: 1, time: '09:00' },
+    new Date(2026, 1, 1, 9, 0, 0, 0).toISOString(),
+    noon.getTime(),
+  ));
+  assert.equal(skip.getMonth(), 2);
+  assert.equal(skip.getDate(), 1);
+
+  assert.equal(describeSchedule({ type: 'monthly', day: 1, time: '09:00' }), '每月 1 日 09:00');
+  assert.equal(describeSchedule({ type: 'interval', minutes: 120 }), '每 120 分钟');
+  assert.equal(describeSchedule({ type: 'daily', time: '07:05' }), '每天 07:05');
+  const instruction = buildGoalCheckInstruction({
+    title: '反腐AI',
+    description: '每月采集一次',
+    schedule: { type: 'monthly', day: 1, time: '09:00' },
+    checks: [],
+  });
+  assert.match(instruction, /计划：每月 1 日 09:00/);
 });
 
 test('长期目标 API：创建/列表/暂停恢复/编辑/删除/鉴权', async (t) => {
@@ -176,6 +236,32 @@ test('长期目标 API：创建/列表/暂停恢复/编辑/删除/鉴权', async
   assert.deepEqual(afterDelete.json.goals, []);
 });
 
+test('长期目标 API：monthly 计划创建与编辑后重新排期', async (t) => {
+  const env = await startTestHub(t);
+  const goal = await createGoal(env, {
+    title: '反腐AI月报',
+    schedule: { type: 'monthly', day: 1, time: '09:00' },
+  });
+  assert.equal(goal.schedule.type, 'monthly');
+  assert.equal(goal.schedule.day, 1);
+  assert.equal(goal.schedule.time, '09:00');
+  const firstNext = new Date(goal.nextCheckAt);
+  assert.equal(firstNext.getDate(), 1);
+  assert.equal(firstNext.getHours(), 9);
+
+  const patched = await request(env.base, 'PATCH', `/api/goals/${goal.id}`, {
+    headers: adminHeaders(env),
+    body: { schedule: { type: 'monthly', day: 15, time: '08:30' } },
+  });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.json.goal.schedule.day, 15);
+  assert.equal(patched.json.goal.schedule.time, '08:30');
+  const next = new Date(patched.json.goal.nextCheckAt);
+  assert.equal(next.getDate(), 15);
+  assert.equal(next.getHours(), 8);
+  assert.equal(next.getMinutes(), 30);
+});
+
 test('目标立即跟进：创建关联任务，完成结果回写建议与检查历史', async (t) => {
   const env = await startTestHub(t);
   const device = await registerDevice(env, makeManifest({ name: '目标检查设备' }));
@@ -243,9 +329,9 @@ test('目标立即跟进：创建关联任务，完成结果回写建议与检�
   assert.match(afterFailure.lastSummary, /设备执行失败/);
 });
 
-test('目标调度器：到点只创建待确认提案，批准后才创建跟进任务', async (t) => {
+test('目标调度器：到点自主创建跟进任务，不再生成待确认提案', async (t) => {
   const env = await startTestHub(t);
-  const device = await registerDevice(env, makeManifest({ name: '调度设备' }));
+  await registerDevice(env, makeManifest({ name: '调度设备' }));
   const goal = await createGoal(env, {
     title: '每天复盘学习进度',
     description: '检查今天的学习任务是否完成',
@@ -257,31 +343,32 @@ test('目标调度器：到点只创建待确认提案，批准后才创建跟�
   const triggered = env.hub.runDueGoalChecks();
   assert.deepEqual(triggered, [goal.id]);
   let latest = await getGoal(env, goal.id);
-  assert.equal(latest.runningTaskId, null, '未批准前不应创建跟进任务');
-  assert.ok(latest.pendingApproval, '到点后应生成待确认提案');
-  assert.equal(latest.pendingApproval.source, 'schedule');
-  assert.match(latest.pendingApproval.instruction, /每天复盘学习进度/);
+  assert.equal(latest.pendingApproval, null, '不再生成待确认提案');
+  assert.ok(latest.runningTaskId, '到点应直接创建跟进任务');
+  const autoTask = env.hub.tasks.get(latest.runningTaskId);
+  assert.ok(autoTask, '跟进任务应存在');
+  assert.equal(autoTask.goalId, goal.id);
+  assert.equal(autoTask.context.goalCheck, true);
+  assert.equal(autoTask.context.trigger, 'schedule');
+  assert.match(autoTask.instruction, /每天复盘学习进度/);
 
-  // 已有待确认提案：再次扫描不重复生成
-  stored.nextCheckAt = new Date(Date.now() - 1000).toISOString();
-  assert.deepEqual(env.hub.runDueGoalChecks(), []);
-
-  // 批准：创建跟进任务并清空提案
-  const approve = await request(env.base, 'POST', `/api/goals/${goal.id}/approve`, {
+  // 收件箱不再出现目标待确认项
+  const pending = await request(env.base, 'GET', '/api/approvals', {
     headers: adminHeaders(env),
-    body: {},
   });
-  assert.equal(approve.status, 200, approve.text);
-  assert.equal(approve.json.goal.pendingApproval, null);
-  assert.equal(approve.json.task.goalId, goal.id);
-  assert.equal(approve.json.task.context.goalCheck, true);
-  latest = await getGoal(env, goal.id);
-  assert.ok(latest.runningTaskId, '批准后应创建跟进任务');
-  assert.equal(latest.runningTaskId, approve.json.task.id);
+  assert.equal(pending.status, 200);
+  assert.equal(pending.json.approvals.length, 0, '目标改为自主运行后不应有待确认提案');
 
   // 跟进任务执行中：再次扫描不重复创建
   stored.nextCheckAt = new Date(Date.now() - 1000).toISOString();
   assert.deepEqual(env.hub.runDueGoalChecks(), []);
+
+  // 旧批准接口没有待确认提案时返回 409（兼容行为）
+  const approve = await request(env.base, 'POST', `/api/goals/${goal.id}/approve`, {
+    headers: adminHeaders(env),
+    body: {},
+  });
+  assert.equal(approve.status, 409);
 
   // 未到点的目标不会被触发
   const future = await createGoal(env, {
@@ -292,7 +379,25 @@ test('目标调度器：到点只创建待确认提案，批准后才创建跟�
   assert.equal((await getGoal(env, future.id)).runningTaskId, null);
 });
 
-test('目标跟进待确认：列表、否决后暂停、重复批准报冲突', async (t) => {
+test('目标调度器：残留的旧待确认提案会在到点时清掉并自主运行', async (t) => {
+  const env = await startTestHub(t);
+  await registerDevice(env, makeManifest({ name: '旧提案设备' }));
+  const goal = await createGoal(env, {
+    title: '清理旧提案后自主运行',
+    schedule: { type: 'interval', minutes: 60 },
+  });
+  const stored = env.hub.goals.get(goal.id);
+  env.hub.requestGoalApproval(stored, { source: 'schedule' });
+  assert.ok(stored.pendingApproval, '先种一个旧版待确认提案');
+  stored.nextCheckAt = new Date(Date.now() - 1000).toISOString();
+
+  const triggered = env.hub.runDueGoalChecks();
+  assert.deepEqual(triggered, [goal.id]);
+  assert.equal(stored.pendingApproval, null, '到点时清掉旧提案');
+  assert.ok(stored.runningTaskId, '直接创建跟进任务');
+});
+
+test('目标跟进待确认（兼容旧数据）：列表、否决后暂停、重复批准报冲突', async (t) => {
   const env = await startTestHub(t);
   await registerDevice(env, makeManifest({ name: '否决设备' }));
   const goal = await createGoal(env, {
@@ -300,9 +405,9 @@ test('目标跟进待确认：列表、否决后暂停、重复批准报冲突',
     description: '检查今天写了多少字',
     schedule: { type: 'interval', minutes: 60 },
   });
+  // 兼容旧数据：手动种一个待确认提案，验证旧的批准/否决接口仍可用。
   const stored = env.hub.goals.get(goal.id);
-  stored.nextCheckAt = new Date(Date.now() - 1000).toISOString();
-  env.hub.runDueGoalChecks();
+  env.hub.requestGoalApproval(stored, { source: 'schedule' });
 
   const pending = await request(env.base, 'GET', '/api/approvals', {
     headers: adminHeaders(env),
@@ -672,13 +777,12 @@ test('目标暂停止 API：暂停到指定时间自动恢复、跳过下一次�
   assert.equal(skip.json.goal.status, 'active');
   assert.ok(Date.parse(skip.json.goal.nextCheckAt) > before);
 
-  // 到点生成待确认提案后，跳过会同时取消提案
+  // 兼容旧数据：残留的待确认提案在跳过时会一并取消
   const pendingGoal = await createGoal(env, {
     title: '待确认跳过',
     schedule: { type: 'interval', minutes: 60 },
   });
-  env.hub.goals.get(pendingGoal.id).nextCheckAt = new Date(Date.now() - 1000).toISOString();
-  assert.deepEqual(env.hub.runDueGoalChecks(), [pendingGoal.id]);
+  env.hub.requestGoalApproval(env.hub.goals.get(pendingGoal.id), { source: 'schedule' });
   assert.ok((await getGoal(env, pendingGoal.id)).pendingApproval);
   const skippedPending = await request(env.base, 'POST', `/api/goals/${pendingGoal.id}/skip`, {
     headers: adminHeaders(env),
@@ -806,13 +910,12 @@ test('目标指导指令 API：追加即生效、空文本报错、恢复自动�
   assert.match(check.json.task.instruction, /优先推进 A 项目/);
   assert.match(check.json.task.instruction, /用户指导/);
 
-  // 待确认提案：追加指导后会刷新提案指令
+  // 兼容旧数据：残留待确认提案的指令会在追加指导后刷新
   const pendingGoal = await createGoal(env, {
     title: '提案刷新指导',
     schedule: { type: 'interval', minutes: 60 },
   });
-  env.hub.goals.get(pendingGoal.id).nextCheckAt = new Date(Date.now() - 1000).toISOString();
-  env.hub.runDueGoalChecks();
+  env.hub.requestGoalApproval(env.hub.goals.get(pendingGoal.id), { source: 'schedule' });
   const pendingBefore = await getGoal(env, pendingGoal.id);
   assert.ok(pendingBefore.pendingApproval);
   const addedPending = await request(env.base, 'POST', `/api/goals/${pendingGoal.id}/guidance`, {
@@ -938,10 +1041,78 @@ test('长期目标固定工作机：校验、跟进任务与关联任务硬性�
     deviceId: mika.deviceId,
   }, 'Mika手机');
   assert.match(instruction, /固定工作机（硬性规矩）：Mika手机/);
+  // 求职/申请类跟进的输出要求里必须包含「投递查重」，避免重复投递同一岗位。
+  assert.match(instruction, /投递查重/);
+  assert.match(instruction, /You applied on/);
   const normalized = normalizeGoalRequest({ title: 'x', deviceId: '  ' });
   assert.equal(normalized.ok, true);
   assert.equal(normalized.value.deviceId, null);
   // 持久化恢复时不能丢掉固定工作机
   assert.equal(restoreGoal({ id: 'goal_restore', status: 'active', deviceId: mika.deviceId }).deviceId, mika.deviceId);
   assert.equal(restoreGoal({ id: 'goal_restore2', status: 'active' }).deviceId, null);
+});
+
+test('目标进度：拆分步骤进度条、勾选更新与回退来源', async (t) => {
+  const env = await startTestHub(t);
+
+  // 纯函数：换行文本 / 数组两种输入，空行跳过，超过 12 步截断，非法类型返回 null
+  assert.deepEqual(normalizeGoalStages('调研\n\n设计\n开发'), [
+    { id: 'stage-1', title: '调研', done: false },
+    { id: 'stage-2', title: '设计', done: false },
+    { id: 'stage-3', title: '开发', done: false },
+  ]);
+  assert.deepEqual(normalizeGoalStages([{ title: 'A', done: true }, { title: '   ' }, 'B']), [
+    { id: 'stage-1', title: 'A', done: true },
+    { id: 'stage-2', title: 'B', done: false },
+  ]);
+  assert.equal(normalizeGoalStages({ title: 'x' }), null);
+  assert.equal(normalizeGoalStages(Array.from({ length: 20 }, (_, index) => `S${index}`)).length, 12);
+
+  const goal = await createGoal(env, {
+    title: '上线新版本',
+    schedule: { type: 'daily', time: '09:00' },
+    stages: '调研需求\n设计方案\n开发实现\n测试上线',
+  });
+  assert.equal(goal.stages.length, 4);
+  assert.equal(goal.stages[0].title, '调研需求');
+  assert.deepEqual(goal.progress, { mode: 'stages', done: 0, total: 4, percent: 0, checks: 0 });
+
+  // 勾选前两步：进度条 50%，GET 详情也带 progress
+  const patched = await request(env.base, 'PATCH', `/api/goals/${goal.id}`, {
+    headers: adminHeaders(env),
+    body: {
+      stages: goal.stages.map((stage, index) => ({ ...stage, done: index < 2 })),
+    },
+  });
+  assert.equal(patched.status, 200, patched.text);
+  assert.deepEqual(patched.json.goal.progress, { mode: 'stages', done: 2, total: 4, percent: 50, checks: 0 });
+  assert.equal(patched.json.goal.stages[1].done, true);
+
+  const detail = await getGoal(env, goal.id);
+  assert.deepEqual(detail.progress, patched.json.goal.progress);
+
+  // 非法 stages 报 400
+  const invalidStages = await request(env.base, 'PATCH', `/api/goals/${goal.id}`, {
+    headers: adminHeaders(env),
+    body: { stages: { title: 'x' } },
+  });
+  assert.equal(invalidStages.status, 400);
+
+  // 没填步骤的主目标：进度回退到子目标达成数
+  const parent = await createGoal(env, { title: '副业上线', schedule: { type: 'daily', time: '09:00' } });
+  assert.deepEqual(parent.stages, []);
+  assert.deepEqual(parent.progress, { mode: 'none', done: 0, total: 0, percent: 0, checks: 0 });
+  const child = await createGoal(env, {
+    title: '注册公司',
+    schedule: { type: 'daily', time: '09:00' },
+    parentId: parent.id,
+  });
+  const parentAfterChild = await getGoal(env, parent.id);
+  assert.deepEqual(parentAfterChild.progress, { mode: 'subgoals', done: 0, total: 1, percent: 0, checks: 0 });
+  await request(env.base, 'PATCH', `/api/goals/${child.id}`, {
+    headers: adminHeaders(env),
+    body: { status: 'completed' },
+  });
+  const parentAfterDone = await getGoal(env, parent.id);
+  assert.deepEqual(parentAfterDone.progress, { mode: 'subgoals', done: 1, total: 1, percent: 100, checks: 0 });
 });

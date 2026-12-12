@@ -146,18 +146,18 @@ Body: `{ ok:true|false, output?:{ text?, markdown?, artifacts?:[{name,url?,path?
   - 生命周期：`active | paused | stopped | completed`；创建默认 `active`，并按计划计算 `nextCheckAt`。
 - `GET /api/goals/:id` → `{ goal }`
 - `PATCH|PUT /api/goals/:id` body `{ title?, nickname?, description?, schedule?, status?, pausedUntil?, deviceId? }` → `{ goal }`；`nickname` 传空字符串可清除昵称；`deviceId` 传设备 id 可设置固定工作机（不存在返回 400），传 `null`/空串清除、恢复自动路由；恢复为 `active` 时从当前时间重新排期，不补跑错过的检查。`pausedUntil` 仅在 `status='paused'` 时有意义：ISO 时间字符串表示到点自动恢复，`null` 表示一直暂停、等你手动恢复（最长 366 天）；暂停中的目标可只传 `pausedUntil` 修改恢复时间，其它状态传该字段返回 400。
-- `POST /api/goals/:id/skip` → `{ goal, hubTime }`：跳过下一次自动跟进（保持 `active`），把 `nextCheckAt` 推进一个计划周期（每天计划顺延到下一次同时刻，间隔计划顺延一个间隔），并清空该目标待确认的 `pendingApproval`；非 `active` 目标返回 409。
-- `POST /api/goals/:id/guidance` body `{ text }` → `{ goal, hubTime }`：给目标追加一条「新的指导指令」（trim 后 1–2000 字，最多保留最近 20 条）；之后每次自动跟进任务都会按时间顺序带上最近 6 条（越靠后越新、优先遵守），已有待确认提案时同步刷新其指令；空文本或超长返回 400。
+- `POST /api/goals/:id/skip` → `{ goal, hubTime }`：跳过下一次自动跟进（保持 `active`），把 `nextCheckAt` 推进一个计划周期（每天计划顺延到下一次同时刻，间隔计划顺延一个间隔），并清空旧版遗留的 `pendingApproval`；非 `active` 目标返回 409。
+- `POST /api/goals/:id/guidance` body `{ text }` → `{ goal, hubTime }`：给目标追加一条「新的指导指令」（trim 后 1–2000 字，最多保留最近 20 条）；之后每次自动跟进任务都会按时间顺序带上最近 6 条（越靠后越新、优先遵守），若还有旧版待确认提案会同步刷新其指令；空文本或超长返回 400。
 - `POST /api/goals/:id/check` → `{ goal, task, hubTime }`：立即创建一次跟进任务（`task.goalId` 指向目标），视为用户已同意执行；该目标已有执行中的跟进任务时返回 409。目标设置了 `deviceId` 时，跟进任务的指令会写明「固定工作机（硬性规矩）」、`requirements.deviceId` 锁定该设备。
 - `POST /api/goals/:id/link` body `{ taskId }` → `{ goal, task, hubTime }`：把已有任务关联到目标（`task.goalId` 指向目标、加入 `goal.taskIds`）。任务已结束时同步写入 `goal.lastCheckAt/lastCheckStatus/lastTaskId/lastSummary` 并追加一条 `checks`（同一任务不会重复追加），下一次跟进任务会带着这段结论继续；关联执行中的任务则登记为 `goal.runningTaskId`。
-- `POST /api/goals/:id/approve` → `{ goal, task, hubTime }`：同意该目标的待确认跟进，立即创建跟进任务并清空 `pendingApproval`；没有待确认提案时返回 409。
-- `POST /api/goals/:id/reject` → `{ goal, hubTime }`：否决待确认跟进，清空 `pendingApproval`、把目标置为 `paused` 并清空 `nextCheckAt`（等用户下一步指令）；没有待确认提案时返回 409。
-- `GET /api/approvals` → `{ approvals:[{ goalId, goalTitle, createdAt, approval }], hubTime }`：所有等待用户确认的跟进提案（按创建时间升序）。
+- `POST /api/goals/:id/approve` → `{ goal, task, hubTime }`：兼容旧版数据——同意该目标遗留的待确认跟进，创建跟进任务并清空 `pendingApproval`；没有待确认提案时返回 409。目标调度器已改为到点自主运行，正常情况下不会再产生待确认提案。
+- `POST /api/goals/:id/reject` → `{ goal, hubTime }`：兼容旧版数据——否决遗留的待确认跟进，清空 `pendingApproval`、把目标置为 `paused` 并清空 `nextCheckAt`；没有待确认提案时返回 409。
+- `GET /api/approvals` → `{ approvals:[{ goalId, goalTitle, createdAt, approval }], hubTime }`：兼容旧版数据——列出遗留的待确认跟进提案（通常为空）。
 - `GET /api/nightly-review` → `{ review, hubTime }`：每晚总结的状态与内容（`enabled/time/date/taskId/status/startedAt/finishedAt/summary/error/task`）。
 - `POST /api/nightly-review/run` → `{ task, review, hubTime }`：立即创建一次每日总结任务（强制触发，忽略开关与到点判断）；已有总结任务执行中时返回 `{ task:null, review }`。
 - `DELETE /api/goals/:id` → `{ ok:true }`（已创建的历史任务保留）。
-  - Hub 每 `goalTickMs`（默认 30s）扫描到点的 active 目标，先生成一条 `pendingApproval` 提案（不会直接执行）；只有用户批准（`approve`）或手动 `check` 后才创建跟进任务。既有提案未处理时不会重复生成。
-  - 目标执行前必须获得用户同意；用户否决后目标暂停（`paused`），不再排期，等用户恢复或给出下一步指令。
+  - Hub 每 `goalTickMs`（默认 30s）扫描到点的 active 目标，直接创建跟进任务并自主执行（不再生成待确认提案）；同一目标已有跟进任务在跑时跳过。
+  - 只有决策性事项（大脑提问、任务等待回答、需要授权的自主动作）才进入收件箱等主人决定；目标到点本身不再通知、不再等待批准。
   - 「暂停止」：`skip` 只跳过下一次自动跟进、保持 `active`；`pausedUntil` 表示暂停到指定时间，Hub 调度器每 tick 检查到点自动恢复为 `active` 并重排 `nextCheckAt`（暂停期间手动 `check` 仍可用，但不会自动派发）；不带 `pausedUntil` 的 `paused` 一直等你手动恢复。
 - 「恢复自动跟进」：`paused` 与 `stopped` 的目标都可以通过 `PATCH /api/goals/:id` body `{ status: "active" }` 恢复——清空 `stoppedAt`/`pausedUntil`、从当前时间重新排 `nextCheckAt`、清空待确认提案；`completed` 目标的「重新激活」走同一分支。
   - 跟进任务是普通任务（`goalId` 关联），优先级手动 7 / 定时 4，`timeoutSec=600`、`maxAttempts=2`，消耗一条设备并发槽位。
@@ -185,7 +185,8 @@ Body: `{ ok:true|false, output?:{ text?, markdown?, artifacts?:[{name,url?,path?
   - `nickname`: 用户在 Hub 侧给设备起的用途昵称（≤40 字，保存在 Hub 的 state.json）；传空字符串可清除。设备重报 manifest 只更新 `name`，不会覆盖 `nickname`。控制台与任务展示优先用昵称，没有昵称时回退到 `name`。
   - `services`: 网页服务清单（最多 12 项），用于在设备详情里一键打开对应前端；整体替换、不是增量合并。每项 `{ name: 1-40 字, port: 1-65535 整数, scheme: 'http'|'https'（缺省 http）, path?: 以 / 开头（≤200 字，缺省空） }`。任何非法项返回 400，且不会破坏已保存的清单；传 `[]` 清空。清单随 `state.json` 持久化，Hub 重启后仍在。
 - `DELETE /api/devices/:id` → `{ ok:true }`
-- `POST /api/tasks` body `{ instruction, requirements?, priority?, timeoutSec?, maxAttempts? }` → `{ task }`
+- `POST /api/tasks` body `{ instruction, requirements?, priority?, timeoutSec?, maxAttempts?, notBefore? }` → `{ task }`
+  - `notBefore`: 可选，未来执行时间（ISO 8601 或 `YYYY-MM-DD HH:mm`，本地时区，60 秒–30 天内）；给定时任务先排队、到点才派发（`task.notBefore` 为 ISO，到点自动清空并写 `scheduled-due` 事件）。若指令里出现「请在 2026-12-03 09:30 执行 / 明天 09:30 …」这类明确未来时间，Hub 也会自动识别并设置 `notBefore`，避免凌晨立即派发给手机（规则见 `hub/lib/task-schedule.js`）。
   - `requirements`: `{ model?, skills?:[], profile?, gateway?, project?, tags?:[], deviceId? }`，全部可选；`deviceId` 显式指定设备（仍须在线）；`project` 为 Hermes 项目归属（项目名或绝对路径，原样下发设备，由 `cli` 执行器解析并登记到 `$HERMES_HOME/projects.db`）。
   - **指令点名设备优先**：若 `instruction` 里直接点名了某台设备（昵称/名称/名称片段/tags/id，如「用 mika 工作机」「交给手机跑」，且处于路由语境、非否定句），Hub 会把它的 `deviceId` 当作硬指定并写入一条 `routing` 事件，覆盖 body 里的 `requirements.deviceId`（规则见 `docs/ARCHITECTURE.md` 3.3.0）。`POST /api/tasks/:id/follow-up` 命中点名时不再继承源任务的 `deviceId`/`model`/`skills`/`tags` 硬约束，只带本步骤显式 requirements 与项目上下文；未命中时维持原有继承行为。
   - `priority`: 0-9，默认 5；`timeoutSec`: 30-3600，默认 300；`maxAttempts`: 1-3，默认 2。

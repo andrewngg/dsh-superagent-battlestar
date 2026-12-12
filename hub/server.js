@@ -22,6 +22,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 const { createHub, startHub, Hub } = require('./lib/hub');
+const { acquireHubLock, releaseHubLock } = require('./lib/hub-lock');
 const { loadEnvFiles } = require('./lib/env-file');
 const { startScreenshotSweeper } = require('./lib/screenshot');
 
@@ -213,6 +214,26 @@ async function main() {
   const webDir = options.webDir || path.join(__dirname, 'web');
 
   const isSelfRestart = process.env.BUTLER_RESTART === '1';
+
+  // 数据目录单实例锁：禁止两个 Hub 同时写同一个 state.json（状态互覆会让任务看起来“卡住”）。
+  // 自重启允许接管锁：旧进程正在退出，新进程需要无缝接替。
+  const lockDataDir = dataDir;
+  try {
+    acquireHubLock(
+      lockDataDir,
+      { port, host, version, cwd: process.cwd(), restart: isSelfRestart },
+      { force: isSelfRestart }
+    );
+  } catch (err) {
+    if (err && err.code === 'HUB_LOCK_HELD') {
+      console.error(`[hub] ${err.message}`);
+      process.exitCode = 1;
+      return;
+    }
+    throw err;
+  }
+  process.on('exit', () => releaseHubLock(lockDataDir));
+
   const envInt = (name) => {
     if (process.env[name] === undefined || process.env[name] === '') return undefined;
     const value = Number(process.env[name]);
@@ -277,9 +298,11 @@ async function main() {
     try {
       await hub.close();
       console.log('[hub] 已停止。');
+      releaseHubLock(lockDataDir);
       process.exit(0);
     } catch (err) {
       console.error('[hub] 关闭时出错：', err);
+      releaseHubLock(lockDataDir);
       process.exit(1);
     }
   };

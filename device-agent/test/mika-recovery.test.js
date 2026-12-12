@@ -43,6 +43,12 @@ function dumpsys(state) {
   ].join('\n');
 }
 
+function wifiStatusText(state) {
+  if (state.wifiEnabled === '0') return 'Wifi is disabled';
+  if (state.wifiConnected === false) return 'Wifi is enabled\nWifi is not connected';
+  return 'Wifi is enabled\nWifi is connected to "Home"';
+}
+
 function probeText(state) {
   return [
     '__enabled__',
@@ -51,6 +57,12 @@ function probeText(state) {
     state.list ? state.list : 'null',
     '__wifi__',
     state.adbWifi,
+    '__wifion__',
+    state.wifiEnabled,
+    '__airplane__',
+    state.airplaneMode,
+    '__wifistatus__',
+    wifiStatusText(state),
     '__boot__',
     String(state.boot),
     '__app__',
@@ -103,6 +115,10 @@ function fakePhone(initial = {}) {
     crashed: false,
     bound: true,
     adbWifi: '0',
+    wifiEnabled: '1',
+    wifiConnected: true,
+    airplaneMode: '0',
+    awake: true,
     boot: 175,
     appPid: 18269,
     helperPid: 5298,
@@ -170,8 +186,18 @@ function fakePhone(initial = {}) {
     const command = String(args[args.length - 1] || '');
     commands.push(command);
 
-    if (command.includes('__enabled__')) {
+    if (command.includes('__enabled__') || command.includes('__wifion__')) {
       return { code: 0, stdout: probeText(state), stderr: '' };
+    }
+    if (/^svc wifi enable$/.test(command)) {
+      state.wifiEnabled = '1';
+      state.wifiConnected = true;
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (/^svc wifi disable$/.test(command)) {
+      state.wifiEnabled = '0';
+      state.wifiConnected = false;
+      return { code: 0, stdout: '', stderr: '' };
     }
     if (/^input keyevent|^wm dismiss-keyguard/.test(command)) {
       state.awake = true;
@@ -385,6 +411,48 @@ test('ensure：adb 没有写设置权限但系统有 → 直接写设置，不�
   assert.ok(names.includes('a11y-remove'), `崩溃的服务应该先摘掉：${names.join(',')}`);
   assert.ok(names.includes('a11y-list'));
   assert.ok(!names.includes('ui-open-page'), '能直接写设置就不必走界面');
+});
+
+test('ensureWifi：Wi-Fi 关闭时用 svc wifi 打开并重连', async () => {
+  const phone = fakePhone({ wifiEnabled: '0', wifiConnected: false });
+  const heal = buildRecovery(phone);
+  const steps = [];
+  const result = await heal.ensureWifi({ onStep: (step) => steps.push(step) });
+  assert.equal(result.ok, true, `期望修好，实际 reason=${result.reason}`);
+  assert.equal(result.repaired, true);
+  assert.equal(phone.state.wifiEnabled, '1');
+  assert.ok(phone.commands.some((cmd) => /svc wifi enable/.test(cmd)), '应该调用 svc wifi enable');
+  assert.ok(steps.some((step) => /Wi-Fi 已重新连接/.test(step.detail)), `步骤里应有重连成功提示：${steps.map((s) => s.detail).join(' | ')}`);
+});
+
+test('ensureWifi：Wi-Fi 已连接时不动作', async () => {
+  const phone = fakePhone();
+  const heal = buildRecovery(phone);
+  const result = await heal.ensureWifi();
+  assert.equal(result.ok, true);
+  assert.equal(result.repaired, false);
+  assert.ok(!phone.commands.some((cmd) => /^svc wifi (enable|disable)$/.test(cmd)), '不应改动已连接的 Wi-Fi');
+});
+
+test('readState：解析手机 Wi-Fi 开关与连接状态', async () => {
+  const phone = fakePhone({ wifiEnabled: '0', wifiConnected: false });
+  const heal = buildRecovery(phone);
+  const state = await heal.readState();
+  assert.equal(state.wifiEnabled, false);
+  assert.equal(state.wifiConnected, false);
+  const good = await buildRecovery(fakePhone()).readState();
+  assert.equal(good.wifiConnected, true);
+});
+
+test('ensure：无障碍正常但 Wi-Fi 断开时，自愈会顺带修复 Wi-Fi', async () => {
+  const phone = fakePhone({ wifiEnabled: '0', wifiConnected: false });
+  const heal = buildRecovery(phone);
+  const names = [];
+  const result = await heal.ensure({ onStep: (step) => names.push(step.name) });
+  assert.equal(result.ok, true);
+  assert.equal(phone.state.wifiEnabled, '1');
+  assert.ok(result.wifi && result.wifi.ok, 'ensure 结果应带 WiFi 修复记录');
+  assert.ok(names.includes('wifi'), `步骤里应有 wifi：${names.join(',')}`);
 });
 
 test('ensure：adb 不可用时报清楚原因，不假装修好', async () => {

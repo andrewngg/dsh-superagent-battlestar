@@ -30,6 +30,11 @@ const { ensureProject } = require('./lib/hermes-projects');
 
 const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
 const CODE_RE = /(写代码|代码|脚本|实现|重构|修复|函数|类|接口|测试|编译|部署|html|css|javascript|typescript|python|node|api|\bbug\b|\bcode\b|\bfix\b|\bscript\b|\bbuild\b|\brefactor\b|\btest\b)/i;
+/**
+ * 浏览器/扫码类任务优先 Hermes：`browser_exec` 是 Hermes 的工具，OpenCode 没有；
+ * 而且这类指令常带 `node scripts/...`、`脚本` 等代码词，会被 CODE_RE 误判成代码任务。
+ */
+const BROWSER_TASK_RE = /browser_exec|browser-harness|web\.whatsapp|https?:\/\/[^\s]*whatsapp|打开网页|打开浏览器|浏览器打开|扫码登录|二维码/i;
 const SHELL_PREFIX_RE = /^\s*(?:!|\/run\s+|\$ )/i;
 
 const DEFAULTS = {
@@ -170,6 +175,7 @@ function chooseBackend({ mode = 'auto', profile = '', instruction = '', allowShe
     if (!allowShell) throw new Error('指令以 shell 前缀开头，但 shell 模式未启用');
     return 'shell';
   }
+  if (BROWSER_TASK_RE.test(instruction)) return 'hermes';
   if (CODE_RE.test(instruction)) return 'opencode';
   return 'hermes';
 }
@@ -428,17 +434,45 @@ function composePrompt(prefix, instruction) {
 
 /** 运行约束标记：存在即不重复追加。 */
 const RUNTIME_GUARD_MARK = '【运行约束】';
-const RUNTIME_GUARD_TEXT = '这是无人值守的一次性任务：不要启动常驻服务或后台服务器（如 python xxx.py、flask run、npm run dev）；验证网页用静态文件检查或一次性命令。确需后台进程时必须真正分离（例如 Start-Process 且立即返回），保证当前命令几秒内结束并交出输出，否则整条命令会一直挂着直到任务超时。';
+/** ADB 授权守则标记：任务里出现 adb 命令时追加，存在即不重复追加。 */
+const ADB_GUARD_MARK = '【ADB 授权守则】';
+const ADB_GUARD_TEXT =
+  'ADB 守则：动手前先跑一次 adb devices 确认手机状态是 device（不是 unauthorized / offline / 空列表）。'
+  + '如果显示 unauthorized 或没有设备，立刻停止并在结果里写明「手机未授权 USB 调试：请在手机上点『允许』后重新发任务」，'
+  + '不要反复重试 adb install / adb shell（会把任务卡到超时）；需要指定手机时用 adb -s <序列号> 前缀。';
+/** 登录/扫码守则标记：任务涉及网页登录、扫码、验证码时追加。 */
+const LOGIN_GUARD_MARK = '【登录/扫码守则】';
+const LOGIN_GUARD_TEXT =
+  '登录/扫码守则：目标网页需要登录、扫码或输入验证码（例如 WhatsApp Web 的二维码）时，先确认浏览器窗口是否可见。'
+  + '可见（有头窗口）时：把窗口留在前台，提示主人扫码，每 20–30 秒用 page_info/截图确认一次登录状态，最多等 15 分钟；'
+  + '登录成功后继续当前任务，不要重复打开新窗口或重新加载页面。'
+  + '不可见（无头浏览器，看不到窗口）时：不要反复重试、也不要假装能替主人扫码；把需要登录的网址和一句说明写进结果并结束该步，'
+  + '提示主人到控制台「设备详情 → 在设备上打开可见浏览器」打开该网址扫码，或请主人先启用 Hermes 的有头浏览器（browser.headed）再继续。'
+  + '两种情况都不要用 try/except 循环重开页面硬等；确认登录成功前不要做任何写操作。';
+/** 指令里出现这些词就认为涉及网页登录/扫码，需要追加登录守则。 */
+const LOGIN_GUARD_RE = /登录|登陆|扫码|二维码|验证码|whatsapp|oauth|sign[- ]?in|log[- ]?in/i;
+const RUNTIME_GUARD_TEXT = '这是无人值守的一次性任务：不要启动常驻服务或后台服务器（如 python xxx.py、flask run、npm run dev）；验证网页用静态文件检查或一次性命令。确需后台进程时必须真正分离（例如 Start-Process 且立即返回），保证当前命令几秒内结束并交出输出，否则整条命令会一直挂着直到任务超时。临时文件守则：截图、XML dump、导出物、诊断中间产物一律写到任务指令指定的输出路径或当前工作目录（worker-workspace）下的子目录，收尾时把结论文件留在指定路径、其余临时文件删掉；除非任务明确要求，禁止把文件写到用户桌面（如 C:\Users\<用户>\Desktop）、下载目录或用户根目录，也禁止在桌面新建文件夹。';
 
 /**
  * 本机 CLI 任务的运行约束：任务是一锤子买卖，后台常驻进程会把命令管道占住。
  * 事故 task_f0dq7lou：OpenCode 用 Start-Process 起了 python 原型服务器，bash 工具
  * 不再返回，13 分钟没有任何新输出，最后撞 900s 硬上限。
+ * 指令里出现 adb 时再追加 ADB 授权守则：手机未授权 USB 调试时 adb install 会把任务
+ * 挂到超时（task_uhj6nbnr / task_35978s2o / task_t0c0cew2），要先检查再动手。
+ * 指令涉及网页登录/扫码（WhatsApp Web 等）时追加登录守则：Hermes 浏览器默认无头，
+ * 看不到二维码弹窗，必须提示主人用「在设备上打开可见浏览器」扫码（task_hpc6t4pv）。
  */
 function withRuntimeGuard(instruction) {
   const body = String(instruction || '');
   if (!body || body.includes(RUNTIME_GUARD_MARK)) return body;
-  return `${body}\n\n${RUNTIME_GUARD_MARK}${RUNTIME_GUARD_TEXT}`;
+  let guarded = `${body}\n\n${RUNTIME_GUARD_MARK}${RUNTIME_GUARD_TEXT}`;
+  if (/\badb\b/i.test(body) && !body.includes(ADB_GUARD_MARK)) {
+    guarded += `\n\n${ADB_GUARD_MARK}${ADB_GUARD_TEXT}`;
+  }
+  if (LOGIN_GUARD_RE.test(body) && !body.includes(LOGIN_GUARD_MARK)) {
+    guarded += `\n\n${LOGIN_GUARD_MARK}${LOGIN_GUARD_TEXT}`;
+  }
+  return guarded;
 }
 
 /**
@@ -745,14 +779,43 @@ async function runProcess({ exe, args, cwd, env, timeoutMs, label, onStdout = nu
 }
 
 function baseEnv(extra = {}) {
-  return {
+  const env = {
     ...process.env,
     NO_COLOR: '1',
     FORCE_COLOR: '0',
     TERM: 'dumb',
     PYTHONIOENCODING: 'utf-8',
-    ...extra,
   };
+  // CLI 子进程常拿不到 adb：Android Studio 安装的 platform-tools 不在系统 PATH 里，
+  // 任务里写 `adb install` 就会报 not recognized（task_uhj6nbnr 就是这么卡住的）。
+  // 存在就自动补进 PATH，任务指令不用写绝对路径。
+  const adbDirs = adbPathDirs(env);
+  if (adbDirs.length) {
+    const sep = process.platform === 'win32' ? ';' : ':';
+    const current = env.PATH || env.Path || '';
+    env.PATH = [...adbDirs, current].filter(Boolean).join(sep);
+  }
+  return { ...env, ...extra };
+}
+
+/** 找出本机 adb 所在的 platform-tools 目录（只返回真实存在的）。 */
+function adbPathDirs(env = process.env) {
+  const candidates = [];
+  const push = (dir) => {
+    if (dir && !candidates.includes(dir)) candidates.push(dir);
+  };
+  if (env.ADB_HOME) push(path.join(env.ADB_HOME, 'platform-tools'));
+  if (env.ANDROID_HOME) push(path.join(env.ANDROID_HOME, 'platform-tools'));
+  if (env.ANDROID_SDK_ROOT) push(path.join(env.ANDROID_SDK_ROOT, 'platform-tools'));
+  if (env.LOCALAPPDATA) push(path.join(env.LOCALAPPDATA, 'Android', 'platform-tools'));
+  const exe = process.platform === 'win32' ? 'adb.exe' : 'adb';
+  return candidates.filter((dir) => {
+    try {
+      return fs.existsSync(path.join(dir, exe));
+    } catch {
+      return false;
+    }
+  });
 }
 
 async function runHermesLegacy(ctx) {
@@ -1306,6 +1369,8 @@ module.exports = {
   providerForModel,
   composePrompt,
   withRuntimeGuard,
+  baseEnv,
+  adbPathDirs,
   sessionKeyFor,
   buildOpencodeArgs,
   extractOpencodeText,

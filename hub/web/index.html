@@ -11,7 +11,7 @@
   <title>BattleStar · 控制台</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="assets/vendor/select2.min.css">
-  <link rel="stylesheet" href="assets/style.css?v=20261130b">
+  <link rel="stylesheet" href="assets/style.css?v=20261211a">
 </head>
 <body>
   <!-- 静态图标库（仅常量路径，不承载用户数据） -->
@@ -253,6 +253,7 @@
                   </div>
                 </div>
               </div>
+              <div id="tasks-attention" class="tasks-attention" hidden></div>
               <div id="task-recovery-hint" class="recovery-hint" hidden></div>
               <div id="task-list" class="task-list" aria-live="polite"></div>
             </section>
@@ -263,10 +264,16 @@
               <div class="panel-head">
                 <div>
                   <h2>发指令</h2>
-                  <p class="panel-sub">描述任务，中枢自动挑选设备</p>
+                  <p class="panel-sub" id="composer-sub">描述任务，中枢自动挑选设备</p>
+                </div>
+                <div class="panel-head-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" id="task-form-toggle"
+                          aria-expanded="false" aria-controls="task-form" title="展开发指令表单">
+                    <span id="task-form-toggle-label">展开</span>
+                  </button>
                 </div>
               </div>
-              <form id="task-form" autocomplete="off">
+              <form id="task-form" autocomplete="off" hidden>
                 <div id="followup-banner" class="followup-banner" hidden>
                   <div class="followup-copy">
                     <strong id="followup-title">继续任务</strong>
@@ -595,6 +602,7 @@
                 <textarea id="dev-input" rows="3" maxlength="20000" placeholder="描述要修改的功能、bug 或重构要求…"></textarea>
                 <div class="dev-actions">
                   <span id="dev-status" class="dev-status">只修改当前 BattleStar 仓库</span>
+                  <button type="button" class="btn btn-ghost btn-sm" id="dev-cancel" hidden>取消任务</button>
                   <button type="submit" class="btn btn-primary btn-sm" id="dev-send">发送给 DSH</button>
                 </div>
               </form>
@@ -721,6 +729,24 @@
     </div>
   </div>
 
+  <!-- ============ 任务提问弹窗（P0-5：做完后在问你，直接 是/否/其它） ============ -->
+  <div id="question-root" class="modal-root" hidden>
+    <div class="modal-backdrop"></div>
+    <div class="modal glass question-modal" role="dialog" aria-modal="true" aria-labelledby="question-title" aria-describedby="question-text">
+      <h3 id="question-title">任务完成后在问你</h3>
+      <p id="question-task" class="question-task"></p>
+      <blockquote id="question-text" class="question-text"></blockquote>
+      <textarea id="question-other-input" class="question-input" rows="3" placeholder="如果需要补充回答，可以写在这里"></textarea>
+      <p id="question-hint" class="question-hint">选「其它」时必须填写内容；选「是」会直接继续这一步。</p>
+      <div class="modal-actions question-actions">
+        <button id="question-close" type="button" class="btn btn-ghost">稍后再说</button>
+        <button id="question-other" type="button" class="btn btn-ghost">其它…</button>
+        <button id="question-no" type="button" class="btn btn-ghost">否</button>
+        <button id="question-yes" type="button" class="btn btn-primary">是</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast-root" class="toast-root" role="status" aria-live="polite"></div>
   <div id="loading-view" class="loading-view" hidden>
     <span class="spinner spinner-lg"></span>
@@ -729,8 +755,8 @@
 
   <script src="assets/vendor/jquery.min.js" defer></script>
   <script src="assets/vendor/select2.min.js" defer></script>
-  <script src="assets/i18n.js?v=20261130b" defer></script>
-  <script src="assets/review-pages.js?v=20261130b" defer></script>
-  <script src="assets/app.js?v=20261130b" defer></script>
+  <script src="assets/i18n.js?v=20261211a" defer></script>
+  <script src="assets/review-pages.js?v=20261210a" defer></script>
+  <script src="assets/app.js?v=20261211a" defer></script>
 </body>
 </html>
