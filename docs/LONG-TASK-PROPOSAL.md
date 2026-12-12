@@ -5,6 +5,16 @@
 > 既没有“等它慢慢跑”的机制，也没有“事后跟进/验收”的机制。
 > 本文给出可落地的长任务生命周期设计，按 P0/P1/P2 分期。
 
+## 实施状态（2026-12-12）
+
+- **P0 已实施**（A 时长档位 + B 保活语义 + 防撞车加固）：
+  - `shared/protocol.js`：新增 `DURATION_CLASSES`（快速 5min/单次 30min、长任务 30min/2h、批量 60min/8h）与 `MAX_TASK_RUN_SEC=28800`；`normalizeTaskRequest` 接受 `durationClass`。
+  - Hub：任务落盘 `durationClass`/`maxRunSec`；`_refreshTaskTimeout` 改用 `maxRunSec` 作总运行上限；PATCH 可改档位；下发 payload 带两字段；静默保活不再中断任务（只留在 ack 窗口内、禁止空转重派、设备侧不刷新进度时间）。
+  - 设备：按 `maxRunSec` 计算 worker 硬上限（最长 8h）；新 attempt 到达时取消旧执行，避免两个 CLI 抢跑。
+  - 前端：任务表单「时长档位」下拉 + 卡片档位徽标 + 任务详情显示单次上限。
+  - 测试：`hub/test/duration-class.test.js`（3 例）+ `device-agent/test/executors.test.js`（maxRunSec 用例）+ 现有派发/超时/计划/UI 回归全绿。
+- **P1（parked + 定期检查）与 P2（断点续跑）尚未实施**；`task_x2asycxl` 这类「CLI 卡在等待外部完成」的场景仍需 P1 才能真正闭环。
+
 ## 1. 现状与问题（已核实）
 
 1. **只有单一超时窗口，没有时长档位**

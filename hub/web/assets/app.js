@@ -29,6 +29,10 @@
   /** 只有终态任务可以回收进垃圾桶。 */
   const TRASHABLE_STATUS = new Set(['completed', 'failed', 'timeout', 'cancelled']);
 
+  /** 时长档位（docs/LONG-TASK-PROPOSAL.md §A）：切换档位时超时下拉落到该档位默认值。 */
+  const DEV_DURATION_PRESETS = { quick: 300, long: 1800, batch: 3600 };
+  const DURATION_CLASS_LABELS = { long: '长任务', batch: '批量' };
+
   const GOAL_STATUS = {
     active: { label: '进行中', tone: 'active' },
     paused: { label: '已暂停', tone: 'paused' },
@@ -131,6 +135,12 @@
   function brainViewOrDefault(view) {
     const value = String(view == null ? '' : view).trim().toLowerCase();
     return BRAIN_VIEWS.includes(value) ? value : 'card';
+  }
+  /** 开发分类的二级视图：chat=DSH 会话（默认，简约）、pipeline=开发流水线。 */
+  const DEV_VIEWS = ['chat', 'pipeline'];
+  function devViewOrDefault(view) {
+    const value = String(view == null ? '' : view).trim().toLowerCase();
+    return DEV_VIEWS.includes(value) ? value : 'chat';
   }
   // 心智（Soul / Skill）编辑已迁移到 DSH 插件面板，Web 控制台不再展示。
 
@@ -431,6 +441,7 @@
     rawInstructions: new Set(),
     tab: 'overview',
     brainView: 'card',
+    devView: 'chat',
     autoOpenDone: false,
     sendBusy: false,
     taskFormCollapsed: true,
@@ -862,7 +873,7 @@
     showAppView();
     startSse();
     const initialTab = currentTabFromHash();
-    setTab(initialTab.cat, { scroll: false, brainView: initialTab.brainView });
+    setTab(initialTab.cat, { scroll: false, brainView: initialTab.brainView, devView: initialTab.devView });
     if (initialTab.review) openReviewPage();
     void refreshBrain();
     scrubUrlToken();
@@ -2651,11 +2662,13 @@
     if (deviceId) requirements.deviceId = deviceId;
     if (project) requirements.project = project;
 
+    const durationEl = $('#duration-class');
     const payload = {
       instruction,
       requirements,
       priority: num(Number($('#priority').value), 5),
       timeoutSec: num(Number($('#timeout').value), 300),
+      durationClass: durationEl && durationEl.value ? durationEl.value : 'quick',
       maxAttempts: 2,
     };
     const attachments = attachmentPayload();
@@ -3066,8 +3079,21 @@
     });
 
     const duration = durationView(task);
+    const durationClassChip = (() => {
+      const key = task && task.durationClass;
+      const label = DURATION_CLASS_LABELS[key];
+      if (!label) return null;
+      const maxRunMin = Math.round((Number(task.maxRunSec) || 0) / 60);
+      return el('span', {
+        className: 'chip chip-duration',
+        dataset: { durationClass: key },
+        text: label,
+        title: maxRunMin > 0 ? `单次执行上限 ${maxRunMin} 分钟` : '',
+      });
+    })();
     const top = el('div', { className: 'task-top' },
       statusBadge(status),
+      durationClassChip,
       task.assignedDeviceId || task.assignedDeviceName
         ? el('span', { className: 'task-device', title: '执行设备' }, icon('devices'), el('span', { text: task.assignedDeviceName || deviceName(task.assignedDeviceId) }))
         : el('span', { className: 'task-device' }, icon('queue'), el('span', { text: '等待设备' })),
@@ -11507,34 +11533,38 @@
   }
 
   /**
-   * 解析地址栏 hash，返回 { cat, brainView }。
+   * 解析地址栏 hash，返回 { cat, brainView, devView }。
    * 兼容旧链接：#status / #command / #journal / #brainstorm / #mind，
-   * 新链接：#overview / #tasks / #brain / #brain:journal / #brain:brainstorm / #goals / #reminders / #developer。
+   * 新链接：#overview / #tasks / #brain / #brain:journal / #brain:brainstorm /
+   *         #goals / #reminders / #developer / #developer:pipeline。
    */
   function currentTabFromHash() {
     const raw = String(window.location.hash || '').replace(/^#/, '').trim().toLowerCase();
-    if (!raw) return { cat: DEFAULT_CAT, brainView: 'card' };
+    if (!raw) return { cat: DEFAULT_CAT, brainView: 'card', devView: 'chat' };
     // 深链接：#review 直接打开「每日复盘」分页阅读页
-    if (raw === 'review') return { cat: 'goals', brainView: 'card', review: true };
+    if (raw === 'review') return { cat: 'goals', brainView: 'card', devView: 'chat', review: true };
     const idx = raw.indexOf(':');
     const head = idx >= 0 ? raw.slice(0, idx) : raw;
     const sub = idx >= 0 ? raw.slice(idx + 1) : '';
     const cat = normalizeTab(head);
     if (cat === 'brain') {
-      if (sub === 'journal' || sub === 'brainstorm' || sub === 'card') return { cat, brainView: sub };
-      if (head === 'journal') return { cat, brainView: 'journal' };
-      if (head === 'brainstorm') return { cat, brainView: 'brainstorm' };
-      return { cat, brainView: 'card' };
+      if (sub === 'journal' || sub === 'brainstorm' || sub === 'card') return { cat, brainView: sub, devView: 'chat' };
+      if (head === 'journal') return { cat, brainView: 'journal', devView: 'chat' };
+      if (head === 'brainstorm') return { cat, brainView: 'brainstorm', devView: 'chat' };
+      return { cat, brainView: 'card', devView: 'chat' };
     }
-    if (cat) return { cat, brainView: 'card' };
-    return { cat: DEFAULT_CAT, brainView: 'card' };
+    if (cat === 'developer') {
+      return { cat, brainView: 'card', devView: sub === 'pipeline' ? 'pipeline' : 'chat' };
+    }
+    if (cat) return { cat, brainView: 'card', devView: 'chat' };
+    return { cat: DEFAULT_CAT, brainView: 'card', devView: 'chat' };
   }
 
   /** 把当前分类写回地址栏 hash（不产生历史记录）。 */
-  function syncTabHash(cat = state.tab, brainView = state.brainView) {
-    const next = cat === 'brain' && brainView && brainView !== 'card'
-      ? `${cat}:${brainView}`
-      : cat;
+  function syncTabHash(cat = state.tab, brainView = state.brainView, devView = state.devView) {
+    let next = cat;
+    if (cat === 'brain' && brainView && brainView !== 'card') next = `${cat}:${brainView}`;
+    if (cat === 'developer' && devView === 'pipeline') next = `${cat}:pipeline`;
     try {
       history.replaceState(null, '', '#' + next);
     } catch {
@@ -11687,10 +11717,25 @@
     return { cls: 'is-running', label: '进行中' };
   }
 
+  /** DSH 会话页上的流水线摘要（只有条数时也保持一行，不喧宾夺主）。 */
+  function renderDevPipelineSummary(runs) {
+    const el = $('#dev-pipeline-summary');
+    if (!el) return;
+    if (!runs.length) {
+      el.textContent = tr('dev.pipelineEmptyShort');
+      return;
+    }
+    const active = runs.filter((task) => !['completed', 'failed', 'cancelled'].includes(task.status)).length;
+    el.textContent = tr('dev.pipelineSummary', { n: runs.length, m: active });
+  }
+
   function renderPipelineRuns() {
+    const runs = state.tasks.filter((task) => task && task.isPlan && task.pipeline && task.pipeline.steps);
+    renderDevPipelineSummary(runs);
     const box = $('#pipeline-runs');
     if (!box) return;
-    const runs = state.tasks.filter((task) => task && task.isPlan && task.pipeline && task.pipeline.steps);
+    // 会话页看不到流水线面板：不重建列表，等切到「开发流水线」分页时再渲染。
+    if (!(state.tab === 'developer' && state.devView === 'pipeline')) return;
     if (!runs.length) {
       const empty = '<div class="pipeline-empty">还没有开发流水线。发出「写代码实现…」这类任务就会自动创建仓库并展开流水线。</div>';
       if (pipelineState.runsSig !== 'empty') {
@@ -12375,8 +12420,8 @@
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
 
-  /** 按分类刷新桌面/手机导航与各分类视图的显隐；大脑分类额外切换二级视图。 */
-  function applyCategoryView(cat, brainView) {
+  /** 按分类刷新桌面/手机导航与各分类视图的显隐；大脑/开发分类额外切换二级视图。 */
+  function applyCategoryView(cat, brainView, devView = 'chat') {
     $$('.cat-tab').forEach((btn) => {
       const on = btn.dataset.tab === cat;
       btn.classList.toggle('is-active', on);
@@ -12411,6 +12456,14 @@
     $$('[data-brain-panel]').forEach((panel) => {
       panel.hidden = cat !== 'brain' || panel.dataset.brainPanel !== brainView;
     });
+    $$('.dev-subtab').forEach((btn) => {
+      const on = cat === 'developer' && btn.dataset.devView === devView;
+      btn.classList.toggle('is-active', on);
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    $$('[data-dev-panel]').forEach((panel) => {
+      panel.hidden = cat !== 'developer' || panel.dataset.devPanel !== devView;
+    });
     const page = $('#page');
     if (page) page.dataset.cat = cat;
     if (cat === 'settings') {
@@ -12434,7 +12487,7 @@
     setText('#quick-reminders-meta', state.remindersLoaded ? (activeReminders > 0 ? `${activeReminders} 个启用` : '暂无提醒') : '—');
   }
 
-  function setTab(tab, { scroll = true, brainView = null } = {}) {
+  function setTab(tab, { scroll = true, brainView = null, devView = null } = {}) {
     let next = normalizeTab(tab);
     if (!next) next = DEFAULT_CAT;
     // 桌面端没有「设置」分类页：改为打开右上角设置抽屉（手机端仍保留分类页）。
@@ -12444,7 +12497,8 @@
     }
     state.tab = next;
     if (next === 'brain') state.brainView = brainViewOrDefault(brainView || state.brainView);
-    applyCategoryView(next, state.brainView);
+    if (next === 'developer') state.devView = devViewOrDefault(devView || state.devView);
+    applyCategoryView(next, state.brainView, state.devView);
     closeMobileMore();
     if (next === 'settings' && isMobile()) {
       const body = $('#settings-inline-body');
@@ -12452,8 +12506,12 @@
     }
     if (next === 'developer') {
       void resumeDevJob();
-      void loadPipelineRules();
-      void loadGitAccounts();
+      // 流水线是独立分页：只有切到该页时才拉规则/账号，默认的会话页保持轻量。
+      if (state.devView === 'pipeline') {
+        renderPipelineRuns();
+        void loadPipelineRules();
+        void loadGitAccounts();
+      }
     }
     if (next === 'reminders') ensureRemindersLoaded();
     if (next === 'goals') ensureGoalsLoaded();
@@ -12676,6 +12734,15 @@
 
     /* 指令表单 */
     $('#task-form').addEventListener('submit', sendTask);
+    // 时长档位联动超时下拉：切档位时把「无进度超时」调到该档位默认值，用户仍可再手改。
+    const durationSelect = $('#duration-class');
+    if (durationSelect) {
+      durationSelect.addEventListener('change', () => {
+        const preset = DEV_DURATION_PRESETS[durationSelect.value];
+        const timeoutSelect = $('#timeout');
+        if (preset && timeoutSelect) timeoutSelect.value = String(preset);
+      });
+    }
     const taskFormToggle = $('#task-form-toggle');
     if (taskFormToggle) {
       taskFormToggle.addEventListener('click', () => {
@@ -12689,7 +12756,9 @@
     const devOpen = $('#dev-open');
     if (devOpen) {
       devOpen.addEventListener('click', () => {
-        setTab('developer');
+        // 顶栏「Developer Mode」是「我要改代码」的入口，固定落在 DSH 会话页。
+        setTab('developer', { devView: 'chat' });
+        syncTabHash('developer', state.brainView, state.devView);
         const panel = $('#section-developer');
         if (panel) panel.scrollIntoView({ block: 'start', behavior: 'smooth' });
       });
@@ -13022,7 +13091,7 @@
         }
         setTab(btn.dataset.tab);
         setMobileNav(false);
-        syncTabHash(state.tab, state.brainView);
+        syncTabHash(state.tab, state.brainView, state.devView);
       });
     });
 
@@ -13045,7 +13114,7 @@
           return;
         }
         setTab(action);
-        syncTabHash(state.tab, state.brainView);
+        syncTabHash(state.tab, state.brainView, state.devView);
       });
       document.addEventListener('click', (event) => {
         if (moreMenu.hidden) return;
@@ -13061,7 +13130,7 @@
     $$('.cat-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
         setTab(btn.dataset.tab);
-        syncTabHash(state.tab, state.brainView);
+        syncTabHash(state.tab, state.brainView, state.devView);
       });
     });
 
@@ -13069,15 +13138,30 @@
     $$('.brain-subtab').forEach((btn) => {
       btn.addEventListener('click', () => {
         setTab('brain', { scroll: false, brainView: btn.dataset.brainView });
-        syncTabHash('brain', state.brainView);
+        syncTabHash('brain', state.brainView, state.devView);
       });
     });
+
+    /* 开发二级视图（DSH 会话 / 开发流水线） */
+    $$('.dev-subtab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        setTab('developer', { scroll: false, devView: btn.dataset.devView });
+        syncTabHash('developer', state.brainView, state.devView);
+      });
+    });
+    const devOpenPipeline = $('#dev-open-pipeline');
+    if (devOpenPipeline) {
+      devOpenPipeline.addEventListener('click', () => {
+        setTab('developer', { scroll: false, devView: 'pipeline' });
+        syncTabHash('developer', state.brainView, state.devView);
+      });
+    }
 
     /* 概览：快速入口 */
     $$('.quick-nav-card').forEach((card) => {
       card.addEventListener('click', () => {
         setTab(card.dataset.goto);
-        syncTabHash(state.tab, state.brainView);
+        syncTabHash(state.tab, state.brainView, state.devView);
       });
     });
     const navToggle = $('#nav-toggle');
@@ -13095,12 +13179,12 @@
     }
     window.addEventListener('hashchange', () => {
       const parsed = currentTabFromHash();
-      setTab(parsed.cat, { scroll: false, brainView: parsed.brainView });
+      setTab(parsed.cat, { scroll: false, brainView: parsed.brainView, devView: parsed.devView });
       if (parsed.review) openReviewPage();
     });
     MOBILE_MQ.addEventListener('change', () => {
       setMobileNav(false);
-      setTab(state.tab, { scroll: false, brainView: state.brainView });
+      setTab(state.tab, { scroll: false, brainView: state.brainView, devView: state.devView });
     });
 
     /* 键盘 */

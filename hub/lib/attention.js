@@ -227,12 +227,20 @@ function buildAttention(ctx = {}) {
       const createdAt = Date.parse(task.createdAt || '');
       const waited = Number.isFinite(createdAt) ? nowMs - createdAt : 0;
       const blockers = pendingDependencies(task, tasksById);
+      const failedBlockers = blockers.filter((id) => {
+        const dependency = tasksById.get(id);
+        return dependency && (FAILED_STATUSES.has(dependency.status) || dependency.status === 'cancelled');
+      });
       if (blockers.length && waited >= BLOCKED_GRACE_MS) {
         items.push(makeItem({
           id: `task:${task.id}:depend`,
           kind: 'blocked',
           title: `子任务卡在前置步骤：${taskLabel(task)}`,
-          detail: `等待 ${blockers.length} 个前置任务完成；如需改路线可取消或调整计划`,
+          // 前置失败和前置仍在跑是两种处理方式：前者要人重试/取消，后者只需等。
+          detail: failedBlockers.length
+            ? `等待的 ${blockers.length} 个前置任务里 ${failedBlockers.length} 个已失败/取消；`
+              + '打开任务页重试失败子任务，或取消整条计划后重发'
+            : `等待 ${blockers.length} 个前置任务完成；如需改路线可取消或调整计划`,
           at: task.createdAt || null,
           taskId: task.id,
           actions: [

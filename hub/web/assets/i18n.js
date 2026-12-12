@@ -353,6 +353,13 @@
       'action.trash': '回收',
       'action.restore': '恢复',
       'action.purge': '彻底删除',
+      /* ---------- 开发二级页（DSH 会话 / 开发流水线） ---------- */
+      'dev.chatTab': 'DSH 会话',
+      'dev.pipelineTab': '开发流水线',
+      'dev.sectionLabel': '开发分区',
+      'dev.pipelineEmptyShort': '还没有开发流水线',
+      'dev.pipelineSummary': '共 {n} 条流水线 · {m} 条进行中',
+      'dev.openPipeline': '查看流水线',
     },
     en: {
       'records.title': 'Execution records',
@@ -682,6 +689,13 @@
       'action.trash': 'Trash',
       'action.restore': 'Restore',
       'action.purge': 'Delete permanently',
+      /* ---------- 开发二级页（DSH 会话 / 开发流水线） ---------- */
+      'dev.chatTab': 'DSH chat',
+      'dev.pipelineTab': 'Dev pipeline',
+      'dev.sectionLabel': 'Dev sections',
+      'dev.pipelineEmptyShort': 'No dev pipeline yet',
+      'dev.pipelineSummary': '{n} pipeline(s) · {m} running',
+      'dev.openPipeline': 'View pipeline',
     },
   };
 
@@ -782,6 +796,14 @@
       '项目名或绝对路径，决定 Hermes 会话归属': 'Project name or absolute path — decides Hermes session ownership',
       '优先级': 'Priority',
       '超时': 'Timeout',
+      '时长档位': 'Duration',
+      '快速 · 5 分钟无进度超时': 'Quick · timeout after 5 min without progress',
+      '长任务 · 30 分钟无进度超时，单次上限 2 小时': 'Long · timeout after 30 min without progress, 2 h cap per run',
+      '批量 · 1 小时无进度超时，单次上限 8 小时': 'Batch · timeout after 1 h without progress, 8 h cap per run',
+      '30 分钟': '30 min',
+      '1 小时': '1 hour',
+      '长任务': 'Long task',
+      '批量': 'Batch',
       '9 · 紧急': '9 · Urgent',
       '7 · 高': '7 · High',
       '5 · 普通': '5 · Normal',
@@ -825,6 +847,10 @@
       '取消任务': 'Cancel task',
       /* ---------- 开发流水线 ---------- */
       '开发流水线': 'Dev pipeline',
+      'DSH 会话': 'DSH chat',
+      '开发分区': 'Dev sections',
+      '查看流水线': 'View pipeline',
+      '还没有开发流水线': 'No dev pipeline yet',
       '命中规则后自动建 GitHub 仓库：编码机开发 → 母机审查 → 仓库验收合并':
         'Rules auto-create a GitHub repo: coding device builds → main machine reviews → repo verification merges',
       '加载中…': 'Loading…',
@@ -1832,6 +1858,7 @@
   /** 动态文本模式（中文 → English），用于带数字的时长/时间/计数等。 */
   const PATTERNS = [
     [/^刚刚$/, 'just now'],
+    [/^单次执行上限 (\d+) 分钟$/, 'Max run $1 min'],
     [/^(\d+) 秒前$/, '$1s ago'],
     [/^(\d+) 分钟前$/, '$1m ago'],
     [/^(\d+) 小时前$/, '$1h ago'],
@@ -1848,6 +1875,7 @@
     [/^(\d+) 月 (\d+) 日$/, '$2/$1'],
     [/^(\d+) 月 (\d+) 日 (\d{2}:\d{2})$/, '$2/$1 $3'],
     [/^(\d+) 个任务$/, '$1 task(s)'],
+    [/^共 (\d+) 条流水线 · (\d+) 条进行中$/, '$1 pipeline(s) · $2 running'],
     [/^(\d+) 个进行中$/, '$1 in progress'],
     [/^(\d+) 个未完成$/, '$1 open'],
     [/^(\d+) 个启用$/, '$1 enabled'],

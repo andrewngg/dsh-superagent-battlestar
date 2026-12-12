@@ -24,6 +24,7 @@ const { spawn, spawnSync } = require('node:child_process');
 
 const { discover, loadConfig, AGENT_VERSION } = require('./lib/discovery');
 const { createExecutor, makeProgressThrottle } = require('./lib/executors');
+const { probeAdb } = require('./lib/capability');
 const { createLogger } = require('./lib/logger');
 const { HubClient, ApiError } = require('./lib/hub-client');
 const { normalizeBaseUrl } = require('./lib/http');
@@ -330,7 +331,12 @@ class Agent {
    */
   _checkExecutorEnvironment() {
     const executorCfg = this.config && this.config.executor;
-    if (!executorCfg || executorCfg.type !== 'cli') return;
+    if (!executorCfg) return;
+    if (executorCfg.type === 'mika') {
+      this._checkMikaExecutor(executorCfg.mika);
+      return;
+    }
+    if (executorCfg.type !== 'cli') return;
     const cli = isPlainObject(executorCfg.cli) ? executorCfg.cli : {};
     const hermes = isPlainObject(cli.hermes) ? cli.hermes : {};
     const home =
@@ -347,6 +353,47 @@ class Agent {
           '设备代理可能运行在受限沙箱中，请在普通用户会话重新启动设备代理。',
       );
     }
+  }
+
+  /**
+   * Mika 代理启动自检：代理看起来在线、心跳正常，不代表它拉得起 adb。
+   * 沙箱里启动的代理 spawn adb 会 EPERM，手机任务必然失败。这里把探测结果写到
+   * <stateDir>/capability.json，看门狗（worker-workspace/watch-workers.ps1）
+   * 会据此杀死这类代理并在普通会话里重拉。
+   */
+  _checkMikaExecutor(mikaCfg) {
+    const mika = isPlainObject(mikaCfg) ? mikaCfg : {};
+    const adb = nonEmptyString(mika.adb) ? mika.adb : '';
+    if (!adb) return; // Wi-Fi 模式 / 没有 adb：无从探测
+    let result;
+    try {
+      result = probeAdb(adb);
+    } catch (err) {
+      result = { ok: false, error: (err && err.message) || String(err), code: 'probe_error' };
+    }
+    const record = {
+      at: new Date().toISOString(),
+      pid: process.pid,
+      adb,
+      ok: result.ok === true,
+      code: result.code || '',
+      error: result.error || '',
+    };
+    try {
+      fs.mkdirSync(this.stateDir, { recursive: true });
+      fs.writeFileSync(path.join(this.stateDir, 'capability.json'), JSON.stringify(record, null, 2), 'utf8');
+    } catch (err) {
+      this.log.warn(`无法写入执行器自检结果（${path.join(this.stateDir, 'capability.json')}）：${err && err.message}`);
+    }
+    if (record.ok) {
+      this.log.info(`执行器自检通过：adb 可用（${adb}）`);
+      return;
+    }
+    this.log.warn(
+      `执行器自检失败：无法启动 adb（${record.code || record.error}，${adb}）。` +
+        '手机任务会立刻失败；设备代理很可能运行在受限沙箱中，' +
+        '看门狗会自动杀死并重拉，或在普通用户会话重新启动设备代理。',
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -768,16 +815,27 @@ class Agent {
     return position + 1;
   }
 
-  /** 从队列移除某任务的 run_task（ack 被拒/取消/结果被忽略时使用）。 */
-  _dropQueuedTask(taskId) {
+  /**
+   * 从队列移除某任务的 run_task（ack 被拒/取消/结果被忽略时使用）。
+   * attempt 给定时只移除「attempt ≤ 该值」的旧派发：Hub 超时自动重试会先发取消旧 attempt、
+   * 再派发新 attempt，两条命令同队到达时新派发必须留下（否则新 attempt 永远跑不起来）。
+   */
+  _dropQueuedTask(taskId, attempt = null) {
     if (!taskId) return false;
+    const capAttempt = Number.isFinite(attempt) ? attempt : null;
     let dropped = false;
     for (let i = this.queue.length - 1; i >= 0; i -= 1) {
       const command = this.queue[i];
-      if (command && command.type === 'run_task' && this._commandTaskId(command) === taskId) {
-        this.queue.splice(i, 1);
-        dropped = true;
+      if (!command || command.type !== 'run_task' || this._commandTaskId(command) !== taskId) continue;
+      if (capAttempt != null) {
+        const queuedAttempt = Number.isFinite(command.payload && command.payload.attempt)
+          ? command.payload.attempt
+          : null;
+        // 队列里是更新的一次派发（attempt 更大）：保留，别让迟到的取消把它清掉。
+        if (queuedAttempt != null && queuedAttempt > capAttempt) continue;
       }
+      this.queue.splice(i, 1);
+      dropped = true;
     }
     this.taskIdIndex.delete(taskId);
     if (!this.running.has(taskId)) this.ackedTasks.delete(taskId);
@@ -1129,6 +1187,9 @@ class Agent {
       requirements: isPlainObject(payload.requirements) ? payload.requirements : {},
       priority: Number.isFinite(payload.priority) ? payload.priority : 5,
       timeoutSec: Number.isFinite(payload.timeoutSec) ? payload.timeoutSec : 300,
+      // 时长档位：maxRunSec 是单次执行墙钟上限（Hub 会按档位下发；旧 Hub 不带时缺省 null）。
+      durationClass: typeof payload.durationClass === 'string' ? payload.durationClass : null,
+      maxRunSec: Number.isFinite(payload.maxRunSec) ? payload.maxRunSec : null,
       // 结果归因：原样回传 Hub 派发时携带的 attempt。
       attempt: Number.isFinite(payload.attempt) ? payload.attempt : null,
       context,
@@ -1144,8 +1205,13 @@ class Agent {
   }
 
   _taskTimeoutMs(task) {
-    const timeoutSec = clampInt(task && task.timeoutSec, 1, 3600, 300);
-    return timeoutSec * 1000 + 500;
+    // 时长档位（docs/LONG-TASK-PROPOSAL.md §A）：优先用任务自己的 maxRunSec 作为单次执行墙钟上限，
+    // 缺省（旧任务/旧 Hub）时退回 timeoutSec。CLI 执行器的 runTimeoutMs 也按同一上限夹紧。
+    const maxRunSec = Number(task && task.maxRunSec);
+    const timeoutSec = Number.isFinite(maxRunSec) && maxRunSec > 0
+      ? maxRunSec
+      : clampInt(task && task.timeoutSec, 1, 3600, 300);
+    return clampInt(timeoutSec, 1, 28800, 300) * 1000 + 500;
   }
 
   _currentDeviceId() {
@@ -1182,7 +1248,17 @@ class Agent {
     const taskId = command.taskId || payload.taskId || null;
 
     if (type === 'cancel_task' || type === 'cancel') {
-      this._dropQueuedTask(taskId);
+      const cancelAttempt = Number.isFinite(payload.attempt) ? payload.attempt : null;
+      const current = this.running.get(taskId);
+      const runningAttempt = current && current.task && Number.isFinite(current.task.attempt)
+        ? current.task.attempt
+        : null;
+      // 迟到的取消：Hub 已按新 attempt 重派，这条 cancel 针对的是旧 attempt，忽略。
+      if (cancelAttempt != null && runningAttempt != null && runningAttempt > cancelAttempt) {
+        this.log.warn(`忽略过期取消：任务 ${taskId} 已进入 attempt ${runningAttempt}（取消针对 attempt ${cancelAttempt}）`);
+        return;
+      }
+      this._dropQueuedTask(taskId, cancelAttempt);
       this._cancelTask(taskId, 'cancelled');
       return;
     }
@@ -1212,12 +1288,32 @@ class Agent {
       return;
     }
     if (this.running.has(taskId)) {
-      // Hub 重派/重复下发时，任务其实还在本机执行：重新 ack 并报一次进度，
-      // 避免 Hub 等 30s 后把“仍在跑”的任务判成 ack timeout。
-      this._ackTask(taskId)
-        .then(() => this.client.progress(taskId, { message: '任务仍在执行，重复派发已确认', percent: undefined }))
-        .catch((err) => this.log.warn(`重复任务 ${taskId} 重新确认失败：${err && err.message ? err.message : err}`));
-      return;
+      const record = this.running.get(taskId);
+      const incomingAttempt = Number.isFinite(payload.attempt) ? payload.attempt : null;
+      const runningAttempt = record && record.task && Number.isFinite(record.task.attempt)
+        ? record.task.attempt
+        : null;
+      const isNewAttempt = incomingAttempt != null && runningAttempt != null && incomingAttempt > runningAttempt;
+      if (!isNewAttempt) {
+        // Hub 重派/重复下发时，任务其实还在本机执行：重新 ack 并报一次进度，
+        // 避免 Hub 等 30s 后把“仍在跑”的任务判成 ack timeout。
+        this._ackTask(taskId)
+          .then(() => this.client.progress(taskId, { message: '任务仍在执行，重复派发已确认', percent: undefined }))
+          .catch((err) => this.log.warn(`重复任务 ${taskId} 重新确认失败：${err && err.message ? err.message : err}`));
+        return;
+      }
+      // 防撞车（docs/LONG-TASK-PROPOSAL.md §D）：Hub 把这次派发当作新 attempt（例如上一轮超时重试），
+      // 先终止旧执行并等它收尾（最多 10 秒），再在同一台设备上开始新执行，
+      // 避免两个 CLI 同时改同一份产出、旧结果覆盖新结果。
+      this.log.warn(`任务 ${taskId} 收到新 attempt ${incomingAttempt}（旧 ${runningAttempt}），先终止旧执行`);
+      this._cancelTask(taskId, 'retry');
+      const deadline = Date.now() + 10000;
+      while (this.running.has(taskId) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      if (this.running.has(taskId)) {
+        this.log.warn(`任务 ${taskId} 旧执行 10 秒内未收尾，仍继续新 attempt`);
+      }
     }
 
     const task = this._taskFromCommand(command);
@@ -1329,10 +1425,13 @@ class Agent {
     this.stats.commands += 1;
     this.log.info(`开始执行任务 ${taskId}：${shorten(task.instruction, 40)}`);
 
-    const progress = makeProgressThrottle(async (message, percent) => {
+    const progress = makeProgressThrottle(async (message, percent, opts) => {
       if (record.finished) return;
       const body = { message: String(message).slice(0, 200) };
       if (Number.isFinite(percent)) body.percent = Math.max(0, Math.min(100, Math.round(percent)));
+      // 静默心跳（CLI 长时间无输出）带 keepalive 标记：Hub 只静默刷新进度文案并续期计时器，
+      // 不写任务事件；长任务因此不会被 Hub 静默超时，也不会把事件流刷爆。
+      if (opts && opts.silent) body.keepalive = true;
       await this.client.progress(taskId, body);
     });
 

@@ -196,3 +196,41 @@ test('attempt 归因：命令里的 attempt 写入任务/结果，Hub 才能识�
   assert.equal(calls.results[0].body.attempt, 3);
   assert.equal('attempt' in calls.results[1].body, false);
 });
+
+test('迟到的取消命令不会杀掉已重试的新 attempt', async (t) => {
+  const { agent } = createHarness(t);
+  const aborted = [];
+  const controller = new AbortController();
+  controller.signal.addEventListener('abort', () => aborted.push('aborted'));
+  agent.running.set('task_x', {
+    task: { id: 'task_x', attempt: 2 },
+    controller,
+    cancelled: false,
+  });
+  agent.queue.push({
+    id: 'cmd_new',
+    type: 'run_task',
+    taskId: 'task_x',
+    payload: { instruction: '新 attempt', attempt: 2 },
+  });
+
+  // Hub 超时重试的取消针对旧 attempt 1：新 attempt 2 必须继续跑，队列里的新派发也不能被清掉。
+  await agent._runCommand({
+    id: 'cmd_cancel_stale',
+    type: 'cancel_task',
+    taskId: 'task_x',
+    payload: { taskId: 'task_x', reason: 'timeout', attempt: 1 },
+  });
+  assert.deepEqual(aborted, [], '过期取消不能 abort attempt 2');
+  assert.equal(agent.queue.some((command) => command.id === 'cmd_new'), true, '新 attempt 不能被清出队列');
+
+  // 针对当前 attempt 的取消照旧生效。
+  await agent._runCommand({
+    id: 'cmd_cancel_now',
+    type: 'cancel_task',
+    taskId: 'task_x',
+    payload: { taskId: 'task_x', reason: 'owner', attempt: 2 },
+  });
+  assert.deepEqual(aborted, ['aborted']);
+  assert.equal(agent.queue.length, 0, '当前 attempt 的取消会清掉同任务的排队派发');
+});

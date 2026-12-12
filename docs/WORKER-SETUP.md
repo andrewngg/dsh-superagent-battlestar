@@ -228,6 +228,38 @@ node device-agent/agent.js `
 - Linux：systemd 服务（见 `docs/INSTALL.md`）；
 - 验证阶段可先放前台；确认后再设置自启。
 
+### 看门狗：代理静默退出后自动拉起（Windows 母机）
+
+启动脚本 `worker-workspace\start-workers.ps1` 只在登录时跑一次；代理如果在运行中被关闭、崩溃或系统休眠后丢失，设备会一直显示离线。仓库内附带一个轻量看门狗：
+
+| 文件 | 用途 |
+| --- | --- |
+| `worker-workspace\watch-workers.ps1` | 每 45 秒检查 Hub `/api/health` 与各设备代理进程（按 `--state-dir` 命令行匹配），缺失时重跑启动器补起；日志写 `worker-workspace\logs\watchdog.log`（超过 2MB 自动轮转） |
+| `worker-workspace\watch-workers.vbs` | 无窗口启动看门狗（放进 `shell:startup` 即可开机常驻） |
+| `worker-workspace\watch-workers.cmd` | 前台手动运行（关闭窗口即停止，便于观察日志） |
+
+常用命令：
+
+```powershell
+# 诊断一次，不启动任何东西
+powershell -NoProfile -ExecutionPolicy Bypass -File worker-workspace\watch-workers.ps1 -Once -DryRun
+
+# 常驻（前台观察）
+powershell -NoProfile -ExecutionPolicy Bypass -File worker-workspace\watch-workers.ps1
+
+# 开机自启：把 watch-workers.vbs 的快捷方式放进 shell:startup
+```
+
+注意：看门狗和被它拉起的代理必须在**普通用户会话**里运行（沙箱内启动的代理无法访问 adb/Mika 与 `%LOCALAPPDATA%\hermes`）；`watch-workers.ps1` 会做同样的沙箱自检并拒绝启动，`-DryRun` 不受限。
+
+### 代理自检：在跑但跑不了 adb
+
+只看进程存在会漏掉一种情况：代理在受限沙箱里启动，心跳正常、状态显示在线，但每次 spawn `adb`/`py` 都是 `EPERM`，任务必然失败（日志里是「执行器自检失败 / spawnSync adb EPERM」）。
+
+- Mika 代理（`phone-mika`）启动时会执行一次 `<adb> version` 探测，把结果写进 `device-agent\.state\phone-mika\capability.json`（`{at, pid, adb, ok, code, error}`）。
+- 看门狗读取该文件：进程存在但 `ok=false`（且 `pid` 与活进程一致，避免读到上一次的旧文件）时，判定为「在跑但不可用」，先 `Stop-Process` 杀掉这个受限代理，再重跑启动器在普通会话里重拉；日志写 `worker unusable: phone-mika (adb probe failed: EPERM ...)` 与 `worker recovered: ...`。
+- 复检：普通会话里启动代理后，`capability.json` 应为 `"ok": true`；沙箱里用 `node device-agent\test\capability.test.js` 验证探测逻辑，用 `watch-workers.ps1 -SelfTest` 验证看门狗判定（11 项断言）。
+
 ---
 
 ## 6. 验证
@@ -263,7 +295,7 @@ Invoke-RestMethod "<HUB_URL>/api/tasks" -Method POST -Headers $headers -ContentT
 
 - 现象：任务 1~2 秒内失败，错误只有「Hermes CLI 退出码 1」，Hermes 日志无新增；`hermes --version` 也立即退出 1。
 - 根因：设备代理被启动在受限沙箱（如 DSH workspace-write）里，子进程无法访问 `%LOCALAPPDATA%\hermes`（state.db/auth/日志），Hermes 启动即退出。
-- 处理：在**普通用户会话**里重启整套服务：双击仓库根目录 `restart-butler.cmd`，或运行
+- 处理：在**普通用户会话**里重启整套服务：双击 `worker-workspace\restart-butler.cmd`，或运行
   `powershell -NoProfile -ExecutionPolicy Bypass -File "<仓库>\worker-workspace\start-workers.ps1" -Restart`。
   启动器会先做沙箱自检（不通过则拒绝启动并写入 `worker-workspace/logs/launcher.warnings.log`），再拉起重启后的 Hub/代理。
 - 代理启动时若检测到 `HERMES_HOME` 不可写，也会在日志里打印同样的告警，`cli-worker` 的错误信息会附带可读原因。

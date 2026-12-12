@@ -541,6 +541,7 @@ task-records/
 - 大脑「需要你决定」的通知栏动作按钮最多显示 3 个（Android 限制）；选项更多时或没有选项时，点通知进入 App 后在「自主大脑」卡片里选择。
 - 手机端 UI 已通过真实 Hub DOM 级验证；近期已更新 README 补充正式截图（见上方「界面预览」）。
 - **设备代理必须运行在普通用户会话**：如果它在受限沙箱（例如 DSH 的 workspace-write 文件沙箱）里被拉起，Hermes CLI 无法访问 `%LOCALAPPDATA%\hermes`，任务会以「Hermes CLI 退出码 1（无输出）」在 1~2 秒内失败。此时用本机的 `worker-workspace\restart-butler.cmd`（等价于在普通 PowerShell 里运行 `worker-workspace\start-workers.ps1 -Restart`）一键重启；启动器会做沙箱自检，告警写入 `worker-workspace\logs\launcher.warnings.log`。
+- **代理静默退出不会自愈**：`start-workers.ps1` 只在登录时跑一次。需要常驻自愈时把 `worker-workspace\watch-workers.vbs` 的快捷方式放进 `shell:startup`；它每 45 秒检查 Hub 健康与各代理进程，缺失即重新拉起；Mika 代理还会写 `capability.json`（adb 是否拉得起来），看门狗发现「在跑但 adb EPERM」会杀掉受限代理并在普通会话重拉。日志写 `worker-workspace\logs\watchdog.log`（详见 [docs/WORKER-SETUP.md](docs/WORKER-SETUP.md#看门狗代理静默退出后自动拉起windows-母机) 的「看门狗」「代理自检」两节）。
 
 ## Roadmap
 

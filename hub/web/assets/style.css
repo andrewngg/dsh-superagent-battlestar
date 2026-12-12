@@ -4595,6 +4595,9 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
 .chip-report[data-tone="blocked"] { border-color: rgba(255, 152, 92, 0.45); color: rgba(255, 186, 130, 0.95); }
 .chip-report[data-tone="dropped"] { color: var(--text-mute); }
 .chip-mandate { border-color: rgba(124, 140, 255, 0.4); color: rgba(168, 180, 255, 0.95); }
+/* 时长档位徽章：快速档不显示，长任务/批量在任务卡片上标出来（docs/LONG-TASK-PROPOSAL.md §A） */
+.chip-duration[data-duration-class="long"] { border-color: rgba(255, 186, 92, 0.45); color: rgba(255, 200, 120, 0.95); }
+.chip-duration[data-duration-class="batch"] { border-color: rgba(120, 200, 255, 0.45); color: rgba(150, 215, 255, 0.95); }
 .task-meta-row .btn { font-size: 11.5px; padding: 3px 8px; }
 
 /* ============================================================
@@ -5223,6 +5226,26 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
   .pipeline-run-meta { gap: 4px 10px; }
   .pipeline-run-meta a { word-break: break-all; }
   .pipeline-step { font-size: 11px; padding: 3px 8px; }
+}
+
+/* 开发分类：DSH 会话 / 开发流水线 二级页（复用 .brain-subnav 的胶囊样式） */
+[data-dev-panel][hidden] { display: none !important; }
+.dev-pipeline-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: rgba(124, 140, 255, 0.05);
+}
+.dev-pipeline-link-main { min-width: 0; }
+.dev-pipeline-link-main strong { font-size: 13px; }
+.dev-pipeline-link-main .panel-sub { margin: 2px 0 0; }
+@media (max-width: 600px) {
+  .dev-pipeline-link { align-items: flex-start; flex-direction: column; }
 }
 
 

@@ -225,7 +225,7 @@ function makeProgressThrottle(send, options = {}) {
     if (!(opts && opts.force) && now - lastAt < minIntervalMs) return;
     lastAt = now;
     try {
-      await send(message, percent);
+      await send(message, percent, opts);
     } catch {
       // 进度上报失败不能影响任务执行；下次还会继续尝试
     }
@@ -769,8 +769,20 @@ function createCliExecutor(options = {}) {
 
       // 任务预算只允许「加长」不允许缩短：Hub 的 timeoutSec 是静默进度超时，
       // 代码/多仓库类任务常需要 15 分钟以上，任务可以显式给更大预算。
-      const taskBudgetMs = Number(task.timeoutSec) > 0 ? Number(task.timeoutSec) * 1000 : 0;
-      const runTimeoutMs = clampInt(Math.max(timeoutMs, taskBudgetMs), 5000, 60 * 60 * 1000, timeoutMs);
+      // 时长档位（docs/LONG-TASK-PROPOSAL.md §A）：maxRunSec 是单次执行的真实墙钟上限，
+      // 长任务/批量任务可放宽到 8 小时；旧任务没有 maxRunSec 时沿用 60 分钟硬上限。
+      const maxRunSec = Number(task.maxRunSec) > 0 ? Number(task.maxRunSec) : 0;
+      const taskBudgetMs = Math.max(
+        Number(task.timeoutSec) > 0 ? Number(task.timeoutSec) * 1000 : 0,
+        maxRunSec ? maxRunSec * 1000 : 0,
+      );
+      const hardCapMs = clampInt(
+        maxRunSec ? maxRunSec * 1000 : 60 * 60 * 1000,
+        60 * 1000,
+        8 * 60 * 60 * 1000,
+        60 * 60 * 1000,
+      );
+      const runTimeoutMs = clampInt(Math.max(timeoutMs, taskBudgetMs), 5000, hardCapMs, timeoutMs);
 
       const args = [
         worker,

@@ -334,3 +334,15 @@ test('去重辅助：bigram 相似度能识别改写过的同一件事，又不�
   );
   assert.ok(env.hub._instructionSimilarity('整理简历', '给 applier.py 加自动投递参数') < 0.6);
 });
+
+test('超时自动重试的取消命令带 attempt，设备才能区分旧一次执行', async (t) => {
+  const env = await startTestHub(t);
+  await registerDevice(env, makeManifest());
+  const task = await createTask(env, { instruction: '长任务取消归因' });
+  const stored = env.hub.tasks.get(task.id);
+  stored.attempts = 2;
+  const command = env.hub._buildCancelCommand(stored, 'timeout');
+  assert.equal(command.type, 'cancel_task');
+  assert.equal(command.payload.attempt, 2, '取消命令必须带当前 attempt');
+  assert.equal(command.payload.reason, 'timeout');
+});

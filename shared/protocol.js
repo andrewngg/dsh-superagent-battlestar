@@ -41,12 +41,25 @@ const LIMITS = Object.freeze({
   DEFAULT_TASK_TIMEOUT_SEC: 300,
   MIN_TASK_TIMEOUT_SEC: 30,
   MAX_TASK_TIMEOUT_SEC: 3600,
+  MAX_TASK_RUN_SEC: 28800,
   MAX_TASK_ATTEMPTS: 3,
   DEFAULT_TASK_ATTEMPTS: 2,
   ASSIGN_ACK_TIMEOUT_MS: 30000,
   MAX_NAME_LENGTH: 64,
   MAX_INSTRUCTION_LENGTH: 8000,
 });
+
+/**
+ * 任务时长档位（docs/LONG-TASK-PROPOSAL.md §A）。
+ * timeoutSec 是「设备多久没活动算超时」的初始值；maxRunSec 是「单次执行的真实墙钟上限」，
+ * 由 Hub 的 _refreshTaskTimeout 与设备侧的 _taskTimeoutMs / executors clamp 共同遵守。
+ * quick 保持历史默认：5 分钟无活动超时，Hub 总上限沿用旧的 30 分钟公式（timeoutSec*6 封顶 60 分钟）。
+ */
+const DURATION_CLASSES = {
+  quick: { timeoutSec: 300, maxRunSec: 1800 },
+  long: { timeoutSec: 1800, maxRunSec: 7200 },
+  batch: { timeoutSec: 3600, maxRunSec: 28800 },
+};
 
 const ID_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
 
@@ -316,6 +329,8 @@ function normalizeTaskRequest(input) {
   const errors = [];
   const instruction = str(src.instruction, LIMITS.MAX_INSTRUCTION_LENGTH);
   if (!instruction) errors.push('instruction 必填');
+  const durationClass = isPlainObject(DURATION_CLASSES[src.durationClass]) ? src.durationClass : 'quick';
+  const preset = DURATION_CLASSES[durationClass];
   return {
     ok: errors.length === 0,
     errors,
@@ -323,7 +338,9 @@ function normalizeTaskRequest(input) {
       instruction,
       requirements: normalizeRequirements(src.requirements),
       priority: int(src.priority, 5, 0, 9),
-      timeoutSec: int(src.timeoutSec, LIMITS.DEFAULT_TASK_TIMEOUT_SEC, LIMITS.MIN_TASK_TIMEOUT_SEC, LIMITS.MAX_TASK_TIMEOUT_SEC),
+      durationClass,
+      timeoutSec: int(src.timeoutSec, preset.timeoutSec, LIMITS.MIN_TASK_TIMEOUT_SEC, LIMITS.MAX_TASK_TIMEOUT_SEC),
+      maxRunSec: int(src.maxRunSec, preset.maxRunSec, LIMITS.MIN_TASK_TIMEOUT_SEC, LIMITS.MAX_TASK_RUN_SEC),
       maxAttempts: int(src.maxAttempts, LIMITS.DEFAULT_TASK_ATTEMPTS, 1, LIMITS.MAX_TASK_ATTEMPTS),
     },
   };
@@ -335,6 +352,7 @@ module.exports = {
   DEVICE_STATUS,
   STATUS,
   LIMITS,
+  DURATION_CLASSES,
   randomId,
   nowIso,
   normalizeManifest,

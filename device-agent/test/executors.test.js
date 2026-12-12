@@ -587,3 +587,38 @@ test('cli 执行器：worker 超时预算取 max(cli.timeoutMs, task.timeoutSec)
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('cli 执行器：时长档位 maxRunSec 决定 worker 超时上限（长任务 2 小时 / 批量 8 小时）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'butler-cli-maxrun-'));
+  const workerFile = path.join(dir, 'maxrun-worker.js');
+  fs.writeFileSync(
+    workerFile,
+    [
+      "'use strict';",
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      "fs.writeFileSync(path.join(__dirname, 'maxrun.json'), JSON.stringify({ args: process.argv.slice(2), env: process.env.BUTLER_CLI_TIMEOUT_MS || '' }));",
+      "process.stdout.write(`${JSON.stringify({ ok: true, backend: 'hermes', model: 'fake', profile: '', text: 'done', exitCode: 0, durationMs: 1, commandPreview: 'fake', fallbackFrom: null, fallbackReason: null, at: new Date().toISOString() })}\\n`);",
+    ].join('\n'),
+  );
+  const runOnce = async (task) => {
+    const executor = createCliExecutor({
+      executorCfg: { worker: workerFile, mode: 'auto', workdir: dir, timeoutMs: 8000 },
+      cwd: dir,
+      stateDir: dir,
+    });
+    await executor.run({ task });
+    return JSON.parse(fs.readFileSync(path.join(dir, 'maxrun.json'), 'utf8'));
+  };
+  try {
+    const longTask = await runOnce({ id: 'task_long', instruction: '长任务', timeoutSec: 1800, maxRunSec: 7200 });
+    assert.equal(longTask.args[longTask.args.indexOf('--timeout-ms') + 1], '7200000');
+    assert.equal(longTask.env, '7200000');
+
+    const batchTask = await runOnce({ id: 'task_batch', instruction: '批量任务', timeoutSec: 3600, maxRunSec: 28800 });
+    assert.equal(batchTask.args[batchTask.args.indexOf('--timeout-ms') + 1], '28800000');
+    assert.equal(batchTask.env, '28800000');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
