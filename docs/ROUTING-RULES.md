@@ -113,6 +113,7 @@ Hub 会按任务内容自动给 Hermes 设备注入技能包（2026-12-12 起）
 - 技能包本体在 `hub/web/skills/<name>/SKILL.md`，Hub 直接静态服务：`http://<hub>:7317/skills/<name>/SKILL.md`（无鉴权，供工作机 `hermes skills install` 拉取）。
 - 流水线：只有第 1 步（开发步）合并检测到的技能；第 2/3 步沿用步骤自己声明的技能。
 - 运维/系统任务想跳过规则展开：`POST /api/tasks` 时带 `"pipeline": false`（只影响本次创建，不写状态）；指令里不要出现「写/实现…代码/脚本」这类会被规则命中的措辞更稳妥。
+- 已落地实例（G.Designer，2026-12-12）：`hermes skills list` 显示 coding 组 `karpathy-guidelines` / `be-delusional` / `coding-standards`、design 组 `impeccable` / `taste-skill` / `ui-ux-pro-max` / `uiux-design` 等 7 项 local+enabled（另装 design-system、ui-styling、taste-skill-v1）；技能目录 `%LOCALAPPDATA%\hermes\skills`，设备代理配置 `device-agent\configs\comfyui-hermes.json` 备份为 `comfyui-hermes.json.bak-20261212`。设备 manifest 未声明这些技能时派发仍会带上（降级为 hint，但 `_buildRunCommand` 把注入技能并回 payload），Hermes 遇到 unknown_skill 自动重试去掉未知项。
 
 ## 排查
 
