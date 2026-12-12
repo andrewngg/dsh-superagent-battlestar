@@ -128,3 +128,6 @@ curl -X PUT -H "x-butler-token: <adminToken>" -H "content-type: application/json
 - **规则只对新建任务生效**：改规则不影响已建任务。
 - **来源要收窄**：`when.sources` 不写时，夜间总结、目标跟进等系统任务也可能被展开成流水线，
   一般建议写 `["user","brain"]`。
+- **步骤里的设备名不算数**：流水线子任务不解析「本机/某台机器」字样、也不做本地文件预检，
+  设备只由步骤 `requirements` 决定（避免「在本机实现」把代码任务拽到没有 programmer 技能的母机）。
+  要固定到某台机器，就在该步显式写 `"deviceId": "dev_xxx"`。

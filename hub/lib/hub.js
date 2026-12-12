@@ -5815,7 +5815,7 @@ class Hub {
     // 计划子任务已由父任务/规划器确定设备时不做二次点名覆盖，避免子任务文案里的
     // 「在另一台机器上…」这类描述把用户显式指定的设备冲掉。
     const mention =
-      internal.preserveDeviceId && task.requirements.deviceId
+      internal.ignoreMention || (internal.preserveDeviceId && task.requirements.deviceId)
         ? null
         : resolveDeviceMention(task.instruction, this.devices.values());
     if (mention) {
@@ -5837,7 +5837,7 @@ class Hub {
     // 本地文件预检（A）：指令提到的本机文件存在时，固定到「本机」设备执行。
     // internal.routingAdvice 只由 Hub 内部（拆分/跟进）传入，外部请求无法伪造。
     let routingAdvice = this.normalizeRoutingAdvice(internal.routingAdvice);
-    if (!routingAdvice && !task.requirements.deviceId) {
+    if (!routingAdvice && !task.requirements.deviceId && !internal.noPreflight) {
       const advice = this._preflightAdvice(task.instruction);
       if (advice) {
         routingAdvice = { preflight: advice };
@@ -5888,7 +5888,7 @@ class Hub {
           : `长期目标「${goalDisplayName(goalPin)}」固定工作机「${pinLabel}」→ 锁定`,
       });
     }
-    if (pcOnlyReasonText && !phoneFileRefOnly) {
+    if (pcOnlyReasonText && !phoneFileRefOnly && !internal.noHostGuard) {
       const currentDevice = task.requirements.deviceId ? this.devices.get(task.requirements.deviceId) : null;
       if (!currentDevice || this._isPhoneDevice(currentDevice)) {
         const previousLabel = currentDevice ? deviceDisplayName(currentDevice) : '';
@@ -6311,6 +6311,12 @@ class Hub {
         {
           // 子任务不再匹配规则（否则会无限展开流水线），也不让指令里的设备名改掉步骤指定的设备。
           pipeline: false,
+          // 步骤文案由规则作者写（常见「在本机…」字样），不能让点名/本地文件预检
+          // 把步骤从 programmer 技能机拽到没有该技能的母机上；设备只认步骤 requirements。
+          ignoreMention: true,
+          noPreflight: true,
+          // 同理，电脑侧指令守卫也不该把步骤钉到母机：步骤的设备由 skills/model/deviceId 决定。
+          noHostGuard: true,
           deferRoute: true,
           preserveDeviceId: Boolean(childRequirements.deviceId),
           mandate: this._buildMandate(parent.mandate ? parent.mandate.origin : 'owner', {

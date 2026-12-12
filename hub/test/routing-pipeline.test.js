@@ -153,6 +153,29 @@ test('apply 规则：只改写 requirements 与优先级，不建流水线', asy
   );
 });
 
+test('流水线步骤不会被「本机」字样劫持：设备只认步骤 requirements', async (t) => {
+  const env = await startTestHub(t, { routingRules: [PIPELINE_RULE] });
+  // 一台名字+标签都是「本机」的设备（模拟母机），它没有 programmer 技能。
+  await registerDevice(env, makeManifest({ name: '本机', tags: ['本机'], skills: [], models: [] }));
+  const coder = await registerDevice(env, DEVICE_MANIFEST);
+
+  const parent = await createTask(env, {
+    // 带 python/文件后缀 → 会触发电脑侧指令守卫；步骤仍应留在有 programmer 技能的设备。
+    instruction: '写代码实现一个导出功能，用 python 脚本把 data 目录的 csv 合并成 xlsx',
+  });
+  const step1Id = parent.childTaskIds[0];
+  const first = await waitFor(
+    async () => {
+      const task = await getTask(env, step1Id);
+      return task.status === 'assigned' ? task : null;
+    },
+    { label: '第一步派发到有 programmer 技能的设备' },
+  );
+  assert.equal(first.assignedDeviceId, coder.deviceId);
+  assert.equal(first.requirements.deviceId, null, '步骤文案里的「本机」不应写进 requirements.deviceId');
+  assert.deepEqual(first.requirements.skills, ['programmer']);
+});
+
 test('GET/PUT /api/routing-rules：写文件后立即生效、非法规则被拒绝', async (t) => {
   const env = await startTestHub(t);
   const empty = await request(env.base, 'GET', '/api/routing-rules', { headers: adminHeaders(env) });
