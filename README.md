@@ -230,7 +230,7 @@ super-butler/
 ├─ android/                # APK project + manual build pipeline
 ├─ dist/                   # built artifacts: BattleStar-0.1.10.apk, icon-512.png
 ├─ scripts/                # demo.js / smoke-test.js / simulate-devices.js / screenshots
-├─ docs/                   # INSTALL / WORKER-SETUP / PROTOCOL / ARCHITECTURE / DEPLOY / APK / ...
+├─ docs/                   # INSTALL / WORKER-SETUP / PROTOCOL / ARCHITECTURE / DEPLOY / GIT-HISTORY-SANITIZE / APK / ...
 ├─ CREDITS.md
 ├─ LICENSE                 # MIT
 └─ package.json            # npm scripts (no dependencies)
@@ -426,7 +426,7 @@ The built-in coding workflow is three steps: *develop on the coding machine → 
 - Tokens live in `hub/data/state.json` (gitignored); phone tokens stay in app-private SharedPreferences; user data is rendered as text to avoid XSS.
 - Private keys for the DSH plugin go to Harness credentials when available, otherwise to `<dataDir>/plugin-secrets.json` (0600, under gitignored `hub/data/`).
 - Mika keeps payment, OTP, login and phone-takeover steps behind human confirmation; remote tasks never auto-approve them.
-- More: `docs/PROTOCOL.md`, `docs/DEPLOY.md`.
+- More: `docs/PROTOCOL.md`, `docs/DEPLOY.md`, `docs/GIT-HISTORY-SANITIZE.md` (脱敏与历史重写).
 
 ## Known limitations
 

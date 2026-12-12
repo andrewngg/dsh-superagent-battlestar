@@ -274,7 +274,7 @@ super-butler/
 ├─ android/                # APK 工程 + 手工构建流水线
 ├─ dist/                   # 构建产物：BattleStar-0.1.10.apk、icon-512.png
 ├─ scripts/                # demo.js / smoke-test.js / simulate-devices.js
-├─ docs/                   # INSTALL / WORKER-SETUP / PROTOCOL / ARCHITECTURE / DEPLOY / APK / SECOND-MACHINE / MIKA-PHONE / DSH-PLUGIN
+├─ docs/                   # INSTALL / WORKER-SETUP / PROTOCOL / ARCHITECTURE / DEPLOY / GIT-HISTORY-SANITIZE / APK / SECOND-MACHINE / MIKA-PHONE / DSH-PLUGIN
 ├─ CREDITS.md              # 第三方来源、许可证、商标与 AGPL 合规说明
 ├─ LICENSE                 # MIT
 └─ package.json            # npm scripts（无依赖）
@@ -528,7 +528,7 @@ task-records/
 - 令牌保存于 `hub/data/state.json`（gitignore）；手机令牌存应用私有 SharedPreferences；前端用户数据按文本渲染避免 XSS。
 - DSH 插件中的私人密钥优先存入 Harness credentials 服务（非项目文件）；若该服务在插件运行期不可用（如 Harness 升级后 provider 尚未激活），插件会退回写入 `<dataDir>/plugin-secrets.json`（0600，位于已 gitignore 的 `hub/data/`），并在设置页标注「本机文件」；不要提交 `.env`、`hub/data`、设备状态或签名密钥。
 - 手机 Mika 的支付、验证码、登录与手机接管保留人工确认，远程任务不会自动批准。
-- 详细边界：[docs/PROTOCOL.md](docs/PROTOCOL.md)、[docs/DEPLOY.md](docs/DEPLOY.md)。
+- 详细边界：[docs/PROTOCOL.md](docs/PROTOCOL.md)、[docs/DEPLOY.md](docs/DEPLOY.md)、[docs/GIT-HISTORY-SANITIZE.md](docs/GIT-HISTORY-SANITIZE.md)（推送前脱敏与历史重写）。
 
 ## 已知限制
 

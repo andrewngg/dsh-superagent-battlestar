@@ -226,3 +226,11 @@ curl -X POST http://192.168.1.10:7317/api/tasks \
 | 任务一直 queued | 看 `task.route.excluded` 的原因（缺 model/skill、设备离线、满载） |
 | 任务失败 | 看任务事件时间线与设备代理日志；执行器命令模板是否正确 |
 | 令牌泄露 | 停止 Hub，删除 `hub/data/state.json` 中对应令牌/重新生成（所有手机需重新输入） |
+
+## 7. 仓库运维（脱敏与历史）
+
+推送前或转公开前，需要把本机用户名、真实设备 ID、内网 IP、个人邮箱从**工作树和提交历史**里清掉：
+
+- 流程、替换规则格式、验证与回退：见 [GIT-HISTORY-SANITIZE.md](GIT-HISTORY-SANITIZE.md)。
+- 要点：先在仓库外 `git bundle --all` 备份，再用 `git-filter-repo` 的 `--replace-text` / `--replace-message` / `--mailmap` 重写，重扫 0 命中后 `--force` 推送；协作者需重新 clone。
+- GitHub 对 force push 后的旧提交对象会保留一段时间（可经直接 SHA 的 URL 访问），真正要物理清除需联系 GitHub Support；真凭证泄露必须先轮换，而不是只删历史。

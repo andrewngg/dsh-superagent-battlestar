@@ -43,3 +43,9 @@ tmp/
 screenshots/adb-test/
 screenshots/malaypro-smoke-*/
 screenshots/malaypro-tts*/
+
+# 历史重写临时物（备份 bundle、替换规则含原值，绝不入库）
+*.bundle
+git-filter-repo
+replacements.txt
+mailmap.txt
