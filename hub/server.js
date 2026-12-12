@@ -258,6 +258,8 @@ async function main() {
     gracefulRestart: isSelfRestart,
     restartHandler: (reason) => relaunchHub(hub, reason),
     recordDir: process.env.BUTLER_RECORD_DIR || path.join(__dirname, '..', 'task-records'),
+    // 规则文件不存在时启用内置编码流水线（BUTLER_ROUTING_DEFAULTS=0 关闭）。
+    defaultRoutingRules: process.env.BUTLER_ROUTING_DEFAULTS !== '0',
   };
   try {
     hub = isSelfRestart ? await startHubWithRetry(hubOptions) : await startHub(hubOptions);

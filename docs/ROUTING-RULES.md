@@ -1,133 +1,80 @@
-# 条件路由规则（Routing Rules）
+# 任务流水线（路由规则）
 
-BattleStar 的派发默认是「按需求匹配合适设备」。**路由规则**在这一步之前再加一层：
-用户可以写一份 JSON 规则，让某类任务**固定落到某台设备 / 某个模型 / 某个技能**，
-或者**自动展开成一条顺序流水线**（例如「本机程序员写 → 本机审查 → API 把关」）。
+BattleStar 的「路由规则」把一条任务在创建时展开成一条多步流水线：每一步是一台设备上的普通任务，
+步与步之间自动串行（第 n 步失败就停在那一步，后续不再执行）。
 
-规则文件默认在 `hub/data/routing-rules.json`（`hub/data` 已被 `.gitignore` 忽略，
-适合放本机专用规则）。文件按 mtime 热加载，保存后**下一条任务立即生效**，不需要重启 Hub。
+编码工作流默认是三步：
 
-也可以在建 Hub 时显式指定路径或直接传规则对象：
+1. **开发（编码机）**：有 `programmer` 技能的设备（本机 14B/7B 模型）克隆仓库、在 `dev/<sha6>` 分支写代码、跑验证、推送。
+2. **本机审查**：`code-review` 技能在同一台编码机上做只读审查（`git diff origin/main...origin/<分支>`），只列必须修的问题。
+3. **仓库验收（母机）**：母机主力模型（`deepseek-chat`）拉取分支、按目标验收，PASS 就 `gh pr create` + `gh pr merge --squash` 合并到 `main`；FAIL 保留分支并列出阻塞项。
 
-```js
-new Hub({ dataDir, routingRulesFile: 'D:/conf/rules.json' });
-new Hub({ dataDir, routingRules: [{ id: 'x', apply: { requirements: { tags: ['a'] } } }] });
-```
+## 仓库怎么来
 
-## 1. 文件结构
+规则里的 `pipeline.git.mode`：
 
-```json
-{
-  "version": 1,
-  "rules": [
-    {
-      "id": "coding-pipeline",
-      "name": "写代码流水线",
-      "enabled": true,
-      "when": {
-        "instruction": "(写|改|修|实现|重构).*(代码|脚本|功能)",
-        "project": ["job-seeker"],
-        "sources": ["user", "brain"],
-        "minChars": 8
-      },
-      "apply": {
-        "requirements": { "skills": ["programmer"], "tags": ["code"] },
-        "priority": 4,
-        "timeoutSec": 1800
-      },
-      "pipeline": {
-        "workdir": "C:/work/{{taskId}}",
-        "steps": [
-          {
-            "name": "本地编程",
-            "instruction": "{{instruction}}\n用 programmer 技能实现，完成后贴出改动文件清单与关键 diff。",
-            "requirements": { "skills": ["programmer"] },
-            "timeoutSec": 3600
-          },
-          {
-            "name": "本机审查",
-            "instruction": "审查上一步的实现：正确性、边界、安全，列出必须修的问题。",
-            "requirements": { "skills": ["code-review"] },
-            "timeoutSec": 900
-          }
-        ]
-      }
-    }
-  ]
-}
-```
-
-也可以直接写数组 `[{ ...rule }]`。校验失败时接口返回 400 和具体错误列表。
-
-### when（何时命中）
-
-| 字段 | 说明 |
+| mode | 行为 |
 | --- | --- |
-| `instruction` | 正则（不区分大小写），对任务指令做匹配 |
-| `project` | 项目名精确匹配（数组，任一命中即可） |
-| `sources` | `user` / `brain` / `plan` / `system`，不写表示全部 |
-| `minChars` | 指令最短长度（过滤「好」「继续」之类的短语） |
+| `auto`（默认） | 指令里没有仓库地址时，以 **Hub 机器的 gh 登录账号** 自动创建一个**私有**仓库 `<指令关键词>-<任务号后 6 位>`（中文指令退化成 `battlestar-<6 位>`）；有 `github.com/<owner>/<repo>` 地址则沿用（保持原可见性）。 |
+| `existing` | 只接受指令里写明的仓库地址，不会新建。 |
+| `none` | 不做仓库准备。 |
 
-按数组顺序匹配，**第一条命中的规则生效**。设备/模型配置写在规则里，任务本身不用改。
+`auto` 下每个仓库会生成一把**一次性 ed25519 部署密钥**（写权限），随任务下发给执行设备；流水线结束、被取消或失败后 Hub 自动从仓库删除该密钥。
+私钥只在 `/api/tasks/:id?token=...` 里露明文；快照、设备列表、SSE 都只有 `pipeline.git.keySet`/路径。设备上的 `_cleanupGitKey` 在任务结束后也会删本地私钥。
 
-### apply（改派发需求）
+### 凭据：默认用母机的 GitHub token
 
-- `apply.requirements`：可写 `deviceId`、`model`、`profile`、`skills`、`tags`、`project`、`hint`、`gateway`；
-- `apply.priority`（1-5）、`apply.timeoutSec`（30-86400）；
-- **只填空，不覆盖**：用户/大脑在任务里显式给了同名字段时以任务为准；`tags` 取并集。
+Hub 默认从**母机的 `gh auth token`** 取一个 token，随 `run_command` 的 `git` payload 一次性下发给编码机（不进任务正文、UI、SSE、state.json）。编码机用 HTTPS + 本仓库的 `credential.helper` 推送，**编码机本身不需要登录 GitHub**：
 
-### pipeline（顺序流水线）
+- 设备代理先克隆仓库并切好 `dev/<sha6>` 分支，再把 `origin` 改回干净地址（token 不留在 `.git/config`），并把 token 写进 `device-agent/.state/git-keys/<task>.token` 供 `git credential store` 使用；
+- 任务结束后设备代理删除 token 文件并 unset 仓库的 `credential.helper`；
+- Hub 重启后内存里的 token 丢失，会从 `gh auth token` 现取一次，不需要额外的保存步骤。
 
-命中带 `pipeline` 的规则时，不会把任务交给设备，而是建一个 `isPlan` 父任务，并按 `steps`
-展开成顺序子任务（最多 6 步）：
+想回到一次性部署密钥（例如编码机和母机不在同一个信任域）就把规则的 `pipeline.git.auth` 设成 `deploy-key`，此时编码机仍会用 `-c core.sshCommand=...` 的方式克隆/推送：
 
-1. 第 1 步立即派发；第 2 步起带 `planDependsOnTaskIds`，由依赖闸门挡住，**前一步结束才放行**；
-2. 前一步结束时，Hub 把「状态 + 结果摘要（≤1500 字）+ 产物清单」注入下一步指令
-   （`【上一步结果】…`），再放行；
-3. 前一步失败时，后续步骤保持 queued（与长任务拆分的「卡点」语义一致），
-   可以重试失败步骤后继续；
-4. 全部步骤完成后父任务自动 completed，父任务输出里带子任务数量。
+```
+-c core.sshCommand="ssh -i \"<私钥路径>\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no" \
+-c user.name="BattleStar Agent" -c user.email="agent@battlestar.local"
+```
 
-每步可用 `requirements` 指定设备/模型/技能；不写就继承任务本身的需求。
-`workdir` 可以写模板，展开后作为 `【工作目录】` 追加到每一步指令里（不改变设备默认工作目录）。
+并显式 `git push origin <分支>`，因为设备上可能还配着别的 GitHub 身份 / 443 端口 SSH。
 
-### 模板变量
+## 规则自检（`when` 怎么写才匹配）
 
-`{{instruction}}` 原任务指令、`{{workdir}}` 展开后的工作目录、`{{taskId}}` 父任务 id、
-`{{goalId}}` 目标 id、`{{ruleId}}` 规则 id。认不出的变量原样保留，并在任务事件里列出。
+规则只在**创建任务时**评估一次：
 
-## 2. 查看与编辑
+- `when.instruction`：正则（字符串）。对任务原文做匹配。模板里 `写|改|修|实现…` 这类动词是关键，没命中就不会展开。
+- `when.sources`：任务来源子集（`user` / `brain` / `api`）。
+- 命中多条规则时有优先级；**流水线子任务不会再被匹配**（避免无限嵌套）。
+- 子任务的设备只看步骤的 `requirements`（`skills` / `model` / `deviceId`），指令里点名的设备名、本地文件预检、电脑侧指令守卫都不会把步骤拽到别的机器（`ignoreMention` / `noHostGuard` / `noPreflight`）。
+
+模板变量：`{{instruction}}`、`{{repoWebUrl}}`、`{{repoUrl}}`、`{{repoBranch}}`、`{{repoBaseBranch}}`、`{{repoDir}}`、`{{repoName}}`、`{{repoVisibility}}`、`{{workdir}}`。认不出的变量原样保留并在父任务事件里提示。
+
+## 在界面上改规则
+
+Hub 控制台 → **开发** → **开发流水线**：
+
+- 上方列表是最近的流水线任务（仓库链接、分支、密钥状态、每一步的状态）。
+- 下方「路由规则」文本框直接编辑 JSON，**重新加载** 取当前生效规则，**保存规则** PUT 到 `/api/routing-rules`（文件 `hub/data/routing-rules.json`）。
+- 保存失败会显示具体字段错误（正则写错、模板变量写错、步骤缺 `instruction` 都会拒绝）。
+
+也可以走 API：
 
 ```bash
-# 读当前规则（含来源、是否存在、校验错误）
-curl -H "x-butler-token: <adminToken>" http://127.0.0.1:7317/api/routing-rules
-
-# 整体替换（写文件 + 热加载 + 广播 routing-rules.updated）
-curl -X PUT -H "x-butler-token: <adminToken>" -H "content-type: application/json" \
-  --data @hub/data/routing-rules.json http://127.0.0.1:7317/api/routing-rules
+curl -s -H "x-butler-token: $TOKEN" http://127.0.0.1:7317/api/routing-rules
+curl -s -X PUT -H "x-butler-token: $TOKEN" -H 'content-type: application/json' \
+  -d '{"rules":[ ... ]}' http://127.0.0.1:7317/api/routing-rules
 ```
 
-`GET` 返回 `file`、`source`（`inline` / `file` / `missing`）、`exists`、`updatedAt`、`errors`、`rules`。
+内置默认规则随代码发布（`hub/lib/routing-rules.js` 的 `DEFAULT_RULES`）；想恢复默认，删掉 `hub/data/routing-rules.json` 后重启 Hub。
 
-## 3. 设备侧技能透传
+## 排查
 
-带 `requirements.skills` 的任务会透传到设备代理：设备默认 `cli.skills` 与任务技能**合并去重**
-后作为 `hermes chat --skills a,b,c` 传给 Hermes（设备默认在前）。所以规则里写
-`requirements.skills: ["programmer"]` 就能让 Hermes 用该技能起会话，不需要改设备配置。
-
-> 注意：设备代理的改动需要重启代理（Hub 的 `POST /api/system/restart` 会给在线设备下发
-> `restart_agent`）才生效。
-
-## 4. 陷阱
-
-- **跨机器流水线拿不到文件**：不同设备的默认工作目录互不相通。跨设备时只能靠注入的
-  `【上一步结果】` 传递上下文；要让后一步看到文件，把它固定到同设备（`deviceId` 或同一
-  `skills`/`model`），或在第 1 步指令里要求把 diff/文件内容写进结果。
-- **模型/技能没人声明 = 任务一直排队**：`requirements.model` / `skills` 会按设备能力硬匹配，
-  规则里写的值必须是某台在线设备声明过的，否则任务 queued 到排队超时。
-- **规则只对新建任务生效**：改规则不影响已建任务。
-- **来源要收窄**：`when.sources` 不写时，夜间总结、目标跟进等系统任务也可能被展开成流水线，
-  一般建议写 `["user","brain"]`。
-- **步骤里的设备名不算数**：流水线子任务不解析「本机/某台机器」字样、也不做本地文件预检，
-  设备只由步骤 `requirements` 决定（避免「在本机实现」把代码任务拽到没有 programmer 技能的母机）。
-  要固定到某台机器，就在该步显式写 `"deviceId": "dev_xxx"`。
+| 现象 | 原因 / 处理 |
+| --- | --- |
+| 任务没有展开成流水线 | `when.instruction` 正则没命中；或规则 `enabled:false`；或该任务本身是流水线子任务。`GET /api/routing-rules` 看 `source` 与规则列表。 |
+| 任务停在「开发」这步 `queued` | 没有在线设备满足 `requirements.skills`（如 `programmer`）。`GET /api/devices` 看 capabilities；设备 tag 只是软过滤。 |
+| 仓库没自动创建 | Hub 机器的 `gh auth status` 未登录或没有 `repo` scope；`auto` 模式只建私有仓库。事件里会有「仓库准备失败」说明。 |
+| 推送 403 | 部署密钥被撤销（流水线已结束）或没有写权限；检查任务 JSON 的 `pipeline.git.revoked`。 |
+| 母机验收合并失败 | `gh` 未登录、PR 有冲突、或分支有保护规则；设备输出里会有 `gh pr merge` 的原始报错。 |
+| 想删掉自动建的测试仓库 | `gh repo delete <owner>/<repo> --yes`（需要 token 带 `delete_repo` scope，`gh auth refresh -h github.com -s delete_repo`）。 |

@@ -175,6 +175,30 @@ function normalizeStep(raw, index) {
   };
 }
 
+const GIT_MODES = ['auto', 'existing', 'none'];
+
+/** 流水线的 GitHub 工作流选项：仓库怎么来、建成私有还是公开、分支前缀。 */
+function normalizeGit(raw, prefix = 'pipeline.git') {
+  const errors = [];
+  if (raw === undefined || raw === null || raw === false) return { value: null, errors };
+  if (!isPlainObject(raw)) return { value: null, errors: [`${prefix} 必须是对象`] };
+  const mode = cleanText(raw.mode, 10) || 'auto';
+  if (!GIT_MODES.includes(mode)) errors.push(`${prefix}.mode 只能是 ${GIT_MODES.join('/')}`);
+  const visibility = cleanText(raw.visibility, 10) || 'private';
+  if (!['private', 'public'].includes(visibility)) errors.push(`${prefix}.visibility 只能是 private/public`);
+  const owner = cleanText(raw.owner, 39);
+  if (owner && !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(owner)) errors.push(`${prefix}.owner 不是合法 GitHub 账号名`);
+  const repo = cleanText(raw.repo, 120);
+  if (repo && !/^([A-Za-z0-9][A-Za-z0-9-]{0,38}\/)?[A-Za-z0-9._-]{1,100}$/.test(repo)) {
+    errors.push(`${prefix}.repo 需是 name 或 owner/name`);
+  }
+  const branchPrefix = (cleanText(raw.branchPrefix, 20) || 'dev').replace(/[^A-Za-z0-9._-]/g, '') || 'dev';
+  return {
+    value: { mode, visibility, owner, repo, branchPrefix },
+    errors,
+  };
+}
+
 function normalizePipeline(raw) {
   const errors = [];
   if (!isPlainObject(raw)) return { value: null, errors: ['pipeline 必须是对象'] };
@@ -188,7 +212,12 @@ function normalizePipeline(raw) {
     if (normalized.value) steps.push(normalized.value);
   });
   const workdir = cleanText(raw.workdir, MAX_WORKDIR);
-  return { value: steps.length ? { workdir, steps } : null, errors };
+  const git = normalizeGit(raw.git);
+  errors.push(...git.errors);
+  if (git.value && git.value.mode !== 'none' && !steps.length) {
+    errors.push('pipeline.git 需要至少 1 个步骤');
+  }
+  return { value: steps.length ? { workdir, steps, git: git.value } : null, errors };
 }
 
 /**
@@ -379,16 +408,76 @@ function applyToTask(rule, value, rawInput = {}) {
   return { requirements, priority, timeoutSec, note };
 }
 
+/** 内置默认规则：规则文件不存在时可用（真实 Hub 默认启用，测试默认关闭）。 */
+const DEFAULT_RULES = [
+  {
+    id: 'coding-pipeline',
+    name: '写代码流水线（编码机开发 → 本机审查 → 母机仓库验收合并）',
+    enabled: true,
+    when: {
+      instruction: '(写|改|修|实现|重构|新增)(一下|一个|个|个小的)?[^。\\n]{0,40}(代码|脚本|功能|模块|页面|接口|项目|应用|工具)|(代码|脚本|仓库)(审查|优化|重构|验收)',
+      sources: ['user', 'brain'],
+    },
+    apply: { requirements: {}, priority: 0, timeoutSec: 0 },
+    pipeline: {
+      workdir: '',
+      git: { mode: 'auto', visibility: 'private', owner: '', repo: '', branchPrefix: 'dev' },
+      steps: [
+        {
+          name: '开发（编码机）',
+          instruction: [
+            '{{instruction}}',
+            '',
+            '【开发要求】',
+            '1. 仓库：{{repoWebUrl}}；工作分支 {{repoBranch}}，基线 main（不要直接在 main 上提交）。',
+            '2. 代码写进任务开头【Git 仓库】块给出的「仓库目录」（设备代理可能已经克隆并切好分支）；已有仓库就先拉最新再改。',
+            '3. 完成后提交并推送到 {{repoBranch}}，贴 `git log -1 --stat` 与关键 diff 摘要。',
+            '4. 能验证就实际跑（测试/运行命令）并贴结果；跑不了要说明原因。',
+          ].join('\n'),
+          requirements: { skills: ['programmer'] },
+          timeoutSec: 2400,
+        },
+        {
+          name: '本机审查',
+          instruction: [
+            '审查第 1 步推到 {{repoBranch}} 的改动（相对 main）：正确性、边界条件、错误处理、安全、可读性。',
+            '用 code-review 技能在本机 7B 上做；先按【Git 仓库】块给出的目录 git fetch，再用 `git diff origin/main...origin/{{repoBranch}}` 看真实改动。',
+            '只列必须修的问题：文件:行 → 问题 → 修法。不要重复贴整段代码。',
+          ].join('\n'),
+          requirements: { skills: ['code-review'] },
+          timeoutSec: 900,
+        },
+        {
+          name: '仓库验收（母机）',
+          instruction: [
+            '你是仓库验收人。仓库：{{repoWebUrl}}；分支：{{repoBranch}}（本机已登录 gh）。',
+            '1. 拉取仓库与分支改动（gh repo clone / git fetch）。',
+            '2. 对照任务目标验收：功能是否实现、改动是否越界、测试/运行证据是否可信、有无安全问题。',
+            '3. PASS：`gh pr create --fill --head {{repoBranch}} --base main`（已存在则复用），再 `gh pr merge --squash --delete-branch` 合并到 main，输出合并 commit 与仓库链接。',
+            '4. FAIL：不要合并；列出必须修的阻塞项与建议，保留分支。',
+            '最后一行固定输出：PASS 或 FAIL + 仓库链接。',
+          ].join('\n'),
+          requirements: { model: 'deepseek-chat' },
+          timeoutSec: 1200,
+        },
+      ],
+    },
+  },
+];
+
 module.exports = {
   MAX_RULES,
   MAX_STEPS,
   MAX_INSTRUCTION,
   MAX_WORKDIR,
   SOURCES,
+  DEFAULT_RULES,
+  GIT_MODES,
   validate,
   loadFile,
   matchRule,
   expandTemplate,
   applyToTask,
   normalizeRule,
+  normalizeGit,
 };

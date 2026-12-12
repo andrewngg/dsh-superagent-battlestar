@@ -5180,3 +5180,26 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
   .goal-compact-next .goal-compact-text { flex: 1 1 auto; -webkit-line-clamp: 3; }
   .goal-compact-next .goal-compact-actions { flex: 1 1 100%; margin-left: 0; justify-content: flex-end; }
 }
+
+/* ---------------------------------------------------------------- 开发流水线 */
+.section-pipeline .pipeline-source { font-size: 12px; color: var(--text-mute); white-space: nowrap; }
+.pipeline-runs { display: grid; gap: 10px; margin: 4px 0 14px; }
+.pipeline-empty { font-size: 13px; color: var(--text-mute); padding: 10px 0; }
+.pipeline-run { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 10px 12px; background: rgba(124, 140, 255, 0.05); }
+.pipeline-run-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pipeline-run-title { font-weight: 600; flex: 1 1 220px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pipeline-run-state { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line-strong); color: var(--text-dim); }
+.pipeline-run-state.is-done { color: var(--green); border-color: rgba(70, 227, 160, 0.4); }
+.pipeline-run-state.is-failed { color: var(--red); border-color: rgba(255, 111, 135, 0.4); }
+.pipeline-run-state.is-running { color: var(--cyan); border-color: rgba(86, 212, 255, 0.4); }
+.pipeline-run-meta { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 6px; font-size: 12px; color: var(--text-mute); }
+.pipeline-run-meta a { color: var(--accent-soft); text-decoration: none; }
+.pipeline-run-meta a:hover { text-decoration: underline; }
+.pipeline-steps { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.pipeline-step { font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--text-dim); }
+.pipeline-step.is-done { color: var(--green); border-color: rgba(70, 227, 160, 0.35); }
+.pipeline-step.is-failed { color: var(--red); border-color: rgba(255, 111, 135, 0.35); }
+.pipeline-step.is-active { color: var(--cyan); border-color: rgba(86, 212, 255, 0.45); }
+.pipeline-rules { margin-top: 4px; border-top: 1px solid var(--line); padding-top: 10px; }
+.pipeline-rules summary { cursor: pointer; font-size: 13px; color: var(--text-dim); }
+.pipeline-rules-json { width: 100%; margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; background: rgba(6, 9, 20, 0.72); color: var(--text); border: 1px solid var(--line-strong); border-radius: var(--radius-sm); padding: 10px; resize: vertical; }

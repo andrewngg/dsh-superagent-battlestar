@@ -258,6 +258,12 @@ curl -X POST -H "X-Butler-Token: <admin-token>" http://<hub-ip>:7317/api/tasks/<
 # live events (SSE)
 curl -N "http://<hub-ip>:7317/api/events?token=<admin-token>"
 
+# routing rules / pipelines: read or replace the rule set
+curl -H "X-Butler-Token: <admin-token>" http://<hub-ip>:7317/api/routing-rules
+curl -X PUT -H "X-Butler-Token: <admin-token>" -H "Content-Type: application/json" \
+  -d '{"rules":[{"id":"coding-pipeline","name":"…","when":{"instruction":"…"},"pipeline":{"git":{"mode":"auto"},"steps":[…]}}]}' \
+  http://<hub-ip>:7317/api/routing-rules
+
 # system self-restart (ask agents to restart, then re-exec the hub; running tasks are re-queued)
 curl -X POST -H "X-Butler-Token: <admin-token>" http://<hub-ip>:7317/api/system/restart
 
@@ -390,6 +396,18 @@ The same job should go to the machine that already knows the context:
 - project affinity is stored in `state.json` (`routing.projectAffinity`) and survives restarts;
 - devices also earn **auto tags** for projects they have completed, and project labels used in task requirements become project aliases;
 - a pinned device that merely lacks a tag is scored without tags, but missing models/skills still exclude it.
+
+## Task pipelines (routing rules)
+
+A routing rule can expand one task into a **pipeline**: a series of steps, each a normal task on a device, run one after another (a failed step stops the rest).
+
+The built-in coding workflow is three steps: *develop on the coding machine → review on the same machine → accept and merge from the main machine*. The worker machine owns the repository work; the main machine only reviews and merges.
+
+- **Repository**: with `pipeline.git.mode = "auto"` the hub creates a **private** GitHub repository (`battlestar-<task>`) through the main machine's `gh` login when the instruction does not name one; an explicit `github.com/<owner>/<repo>` is reused as-is. Every run gets a **one-time ed25519 deploy key** (write access) that is delivered to the worker and **deleted from the repository** when the pipeline finishes, fails or is cancelled.
+- **No credentials in task bodies**: the private key is written to the worker's `git-keys/<task>.ed25519` and referenced in the instruction; the full detail view (`/api/tasks/:id?token=…`) is the only API that returns it. Snapshots, SSE and device views only expose `keySet`/paths.
+- **Step routing**: a step's device is chosen from its own `requirements` (`skills`, `model`, `deviceId`); device names mentioned in the instruction, local-file preflight and the host-only guard are ignored for pipeline children (`ignoreMention`, `noPreflight`, `noHostGuard`), so a step asking for the `programmer` skill does not get pinned to the main machine.
+- **Editing rules**: console → **Developer → Development pipeline** shows recent runs (repo link, branch, key state, per-step status) and a JSON editor that saves to `hub/data/routing-rules.json`; `GET/PUT /api/routing-rules` does the same over HTTP. Delete the file and restart to restore the built-in defaults.
+- Details and troubleshooting: [`docs/ROUTING-RULES.md`](docs/ROUTING-RULES.md).
 
 ## Multilingual UI
 

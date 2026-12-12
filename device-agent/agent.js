@@ -20,7 +20,7 @@
 const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 
 const { discover, loadConfig, AGENT_VERSION } = require('./lib/discovery');
 const { createExecutor, makeProgressThrottle } = require('./lib/executors');
@@ -935,6 +935,189 @@ class Agent {
     }
   }
 
+  /**
+   * GitHub 流水线：把 Hub 下发的仓库信息落成本机私钥文件，并把可直接复制的 git 命令
+   * 预处理进指令（设备侧不依赖任何全局 git 凭据）。
+   */
+  _materializeGit(task) {
+    const git = isPlainObject(task.git) ? task.git : null;
+    if (!git || !git.url) return;
+    const base = (this.config
+      && this.config.executor
+      && this.config.executor.cli
+      && nonEmptyString(this.config.executor.cli.workdir))
+      || this.config.cwd
+      || process.cwd();
+    const repoName = String(git.repoName || (git.fullName || '').split('/').pop() || 'repo')
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .slice(0, 80);
+    const repoDir = path.join(base, 'repos', repoName);
+    if (git.auth === 'token' && git.token) {
+      this._materializeGitToken(task, git, { repoDir, base });
+      return;
+    }
+    const lines = [
+      '【Git 仓库】',
+      `仓库：${git.webUrl || git.url}（工作分支 ${git.branch}，基线 ${git.baseBranch || 'main'}）`,
+      `仓库目录：${repoDir}`,
+    ];
+    if (git.key) {
+      const keyDir = path.join(this.stateDir, 'git-keys');
+      try {
+        fs.mkdirSync(keyDir, { recursive: true });
+        const keyPath = path.join(keyDir, `${String(task.id).replace(/[^A-Za-z0-9_-]/g, '_')}.ed25519`);
+        // Windows 的 ssh 也能读 LF；统一成 LF 避免 "invalid format"。
+        fs.writeFileSync(keyPath, String(git.key).replace(/\r\n/g, '\n'), { mode: 0o600 });
+        task.gitKeyPath = keyPath;
+        const sshCmd = `ssh -i "${keyPath}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no`;
+        const gitOpts = `-c core.sshCommand="${sshCmd}" -c user.name="${git.userName || 'BattleStar Agent'}" -c user.email="${git.userEmail || 'agent@battlestar.local'}"`;
+        lines.push(
+          `私钥：${keyPath}（本任务专用，禁止把私钥内容写进文件/日志/提交；任务结束后 Hub 会撤销）`,
+          `git 选项（每条 git 命令都要带）：${gitOpts}`,
+          '首次进入仓库：',
+          `  git ${gitOpts} clone "${git.url}" "${repoDir}"`,
+          `  若分支不存在：cd "${repoDir}" && git ${gitOpts} checkout -b ${git.branch}`,
+          `  若分支已存在：cd "${repoDir}" && git ${gitOpts} fetch origin && git ${gitOpts} checkout ${git.branch} && git ${gitOpts} pull --ff-only origin ${git.branch}`,
+          `之后在 "${repoDir}" 里改代码：git ${gitOpts} add -A && git ${gitOpts} commit -m "<说明>" && git ${gitOpts} push -u origin ${git.branch}`,
+          `不要 push 到 ${git.baseBranch || 'main'}（基线由验收步合并）。`,
+        );
+      } catch (err) {
+        lines.push(`私钥落盘失败：${err && err.message ? err.message : err}（git 操作可能无法推送，请在输出里说明）`);
+      }
+    } else {
+      lines.push('本任务没有附带仓库私钥（只读查看或仓库由验收步处理）。');
+    }
+    task.gitInfo = {
+      repoDir,
+      branch: git.branch,
+      baseBranch: git.baseBranch || 'main',
+      webUrl: git.webUrl || '',
+    };
+    task.instruction = `${lines.join('\n')}\n\n${task.instruction}`;
+  }
+
+  /**
+   * token 认证（默认）：设备用母机下发的 GitHub token 走 HTTPS 操作仓库。
+   * 设备代理负责克隆 + 配置仓库本地 credential store，模型只做 add/commit/push，
+   * 不需要任何 GitHub 账号；token 文件在任务结束时删除（相当于一次性凭据）。
+   */
+  _materializeGitToken(task, git, { repoDir, base }) {
+    const credDir = path.join(this.stateDir, 'git-keys');
+    const tokenFile = path.join(credDir, `${String(task.id).replace(/[^A-Za-z0-9_-]/g, '_')}.token`);
+    const cleanUrl = git.httpsUrl || git.url;
+    const branch = String(git.branch || 'dev');
+    let baseBranch = String(git.baseBranch || 'main');
+    const lines = [
+      '【Git 仓库】',
+      `仓库：${git.webUrl || cleanUrl}（工作分支 ${branch}，基线 ${baseBranch}）`,
+      `仓库目录：${repoDir}`,
+    ];
+    try {
+      fs.mkdirSync(credDir, { recursive: true });
+      fs.writeFileSync(tokenFile, `https://x-access-token:${git.token}@github.com\n`, { mode: 0o600 });
+      task.gitTokenPath = tokenFile;
+      if (!fs.existsSync(repoDir)) {
+        const urlWithToken = String(cleanUrl).replace(/^https:\/\//, `https://x-access-token:${git.token}@`);
+        // 显式清空 credential.helper：避免本机 Git Credential Manager 弹窗/等待（token 已在 URL 里）。
+        const clone = this._gitSync(['-c', 'credential.helper=', 'clone', '--quiet', urlWithToken, repoDir], { cwd: base });
+        if (!clone.ok) throw new Error(`git clone 失败：${(clone.stderr || clone.error || '').toString().slice(0, 300)}`);
+        // 克隆完立刻把 origin 改回干净地址，避免 token 留在 .git/config 里。
+        this._gitSync(['remote', 'set-url', 'origin', cleanUrl], { cwd: repoDir });
+      }
+      const fetched = this._gitSync(['fetch', '--quiet', 'origin', '--prune'], { cwd: repoDir });
+      if (!fetched.ok) throw new Error(`git fetch 失败：${(fetched.stderr || fetched.error || '').toString().slice(0, 300)}`);
+      const remoteBranch = this._gitSync(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`], { cwd: repoDir });
+      // 基线分支容错：Hub 给的 baseBranch 不存在时按 master/main 兜底（老仓库默认分支可能不是 main）。
+      let baseRef = null;
+      for (const candidate of [...new Set([baseBranch, 'master', 'main'])]) {
+        const exists = this._gitSync(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${candidate}`], { cwd: repoDir });
+        if (exists.ok) {
+          baseRef = candidate;
+          break;
+        }
+      }
+      if (baseRef) baseBranch = baseRef;
+      const startPoint = remoteBranch.ok ? `origin/${branch}` : (baseRef ? `origin/${baseRef}` : null);
+      const checkoutArgs = startPoint
+        ? ['checkout', '--quiet', '-B', branch, startPoint]
+        : ['checkout', '--quiet', '--orphan', branch];
+      const checkout = this._gitSync(checkoutArgs, { cwd: repoDir });
+      if (!checkout.ok) throw new Error(`git checkout ${branch} 失败：${(checkout.stderr || checkout.error || '').toString().slice(0, 300)}`);
+      const credOk = this._gitSync(['config', 'credential.helper', `store --file="${tokenFile.replace(/\\/g, '/')}"`], { cwd: repoDir });
+      if (!credOk.ok) throw new Error(`配置 git 凭据失败：${(credOk.stderr || credOk.error || '').toString().slice(0, 300)}`);
+      this._gitSync(['config', 'user.name', git.userName || 'BattleStar Agent'], { cwd: repoDir });
+      this._gitSync(['config', 'user.email', git.userEmail || 'agent@battlestar.local'], { cwd: repoDir });
+      lines.push(
+        '仓库已由设备代理克隆并切好分支，凭据已配置在本仓库（任务结束自动删除；禁止把 token/凭据写进代码、README、提交或日志）。',
+        '后续步骤：',
+        `  cd "${repoDir}"`,
+        `  git add -A && git commit -m "<说明>" && git push origin ${branch}`,
+        `不要 push 到 ${baseBranch}（基线由验收步合并）。`,
+      );
+    } catch (err) {
+      lines.push(`仓库准备失败：${err && err.message ? err.message : err}（请在输出里说明，不要尝试其它推送方式）`);
+    }
+    task.gitInfo = {
+      repoDir,
+      branch,
+      baseBranch,
+      webUrl: git.webUrl || '',
+    };
+    task.instruction = `${lines.join('\n')}\n\n${task.instruction}`;
+  }
+
+  /** 同步跑一条 git 命令（设备侧 git 已在本机，不依赖全局凭据）。 */
+  _gitSync(args, { cwd } = {}) {
+    try {
+      const result = spawnSync(this.config.gitCommand || 'git', args, {
+        cwd,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+        encoding: 'utf8',
+        timeout: 180000,
+        windowsHide: true,
+      });
+      const ok = result.status === 0;
+      if (!ok) {
+        this.log.warn(`git ${args[0]} 失败：${String(result.stderr || (result.error && result.error.message) || '').slice(0, 300)}`);
+      }
+      return {
+        ok,
+        stdout: result.stdout || '',
+        stderr: result.stderr || '',
+        error: result.error ? result.error.message : null,
+      };
+    } catch (err) {
+      return { ok: false, stdout: '', stderr: '', error: err && err.message ? err.message : String(err) };
+    }
+  }
+
+  /** 任务结束后删掉本任务凭据（部署私钥 / token 文件，远程密钥由 Hub 在流水线结束时撤销）。 */
+  _cleanupGitKey(task) {
+    if (!task) return;
+    if (task.gitKeyPath) {
+      try {
+        if (fs.existsSync(task.gitKeyPath)) fs.unlinkSync(task.gitKeyPath);
+      } catch (err) {
+        this.log.warn(`删除 git 私钥失败：${err && err.message ? err.message : err}`);
+      }
+    }
+    if (task.gitTokenPath) {
+      const repoDir = task.gitInfo && task.gitInfo.repoDir;
+      try {
+        if (repoDir && fs.existsSync(repoDir)) {
+          this._gitSync(['config', '--unset', 'credential.helper'], { cwd: repoDir });
+        }
+      } catch (err) {
+        this.log.warn(`清除 git 凭据配置失败：${err && err.message ? err.message : err}`);
+      }
+      try {
+        if (fs.existsSync(task.gitTokenPath)) fs.unlinkSync(task.gitTokenPath);
+      } catch (err) {
+        this.log.warn(`删除 git token 文件失败：${err && err.message ? err.message : err}`);
+      }
+    }
+  }
+
   _taskFromCommand(command) {
     const payload = isPlainObject(command.payload) ? command.payload : {};
     const context = isPlainObject(payload.context) ? payload.context : {};
@@ -952,6 +1135,8 @@ class Agent {
       attempt: Number.isFinite(payload.attempt) ? payload.attempt : null,
       context,
       parentTaskId,
+      // GitHub 流水线：仓库信息 + 本任务部署私钥（由 _materializeGit 落盘并写进指令）。
+      git: isPlainObject(payload.git) ? payload.git : null,
       attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
       threadId: typeof payload.threadId === 'string' ? payload.threadId : '',
       replyToTaskId: typeof payload.replyToTaskId === 'string' ? payload.replyToTaskId : null,
@@ -1039,6 +1224,8 @@ class Agent {
 
     const task = this._taskFromCommand(command);
     this._materializeAttachments(task);
+    // GitHub 流水线：把仓库/私钥写成可直接执行的 git 命令块（放在附件说明之后、任务正文之前）。
+    this._materializeGit(task);
     const context = isPlainObject(task.context) ? task.context : {};
     const contextParts = [];
     // 计划子任务：还原主任务目标与自己在计划中的位置，避免被设备级 promptPrefix 带偏。
@@ -1223,6 +1410,7 @@ class Agent {
     } finally {
       if (keepaliveTimer) clearInterval(keepaliveTimer);
       if (record.timeoutTimer) clearTimeout(record.timeoutTimer);
+      this._cleanupGitKey(record.task);
       this.running.delete(taskId);
       this.taskIdIndex.delete(taskId);
       this.ackedTasks.delete(taskId);

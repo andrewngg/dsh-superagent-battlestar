@@ -11644,6 +11644,139 @@
     return 'DSH 等待执行…';
   }
 
+  /* ---------------------------------------------------------------- 开发流水线
+   * 展示「规则命中 → GitHub 仓库 → 各步状态」，并允许直接编辑路由规则 JSON。
+   * 规则读取按需进行（切到开发分类 / 展开规则面板），避免每次快照重建覆盖正在编辑的文本。
+   */
+  const pipelineState = { rulesLoaded: false, runsSig: '' };
+
+  function pipelineStepStatus(child) {
+    if (!child) return 'is-pending';
+    if (child.status === 'completed') return 'is-done';
+    if (child.status === 'failed') return 'is-failed';
+    if (child.status === 'running' || child.status === 'assigned') return 'is-active';
+    return 'is-pending';
+  }
+
+  function pipelineRunState(steps) {
+    if (steps.some((step) => step && step.status === 'failed')) return { cls: 'is-failed', label: '有步骤失败' };
+    if (steps.length && steps.every((step) => step && step.status === 'completed')) {
+      return { cls: 'is-done', label: '已合并验收' };
+    }
+    return { cls: 'is-running', label: '进行中' };
+  }
+
+  function renderPipelineRuns() {
+    const box = $('#pipeline-runs');
+    if (!box) return;
+    const runs = state.tasks.filter((task) => task && task.isPlan && task.pipeline && task.pipeline.steps);
+    if (!runs.length) {
+      const empty = '<div class="pipeline-empty">还没有开发流水线。发出「写代码实现…」这类任务就会自动创建仓库并展开流水线。</div>';
+      if (pipelineState.runsSig !== 'empty') {
+        box.innerHTML = empty;
+        pipelineState.runsSig = 'empty';
+      }
+      return;
+    }
+    const sig = runs
+      .map((task) => `${task.id}:${task.status}:${(task.childTaskIds || []).join(',')}`)
+      .concat(runs.map((task) => String((task.pipeline.git || {}).revoked)))
+      .join('|');
+    if (sig === pipelineState.runsSig) return;
+    pipelineState.runsSig = sig;
+    box.innerHTML = runs
+      .map((task) => {
+        const git = task.pipeline.git || {};
+        const children = (task.childTaskIds || []).map((id) => state.tasks.find((item) => item && item.id === id));
+        const steps = task.pipeline.steps.map((step, index) => ({ name: step.name, task: children[index] }));
+        const overall = pipelineRunState(children);
+        const chips = steps
+          .map((step, index) => {
+            const status = pipelineStepStatus(step.task);
+            const title = step.task ? escapeHtml(String(step.task.status)) : 'queued';
+            return `<span class="pipeline-step ${status}" title="${title}">${index + 1}. ${escapeHtml(step.name)}</span>`;
+          })
+          .join('');
+        const repo = git.fullName
+          ? `<a href="${escapeHtml(git.webUrl || '#')}" target="_blank" rel="noopener">${escapeHtml(git.fullName)}</a>`
+          : '仓库未创建';
+        const branch = git.branch ? `<span>分支 ${escapeHtml(git.branch)}</span>` : '';
+        const keyState = git.revoked ? '部署密钥已撤销' : '部署密钥使用中';
+        const ruleName = task.pipeline.ruleName || task.pipeline.ruleId || '';
+        return `
+          <div class="pipeline-run">
+            <div class="pipeline-run-head">
+              <span class="pipeline-run-title" title="${escapeHtml(task.instruction || '')}">${escapeHtml(task.instruction || '')}</span>
+              <span class="pipeline-run-state ${overall.cls}">${overall.label}</span>
+            </div>
+            <div class="pipeline-run-meta">
+              <span>${escapeHtml(ruleName)}</span>${repo}${branch}<span>${keyState}</span>
+            </div>
+            <div class="pipeline-steps">${chips}</div>
+          </div>`;
+      })
+      .join('');
+  }
+
+  function setPipelineStatus(text, tone = '') {
+    const el = $('#pipeline-rules-status');
+    if (!el) return;
+    el.textContent = text || '';
+    el.dataset.tone = tone || '';
+  }
+
+  async function loadPipelineRules({ force = false } = {}) {
+    const area = $('#pipeline-rules-json');
+    if (!area) return;
+    if (pipelineState.rulesLoaded && !force) return;
+    try {
+      const res = await api('/api/routing-rules', { timeout: 15000 });
+      const rules = arr(res && res.rules);
+      const json = `${JSON.stringify({ version: 1, rules }, null, 2)}\n`;
+      pipelineState.rulesLoaded = true;
+      area.value = json;
+      const sourceEl = $('#pipeline-source');
+      if (sourceEl) {
+        const labels = { defaults: '内置规则', file: '规则文件', missing: '未配置', inline: '内置' };
+        sourceEl.textContent = `${labels[res && res.source] || '未知'} · ${rules.length} 条`;
+      }
+      if (arr(res && res.errors).length) setPipelineStatus(arr(res.errors).join('；'), 'error');
+      else setPipelineStatus('');
+    } catch (err) {
+      setPipelineStatus(`读取规则失败：${err.message}`, 'error');
+    }
+  }
+
+  async function savePipelineRules() {
+    const area = $('#pipeline-rules-json');
+    if (!area) return;
+    let payload;
+    try {
+      payload = JSON.parse(area.value);
+    } catch (err) {
+      setPipelineStatus(`JSON 解析失败：${err.message}`, 'error');
+      return;
+    }
+    const rules = Array.isArray(payload) ? payload : (payload && payload.rules);
+    if (!Array.isArray(rules)) {
+      setPipelineStatus('规则必须是数组，或 { rules: [...] }', 'error');
+      return;
+    }
+    setPipelineStatus('保存中…');
+    try {
+      const res = await api('/api/routing-rules', { method: 'PUT', body: { version: 1, rules }, timeout: 20000 });
+      pipelineState.rulesLoaded = true;
+      area.value = `${JSON.stringify({ version: 1, rules: arr(res && res.rules) }, null, 2)}\n`;
+      const sourceEl = $('#pipeline-source');
+      if (sourceEl) sourceEl.textContent = `规则文件 · ${arr(res && res.rules).length} 条`;
+      setPipelineStatus(`已保存 ${arr(res && res.rules).length} 条规则，立即生效`, 'ok');
+      toast('路由规则已保存并生效', 'success');
+    } catch (err) {
+      setPipelineStatus(`保存失败：${err.message}`, 'error');
+    }
+  }
+
+
   async function cancelDevJob() {
     if (!devState.busy) return;
     const jobId = devState.jobId;
@@ -11881,7 +12014,10 @@
       const body = $('#settings-inline-body');
       if (body) body.replaceChildren(buildSettings());
     }
-    if (next === 'developer') void resumeDevJob();
+    if (next === 'developer') {
+      void resumeDevJob();
+      void loadPipelineRules();
+    }
     if (next === 'reminders') ensureRemindersLoaded();
     if (next === 'goals') ensureGoalsLoaded();
     if (next === 'brain') {
@@ -12123,6 +12259,22 @@
     }
     const devReset = $('#dev-reset');
     if (devReset) devReset.addEventListener('click', () => void resetDevSession());
+    const rulesSave = $('#pipeline-rules-save');
+    if (rulesSave) rulesSave.addEventListener('click', () => void savePipelineRules());
+    const rulesReload = $('#pipeline-rules-reload');
+    if (rulesReload) {
+      rulesReload.addEventListener('click', () => {
+        pipelineState.rulesLoaded = false;
+        setPipelineStatus('');
+        void loadPipelineRules({ force: true });
+      });
+    }
+    const rulesBox = $('#pipeline-rules-box');
+    if (rulesBox) {
+      rulesBox.addEventListener('toggle', () => {
+        if (rulesBox.open) void loadPipelineRules();
+      });
+    }
     const devScope = $('#dev-scope');
     if (devScope) {
       devScope.addEventListener('change', () => {
@@ -12568,6 +12720,7 @@
       renderStats();
       renderDevices();
       renderTasks();
+      renderPipelineRuns();
       renderGoals();
       renderBrainCard();
       if (state.tab === 'brain' && state.brainView === 'journal') void ensureJournalLoaded();

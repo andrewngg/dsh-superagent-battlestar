@@ -38,6 +38,7 @@ const {
   readSettings,
   writeSettings,
 } = require('./settings');
+const gitWorkspace = require('./git-workspace');
 const {
   GOAL_STATUS_SET,
   MAX_CHECKS,
@@ -453,6 +454,14 @@ class Hub {
       ? options.routingRules
       : null;
     this._routingRulesCache = null;
+    // 规则文件不存在时是否启用内置默认规则：真实 Hub 默认开启，测试默认关闭
+    // （否则「写一个脚本」这类测试指令会意外展开流水线）。
+    this.defaultRoutingRules = options.defaultRoutingRules === true;
+    // GitHub 工作流（建仓 / 部署密钥）：测试可注入假实现，避免真的去碰 github.com。
+    this.git = options.git || gitWorkspace.createGitService({
+      dataDir: this.dataDir,
+      log: (level, msg) => this.log(level, `[git] ${msg}`),
+    });
 
     this.ttlMs = util.clampInt(options.ttlMs, LIMITS.HEARTBEAT_TTL_MS, 50, 24 * 3600 * 1000);
     this.heartbeatIntervalMs = util.clampInt(
@@ -971,6 +980,10 @@ class Hub {
       })),
       tasks: [...this.tasks.values()].map((task) => ({
         ...this.taskToJson(task),
+        // 原始 pipeline（含部署私钥本地路径）只落本地 state.json，不通过 API/UI 下发；
+        // token 是临时凭据，不落盘（派发时从 gh 现取）。
+        pipeline: this._pipelineForPersist(task.pipeline),
+        pipelineGitRef: task.pipelineGitRef || null,
         attachments: (task.attachments || []).map((file) => ({ ...file })),
       })),
       // 派发亲和：项目 → 最近一次成功执行该项目的设备，重启后继续沿用。
@@ -998,8 +1011,33 @@ class Hub {
     };
   }
 
-  _restoreDevice(raw) {
+  /** 恢复流水线的 GitHub 仓库信息（含私钥路径，仅本地持久化里存在）。 */
+  _restorePipelineGit(raw) {
     if (!util.isPlainObject(raw)) return null;
+    const fullName = util.str(raw.fullName, 140);
+    if (!fullName) return null;
+    return {
+      mode: raw.mode === 'existing' ? 'existing' : 'auto',
+      created: raw.created === true,
+      owner: util.str(raw.owner, 39),
+      name: util.str(raw.name, 100),
+      fullName,
+      webUrl: util.str(raw.webUrl, 200),
+      url: util.str(raw.url, 300),
+      branch: util.str(raw.branch, 80),
+      baseBranch: util.str(raw.baseBranch, 80) || 'main',
+      visibility: raw.visibility === 'public' ? 'public' : 'private',
+      keyPath: util.str(raw.keyPath, 500) || null,
+      keyId: Number.isFinite(Number(raw.keyId)) && Number(raw.keyId) > 0 ? Number(raw.keyId) : null,
+      keyTitle: util.str(raw.keyTitle, 100) || '',
+      repoDirHint: util.str(raw.repoDirHint, 200) || '',
+      createdAt: util.str(raw.createdAt, 40) || null,
+      revoked: raw.revoked === true,
+      revokedAt: util.str(raw.revokedAt, 40) || null,
+    };
+  }
+
+  _restoreDevice(raw) {    if (!util.isPlainObject(raw)) return null;
     const id = util.str(raw.id, 80);
     if (!id) return null;
     const cap = util.isPlainObject(raw.capabilities) ? raw.capabilities : {};
@@ -1150,6 +1188,7 @@ class Hub {
               ruleId: util.str(raw.pipeline.ruleId, 80),
               ruleName: util.str(raw.pipeline.ruleName, 60) || '',
               workdir: util.str(raw.pipeline.workdir, 300) || '',
+              git: this._restorePipelineGit(raw.pipeline.git),
               steps: util
                 .arr(raw.pipeline.steps)
                 .filter((step) => util.isPlainObject(step))
@@ -1160,6 +1199,7 @@ class Hub {
                 })),
             }
           : null,
+      pipelineGitRef: util.str(raw.pipelineGitRef, 80) || null,
       routingAdvice: this.normalizeRoutingAdvice(raw.routingAdvice),
       affinity:
         util.isPlainObject(raw.affinity) && util.str(raw.affinity.deviceId, 80)
@@ -1254,7 +1294,7 @@ class Hub {
       planDependsOnTaskIds: [...(task.planDependsOnTaskIds || [])],
       plan: task.plan ? JSON.parse(JSON.stringify(task.plan)) : null,
       // 规则流水线（deterministic）：ruleId/ruleName/workdir/steps，前端可展示「第 k/N 步」。
-      pipeline: task.pipeline ? JSON.parse(JSON.stringify(task.pipeline)) : null,
+      pipeline: task.pipeline ? this._publicPipeline(task.pipeline) : null,
       goalId: task.goalId || null,
       archived: Boolean(task.archived),
       archivedAt: task.archivedAt || null,
@@ -6082,6 +6122,18 @@ class Hub {
     }
     const cached = this._routingRulesCache;
     if (!stat) {
+      if (this.defaultRoutingRules) {
+        if (!cached || cached.source !== 'defaults') {
+          const checked = routingRules.validate(routingRules.DEFAULT_RULES);
+          this._routingRulesCache = {
+            source: 'defaults',
+            rules: checked.rules,
+            errors: checked.errors,
+            file: null,
+          };
+        }
+        return this._routingRulesCache;
+      }
       if (!cached || cached.source !== 'missing') {
         this._routingRulesCache = { source: 'missing', rules: [], errors: [], file: this.routingRulesFile };
       }
@@ -6198,6 +6250,24 @@ class Hub {
       ruleId: rule.id,
     });
     const workdir = workdirExpanded.text.trim();
+    // GitHub 工作流：仓库在展开步骤前就准备好，步骤模板里的 {{repoFullName}} 等变量才有值。
+    const gitCfg = rule.pipeline && rule.pipeline.git && rule.pipeline.git.mode !== 'none'
+      ? rule.pipeline.git
+      : null;
+    let gitInfo = null;
+    let gitError = null;
+    if (gitCfg) {
+      try {
+        gitInfo = this._preparePipelineGit({
+          config: gitCfg,
+          parentId,
+          instruction: String(value.instruction || ''),
+        });
+      } catch (err) {
+        gitError = err && err.message ? err.message : String(err);
+        this.log('warn', `流水线 Git 仓库准备失败（${parentId}）：${gitError}`);
+      }
+    }
     const executionLabel = `顺序流水线 ${steps.length} 步`;
     const parent = {
       id: parentId,
@@ -6237,6 +6307,7 @@ class Hub {
         ruleId: rule.id,
         ruleName: rule.name,
         workdir,
+        git: gitInfo,
         steps: steps.map((step) => ({ name: step.name, timeoutSec: step.timeoutSec || 0 })),
       },
       archived: false,
@@ -6259,6 +6330,19 @@ class Hub {
         message: `工作目录模板里认不出的变量：${workdirExpanded.missing.join(', ')}（已原样保留）`,
       });
     }
+    if (gitInfo) {
+      parent.events.push({
+        at: now,
+        type: 'pipeline.git',
+        message: `${gitInfo.created ? '已创建' : '使用已有'}仓库 ${gitInfo.fullName}（分支 ${gitInfo.branch}）`,
+      });
+    } else if (gitError) {
+      parent.events.push({
+        at: now,
+        type: 'pipeline.git',
+        message: `Git 仓库准备失败：${gitError}（流水线按无仓库模式继续）`,
+      });
+    }
     this.tasks.set(parent.id, parent);
     this.broadcast('task.created', { task: this.taskToJson(parent) });
     if (parent.goalId) this._registerGoalTask(parent.goalId, parent);
@@ -6269,6 +6353,19 @@ class Hub {
       taskId: parent.id,
       goalId: parent.goalId || '',
       ruleId: rule.id,
+      ...(gitInfo
+        ? {
+          repoOwner: gitInfo.owner,
+          repoName: gitInfo.name,
+          repoFullName: gitInfo.fullName,
+          repoWebUrl: gitInfo.webUrl,
+          repoUrl: gitInfo.url,
+          repoBranch: gitInfo.branch,
+          repoBaseBranch: gitInfo.baseBranch,
+          repoDir: gitInfo.repoDirHint,
+          repoVisibility: gitInfo.visibility,
+        }
+        : {}),
     };
     for (let index = 0; index < steps.length; index += 1) {
       const step = steps[index];
@@ -6326,6 +6423,8 @@ class Hub {
       );
       child.planStep = index + 1;
       child.planGroup = null;
+      // 设备派发时按这个引用找到父流水线的仓库信息（含一次性私钥），不把私钥灌进任务正文。
+      child.pipelineGitRef = gitInfo ? parent.id : null;
       child.planDependsOn = index > 0 ? [index - 1] : [];
       child.planDependsOnTaskIds = index > 0 ? [parent.childTaskIds[index - 1]] : [];
       parent.childTaskIds.push(child.id);
@@ -6337,6 +6436,170 @@ class Hub {
     this._scheduleTaskRecord(parent.id, 0);
     this.schedulePersist();
     return parent;
+  }
+
+  /**
+   * 对外/持久化前的流水线视图：去掉部署私钥的本地路径（私钥内容本来就不进任务）。
+   */
+  _publicPipeline(pipeline) {
+    const copy = JSON.parse(JSON.stringify(pipeline));
+    if (copy && copy.git) {
+      delete copy.git.keyPath;
+      delete copy.git.token;
+    }
+    return copy;
+  }
+
+  /** 落盘用的 pipeline 视图：凭据（token/私钥路径）都不写进 state.json。 */
+  _pipelineForPersist(pipeline) {
+    if (!pipeline) return null;
+    const copy = JSON.parse(JSON.stringify(pipeline));
+    if (copy && copy.git) {
+      delete copy.git.token;
+    }
+    return copy;
+  }
+
+  /**
+   * 给流水线准备 GitHub 仓库：
+   * - 指令里写了仓库（URL/owner/name）→ 用现成的；
+   * - 规则 mode=existing → 必须用 config.repo（不新建）；
+   * - 其余 mode=auto → 新建（默认私有）仓库，默认名从指令里取英文关键词。
+   * 同时注册一把该仓库专用的可写部署密钥，任务结束时撤销。
+   */
+  _preparePipelineGit({ config, parentId, instruction }) {
+    const detected = gitWorkspace.detectRepo(instruction);
+    const useExisting = Boolean(detected) || config.mode === 'existing';
+    let fullName;
+    if (detected) {
+      fullName = detected.fullName;
+    } else if (config.repo) {
+      fullName = config.repo.includes('/')
+        ? config.repo
+        : `${config.owner || this.git.owner()}/${config.repo}`;
+    } else {
+      const owner = config.owner || this.git.owner();
+      // 仓库名 = 指令关键词（可读）+ 任务号后缀（避免同名/重复建仓）
+      const short = String(parentId).replace(/^task_/, '').slice(-6) || Date.now().toString(36).slice(-6);
+      const slug = gitWorkspace.slugify(instruction, 'battlestar').slice(0, 24).replace(/-+$/, '') || 'battlestar';
+      fullName = `${owner}/${slug}-${short}`;
+    }
+    let created = false;
+    if (!useExisting) {
+      const repo = this.git.ensureRepo({
+        fullName,
+        visibility: config.visibility || 'private',
+        description: instruction,
+      });
+      created = Boolean(repo && repo.created);
+      fullName = repo.fullName;
+    }
+    const keyTitle = `battlestar-${String(parentId).replace(/^task_/, '').slice(0, 24)}`;
+    // 基线分支以上游仓库的真实默认分支为准（新建仓库不一定是 main）。
+    const baseBranch = typeof this.git.defaultBranch === 'function' ? this.git.defaultBranch(fullName) : 'main';
+    // 认证方式：默认用母机的 gh token（设备侧 HTTPS 推送，编码机不需要登录 GitHub）；
+    // 规则写 auth=deploy-key 时改用一次性部署密钥。
+    const authMode = String(config.auth || 'auto') === 'deploy-key' ? 'deploy-key' : 'auto';
+    const ghToken = authMode === 'deploy-key' || typeof this.git.token !== 'function' ? null : this.git.token();
+    const key = ghToken ? null : this.git.ensureDeployKey({ fullName, title: keyTitle });
+    const branchPrefix = String(config.branchPrefix || 'dev').replace(/[^A-Za-z0-9._-]/g, '') || 'dev';
+    const branch = `${branchPrefix}/${String(parentId).replace(/^task_/, '').slice(-8)}`;
+    const [owner, name] = fullName.split('/');
+    return {
+      mode: useExisting ? 'existing' : 'auto',
+      created,
+      owner,
+      name,
+      fullName,
+      webUrl: gitWorkspace.webUrl(fullName),
+      url: gitWorkspace.repoUrl(fullName),
+      httpsUrl: gitWorkspace.httpsUrl(fullName),
+      auth: ghToken ? 'token' : 'deploy-key',
+      token: ghToken || null,
+      branch,
+      baseBranch,
+      visibility: config.visibility || 'private',
+      keyPath: key ? key.keyPath : null,
+      keyId: key ? key.keyId : null,
+      keyTitle: key ? key.title : null,
+      repoDirHint: `<工作目录>/repos/${name}`,
+      createdAt: protocol.nowIso(),
+      revoked: false,
+    };
+  }
+
+  /**
+   * 派发给流水线子任务时附带的仓库信息。
+   * 只有真正要派发的设备才会看到私钥（在 run_task 指令 payload 里），
+   * 任务正文/UI/大脑快照里都不含私钥。
+   */
+  _gitPayloadForTask(task) {
+    const refId = task && (task.pipelineGitRef || task.parentTaskId);
+    const parent = refId ? this.tasks.get(refId) : null;
+    const info = parent && parent.pipeline && parent.pipeline.git;
+    if (!info || info.revoked) return null;
+    let key = null;
+    if (info.keyPath) {
+      try {
+        key = fs.readFileSync(info.keyPath, 'utf8');
+      } catch (err) {
+        key = null;
+      }
+    }
+    // token 只走「Hub→设备」的 run_command payload，不落进任务正文/UI/大脑快照/state.json。
+    // 内存里没有时（Hub 重启过）从母机 gh 现取一次。
+    let token = info.token || null;
+    if (info.auth === 'token' && !token && typeof this.git.token === 'function') {
+      try {
+        token = this.git.token();
+        if (token) info.token = token;
+      } catch (err) {
+        token = null;
+      }
+    }
+    const auth = info.auth === 'token' && token ? 'token' : 'deploy-key';
+    return {
+      auth,
+      token: auth === 'token' ? token : null,
+      fullName: info.fullName,
+      webUrl: info.webUrl,
+      url: info.url,
+      httpsUrl: info.httpsUrl,
+      branch: info.branch,
+      baseBranch: info.baseBranch,
+      repoName: info.name,
+      key,
+      keyTitle: info.keyTitle,
+      userName: 'BattleStar Agent',
+      userEmail: 'agent@battlestar.local',
+    };
+  }
+
+  /** 流水线结束后撤销部署密钥并删掉本地私钥（失败了也不影响任务状态）。 */
+  _revokePipelineGit(parent) {
+    const info = parent && parent.pipeline && parent.pipeline.git;
+    if (!info || info.revoked) return;
+    try {
+      let result = { revoked: true };
+      if (info.auth !== 'token') {
+        result = this.git.revokeDeployKey({
+          fullName: info.fullName,
+          keyId: info.keyId,
+          keyPath: info.keyPath,
+        });
+      }
+      info.revoked = true;
+      info.revokedAt = protocol.nowIso();
+      info.keyPath = null;
+      info.token = null;
+      this._pushTaskEvent(
+        parent,
+        'pipeline.git',
+        result.revoked ? '流水线结束，仓库凭据已撤销' : '流水线结束，本地凭据已删除（远程密钥撤销未完成）',
+      );
+    } catch (err) {
+      this.log('warn', `撤销流水线部署密钥失败（${info.fullName}）：${err && err.message ? err.message : err}`);
+    }
   }
 
   /**
@@ -6662,9 +6925,13 @@ class Hub {
       parent.finishedAt = at;
       parent.progress = { message: '全部子任务结束', percent: 100, logs: [], at };
       parent.output = {
-        text: `Agnes 拆分的 ${children.length} 个子任务已结束：完成 ${children.length - failed.length} 个，失败 ${failed.length} 个。`,
+        text: parent.pipeline
+          ? `${parent.pipeline.steps.length} 步流水线已结束：完成 ${children.length - failed.length} 个，失败 ${failed.length} 个。`
+          : `Agnes 拆分的 ${children.length} 个子任务已结束：完成 ${children.length - failed.length} 个，失败 ${failed.length} 个。`,
       };
       parent.error = nextError;
+      // 流水线结束（成功或失败）就撤销仓库部署密钥，私钥不长期留在磁盘上。
+      this._revokePipelineGit(parent);
       parent.events.push({ at, type: parent.status, message: parent.output.text });
       this.broadcast(parent.status === TASK_STATUS.COMPLETED ? 'task.completed' : 'task.failed', {
         task: this.taskToJson(parent),
@@ -7666,6 +7933,7 @@ class Hub {
     } else if (task.parentTaskId) {
       context.parentTaskId = task.parentTaskId;
     }
+    const gitInfo = this._gitPayloadForTask(task);
     return {
       id: protocol.randomId('cmd'),
       type: 'run_task',
@@ -7684,6 +7952,8 @@ class Hub {
         parentTaskId: task.parentTaskId || null,
         context,
         attachments: (task.attachments || []).map((file) => ({ ...file })),
+        // GitHub 流水线：仓库地址 + 本次任务的部署私钥（只随派发指令下发，不进任务正文）。
+        ...(gitInfo ? { git: gitInfo } : {}),
       },
     };
   }

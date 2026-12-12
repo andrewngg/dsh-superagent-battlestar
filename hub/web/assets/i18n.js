@@ -823,7 +823,31 @@
       '只修改当前 BattleStar 仓库': 'Only modifies the current BattleStar repo',
       '发送给 DSH': 'Send to DSH',
       '取消任务': 'Cancel task',
-      '状态': 'Status',
+      /* ---------- 开发流水线 ---------- */
+      '开发流水线': 'Dev pipeline',
+      '命中规则后自动建 GitHub 仓库：编码机开发 → 母机审查 → 仓库验收合并':
+        'Rules auto-create a GitHub repo: coding device builds → main machine reviews → repo verification merges',
+      '加载中…': 'Loading…',
+      '还没有开发流水线。发出「写代码实现…」这类任务就会自动创建仓库并展开流水线。':
+        'No dev pipeline yet. Send a task like “implement this in code” to auto-create a repo and start a pipeline.',
+      '路由规则（命中条件 / 流水线步骤 / GitHub 设置）': 'Routing rules (conditions / pipeline steps / GitHub settings)',
+      '直接在下面改 JSON，保存后立即生效。`when.instruction` 是正则字符串；`pipeline.git.mode` 可选 auto（自动建仓库）/ existing（用指令里点名的仓库）/ none。':
+        'Edit the JSON below — saving applies immediately. `when.instruction` is a regex string; `pipeline.git.mode` is auto (create repo) / existing (use the repo named in the instruction) / none.',
+      '重新加载': 'Reload',
+      '保存规则': 'Save rules',
+      '路由规则 JSON': 'Routing rules JSON',
+      '有步骤失败': 'A step failed',
+      '已合并验收': 'Merged & verified',
+      '进行中': 'In progress',
+      '仓库未创建': 'Repo not created',
+      '部署密钥已撤销': 'Deploy key revoked',
+      '部署密钥使用中': 'Deploy key active',
+      '读取规则失败：': 'Failed to load rules: ',
+      'JSON 解析失败：': 'JSON parse failed: ',
+      '规则必须是数组，或 { rules: [...] }': 'Rules must be an array or { rules: [...] }',
+      '保存中…': 'Saving…',
+      '保存失败：': 'Save failed: ',
+      '路由规则已保存并生效': 'Routing rules saved and applied',
       '指令': 'Command',
       '开发': 'Dev',
       /* ---------- 状态 / 事件标签 ---------- */

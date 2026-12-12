@@ -104,7 +104,7 @@ test('流水线：规则命中 → 展开两步 → 第二步排队等第一步�
     },
     { label: '流水线父任务完成' },
   );
-  assert.match(parentDone.output.text, /2 个子任务/);
+  assert.match(parentDone.output.text, /2 步流水线已结束/);
 });
 
 test('流水线：第一步失败时不放行第二步', async (t) => {
