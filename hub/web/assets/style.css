@@ -5204,6 +5204,27 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
 .pipeline-rules summary { cursor: pointer; font-size: 13px; color: var(--text-dim); }
 .pipeline-rules-json { width: 100%; margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; background: rgba(6, 9, 20, 0.72); color: var(--text); border: 1px solid var(--line-strong); border-radius: var(--radius-sm); padding: 10px; resize: vertical; }
 
+/* 手机端：仓库链接/分支/账号等长串不许把卡片撑出屏幕 */
+.pipeline-run { min-width: 0; overflow: hidden; }
+.pipeline-run-head { min-width: 0; }
+.pipeline-run-title { min-width: 0; }
+.pipeline-run-meta { min-width: 0; overflow-wrap: anywhere; }
+.pipeline-run-meta > * { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+.pipeline-steps { min-width: 0; }
+.pipeline-step { max-width: 100%; overflow-wrap: anywhere; }
+.pipeline-rules-json { max-width: 100%; box-sizing: border-box; }
+.git-account-row { min-width: 0; }
+.git-account-row input, .git-account-row select { min-width: 0; width: 100%; box-sizing: border-box; }
+
+@media (max-width: 640px) {
+  .pipeline-run { padding: 9px 10px; }
+  .pipeline-run-head { align-items: flex-start; }
+  .pipeline-run-title { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .pipeline-run-meta { gap: 4px 10px; }
+  .pipeline-run-meta a { word-break: break-all; }
+  .pipeline-step { font-size: 11px; padding: 3px 8px; }
+}
+
 
 /* 多 Git 账号卡片 */
 .git-account-list { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
