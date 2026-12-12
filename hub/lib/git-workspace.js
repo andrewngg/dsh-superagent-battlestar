@@ -1,16 +1,19 @@
 'use strict';
 
 /**
- * GitHub 工作流：为流水线准备真实仓库。
+ * Git 工作流：为流水线准备真实仓库（GitHub / GitLab 多账号）。
  *
  * 设计取舍：
- * - 默认走**母机的 GitHub token**：Hub 用本机 `gh auth token` 取一次，随任务下发给
+ * - 默认走**母机的 gh token**：Hub 用本机 `gh auth token` 取一次，随任务下发给
  *   执行设备（只在 run_command 的 git payload 里，不进任务正文/UI/快照），设备用
  *   HTTPS + repo 本地 credential store 推送，任务结束删掉凭据文件。
- * - 设备上没有 gh 登录时也能工作；token 来自母机，编码机不需要任何 GitHub 账号。
+ * - 多账号：每个账号一个 createGitService（host/provider/owner/auth 不同），仓库
+ *   地址、默认分支都按账号的 host 生成；路由规则用 pipeline.git.account 选账号。
  * - 也可以配置成一次性 ed25519 部署密钥（pipeline.git.auth = "deploy-key"）：
  *   每个仓库一把、只对该仓库可写，结束撤销。
  * - 走 `ssh.github.com:443` 而不是默认的 `github.com:22`：很多公司/家庭网络封 22 端口。
+ * - 自动建仓只对 github.com 开放（gh CLI 管不了 GitLab）；GitLab 账号可以克隆/推送
+ *   已有仓库，建仓需用户自己先建好并在指令里给出地址。
  * - 所有命令都是同步执行（createTask 是同步链路）：gh/ssh-keygen 单次约 1-2s，
  *   只在「规则命中且开了 git 模式」时才会发生，不影响日常派发。
  */
@@ -22,6 +25,7 @@ const crypto = require('node:crypto');
 
 const MAX_SLUG = 40;
 const GIT_TIMEOUT_MS = 45000;
+const DEFAULT_HOST = 'github.com';
 
 /** 从指令里挑一个适合当仓库名的 ASCII slug；中文指令也能得到可读名字。 */
 function slugify(text, fallback = '') {
@@ -48,48 +52,53 @@ function slugify(text, fallback = '') {
 
 /**
  * 指令里显式提到仓库时用现成的：
- * - https://github.com/owner/name(.git)
- * - git@github.com:owner/name.git
+ * - https://github.com|gitlab.com/owner/name(.git)
+ * - git@github.com|gitlab.com:owner/name.git
  * - 「仓库 owner/name」「repo owner/name」
- * @returns {{owner:string,name:string,fullName:string,webUrl:string}|null}
+ * @returns {{owner:string,name:string,fullName:string,webUrl:string,host:string}|null}
  */
 function detectRepo(text) {
   const source = String(text || '');
-  const url = source.match(/https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?(?=[\s)\]"'，。；、]|$)/);
+  const url = source.match(/https?:\/\/(?:www\.)?(github\.com|gitlab\.com)\/([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?(?=[\s)\]"'，。；、]|$)/);
   if (url) {
-    const own = url[1];
-    const name = url[2].replace(/\.git$/, '');
-    return { owner: own, name, fullName: `${own}/${name}`, webUrl: `https://github.com/${own}/${name}` };
+    const host = url[1];
+    const own = url[2];
+    const name = url[3].replace(/\.git$/, '');
+    return { owner: own, name, fullName: `${own}/${name}`, host, webUrl: `https://${host}/${own}/${name}` };
   }
-  const ssh = source.match(/git@github\.com:([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?(?=\s|$)/);
+  const ssh = source.match(/git@(github\.com|gitlab\.com):([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?(?=\s|$)/);
   if (ssh) {
-    const name = ssh[2].replace(/\.git$/, '');
-    return { owner: ssh[1], name, fullName: `${ssh[1]}/${name}`, webUrl: `https://github.com/${ssh[1]}/${name}` };
+    const host = ssh[1];
+    const name = ssh[3].replace(/\.git$/, '');
+    return { owner: ssh[2], name, fullName: `${ssh[2]}/${name}`, host, webUrl: `https://${host}/${ssh[2]}/${name}` };
   }
   const short = source.match(/(?:仓库|repo(?:sitory)?)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100})/i);
   if (short) {
     const name = short[2].replace(/\.git$/, '');
-    return { owner: short[1], name, fullName: `${short[1]}/${name}`, webUrl: `https://github.com/${short[1]}/${name}` };
+    return { owner: short[1], name, fullName: `${short[1]}/${name}`, host: DEFAULT_HOST, webUrl: `https://${DEFAULT_HOST}/${short[1]}/${name}` };
   }
   return null;
 }
 
 /** 设备侧 git 访问地址（HTTPS，配合母机 token 或设备自带凭据）。 */
-function httpsUrl(fullName) {
-  return `https://github.com/${fullName}.git`;
+function httpsUrl(fullName, host = DEFAULT_HOST) {
+  return `https://${host}/${fullName}.git`;
 }
 
-/** 设备侧 git 访问地址（避开被封的 22 端口）。 */
-function repoUrl(fullName) {
-  return `ssh://git@ssh.github.com:443/${fullName}.git`;
+/** 设备侧 git 访问地址（GitHub 避开被封的 22 端口；GitLab 走默认 22）。 */
+function repoUrl(fullName, host = DEFAULT_HOST) {
+  if (host === DEFAULT_HOST) return `ssh://git@ssh.${DEFAULT_HOST}:443/${fullName}.git`;
+  return `git@${host}:${fullName}.git`;
 }
 
-function webUrl(fullName) {
-  return `https://github.com/${fullName}`;
+function webUrl(fullName, host = DEFAULT_HOST) {
+  return `https://${host}/${fullName}`;
 }
 
 /**
- * @param {{dataDir:string, log?:(level:string,msg:string)=>void, ghPath?:string, sshKeygenPath?:string, timeoutMs?:number, exec?:Function}} options
+ * @param {{dataDir?:string, log?:(level:string,msg:string)=>void, ghPath?:string, sshKeygenPath?:string,
+ *   timeoutMs?:number, exec?:Function, host?:string, provider?:string, label?:string,
+ *   token?: string|(()=>string|null)|null}} options
  */
 function createGitService(options = {}) {
   const dataDir = path.resolve(options.dataDir || path.join(__dirname, '..', 'data'));
@@ -98,22 +107,29 @@ function createGitService(options = {}) {
   const sshKeygenPath = options.sshKeygenPath || 'ssh-keygen';
   const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : GIT_TIMEOUT_MS;
   const log = typeof options.log === 'function' ? options.log : () => {};
-  // 测试可注入：exec(args, {input}) → stdout 字符串
+  const host = String(options.host || DEFAULT_HOST).toLowerCase() || DEFAULT_HOST;
+  const provider = String(options.provider || (host === 'gitlab.com' ? 'gitlab' : 'github'));
+  // gh CLI 只能管理 github.com；其它 host 只支持克隆/推送已有仓库。
+  const canManageHost = host === DEFAULT_HOST;
+  const label = String(options.label || host);
+
+  // 测试可注入：exec(args, {input, env}) → stdout 字符串
   const exec = typeof options.exec === 'function'
     ? options.exec
-    : (args, { input } = {}) => execFileSync(ghPath, args, {
+    : (args, { input, env } = {}) => execFileSync(ghPath, args, {
       encoding: 'utf8',
       timeout: timeoutMs,
       input,
+      env: { ...process.env, ...(env || {}) },
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
   let cachedOwner = null;
 
-  function gh(args, input) {
+  function gh(args, input, env) {
     try {
-      const out = exec(args, input ? { input } : {});
+      const out = exec(args, { ...(input ? { input } : {}), ...(env ? { env } : {}) });
       return String(out || '').trim();
     } catch (err) {
       const stderr = err && err.stderr ? String(err.stderr).trim() : '';
@@ -126,22 +142,36 @@ function createGitService(options = {}) {
   }
 
   function owner() {
+    if (options.owner) return String(options.owner).replace(/^\/+|\/+$/g, '');
     if (cachedOwner) return cachedOwner;
     const login = gh(['api', 'user', '--jq', '.login']);
-    if (!login) throw new Error('无法从 gh 获取 GitHub 账号');
+    if (!login) throw new Error(`无法从 gh 获取 ${host} 账号`);
     cachedOwner = login;
     return cachedOwner;
   }
 
   let cachedToken; // undefined = 还没查过；null = 没有 token（回退部署密钥）
   /**
-   * 母机的 GitHub token：设备用它走 HTTPS 推送，编码机本身不需要登录 GitHub。
-   * options.token 可注入（测试/自定义）；显式传 '' 表示禁用 token、强制部署密钥。
+   * 母机的 token：设备用它走 HTTPS 推送，编码机本身不需要登录 Git 服务。
+   * options.token 可以是字符串或函数（多账号按名字动态取）；显式传 '' 表示禁用 token。
    */
   function token() {
-    if (options.token === '') return null;
+    if (options.token === '' || options.token === null) return null;
+    if (typeof options.token === 'function') {
+      try {
+        const value = options.token();
+        return value ? String(value) : null;
+      } catch (err) {
+        log('warn', `读取 ${label} token 失败：${err.message}`);
+        return null;
+      }
+    }
     if (typeof options.token === 'string' && options.token) return options.token;
     if (cachedToken !== undefined) return cachedToken;
+    if (!canManageHost) {
+      cachedToken = null;
+      return null;
+    }
     try {
       cachedToken = gh(['auth', 'token']) || null;
     } catch (err) {
@@ -151,9 +181,16 @@ function createGitService(options = {}) {
     return cachedToken;
   }
 
+  /** 调 gh 时把账号 token 作为 GH_TOKEN 传进去，避免用到母机当前登录的另一个账号。 */
+  function ghWithToken(args, input) {
+    const value = token();
+    return gh(args, input, value ? { GH_TOKEN: value } : null);
+  }
+
   function defaultBranch(fullName) {
+    if (!canManageHost) return 'main';
     try {
-      const name = gh(['api', `repos/${fullName}`, '--jq', '.default_branch']);
+      const name = ghWithToken(['api', `repos/${fullName}`, '--jq', '.default_branch']);
       return name || 'main';
     } catch (err) {
       log('warn', `读取仓库默认分支失败（按 main 处理）：${err.message}`);
@@ -162,8 +199,9 @@ function createGitService(options = {}) {
   }
 
   function repoExists(fullName) {
+    if (!canManageHost) return true; // 非 github：无法查询，按用户提供的仓库已存在处理
     try {
-      gh(['repo', 'view', fullName, '--json', 'name', '--jq', '.name']);
+      ghWithToken(['repo', 'view', fullName, '--json', 'name', '--jq', '.name']);
       return true;
     } catch (err) {
       if (/Could not resolve to a Repository/i.test(String(err.message || ''))) return false;
@@ -173,7 +211,7 @@ function createGitService(options = {}) {
   }
 
   /**
-   * 确保仓库存在；不存在就建（默认私有 + 初始 README，main 分支）。
+   * 确保仓库存在；不存在就建（默认私有 + 初始 README，默认分支立即可用）。
    * @returns {{fullName:string, created:boolean, visibility:string, webUrl:string}}
    */
   function ensureRepo({ fullName, visibility = 'private', description = '' } = {}) {
@@ -182,14 +220,17 @@ function createGitService(options = {}) {
     }
     const vis = visibility === 'public' ? 'public' : 'private';
     if (repoExists(fullName)) {
-      return { fullName, created: false, visibility: vis, webUrl: webUrl(fullName) };
+      return { fullName, created: false, visibility: vis, webUrl: webUrl(fullName, host) };
+    }
+    if (!canManageHost) {
+      throw new Error(`账号「${label}」的 host=${host} 暂不支持自动建仓，请先在 ${host} 建好仓库并在指令里写出仓库地址`);
     }
     const args = ['repo', 'create', fullName, `--${vis}`, '--add-readme'];
     const desc = String(description || '').replace(/\s+/g, ' ').trim().slice(0, 200);
     if (desc) args.push('--description', desc);
-    gh(args);
-    log('info', `GitHub 仓库已创建：${fullName}（${vis}）`);
-    return { fullName, created: true, visibility: vis, webUrl: webUrl(fullName) };
+    ghWithToken(args);
+    log('info', `${host} 仓库已创建：${fullName}（${vis}）`);
+    return { fullName, created: true, visibility: vis, webUrl: webUrl(fullName, host) };
   }
 
   /** 生成或复用该仓库的部署密钥文件（母机本地保存私钥，只有下发任务时才读取）。 */
@@ -220,11 +261,12 @@ function createGitService(options = {}) {
    * @returns {{keyPath:string, keyId:number|null, title:string, privateKey:string|null}}
    */
   function ensureDeployKey({ fullName, title } = {}) {
+    if (!canManageHost) throw new Error(`账号「${label}」的 host=${host} 不支持部署密钥，请为它配置 token 认证`);
     const keyTitle = String(title || '').slice(0, 80) || `battlestar-${Date.now().toString(36)}`;
     const { keyPath, pubPath } = ensureKeyFile(fullName);
     let keyId = null;
     try {
-      const existing = gh(['api', `repos/${fullName}/keys`, '--jq', `.[] | select(.title=="${keyTitle}") | .id`]);
+      const existing = ghWithToken(['api', `repos/${fullName}/keys`, '--jq', `.[] | select(.title=="${keyTitle}") | .id`]);
       if (existing) keyId = Number(existing);
     } catch (err) {
       log('warn', `查询部署密钥失败（继续注册新密钥）：${err.message}`);
@@ -232,7 +274,7 @@ function createGitService(options = {}) {
     if (!keyId) {
       const publicKey = fs.readFileSync(pubPath, 'utf8').trim();
       const body = JSON.stringify({ title: keyTitle, key: publicKey, read_only: false });
-      const out = gh(['api', '--method', 'POST', `repos/${fullName}/keys`, '--input', '-'], body);
+      const out = ghWithToken(['api', '--method', 'POST', `repos/${fullName}/keys`, '--input', '-'], body);
       try {
         const parsed = JSON.parse(out);
         keyId = Number(parsed.id) || null;
@@ -254,7 +296,7 @@ function createGitService(options = {}) {
     const result = { revoked: false, removed: false };
     if (fullName && keyId) {
       try {
-        gh(['api', '--method', 'DELETE', `repos/${fullName}/keys/${keyId}`]);
+        ghWithToken(['api', '--method', 'DELETE', `repos/${fullName}/keys/${keyId}`]);
         result.revoked = true;
       } catch (err) {
         log('warn', `撤销部署密钥失败：${fullName} #${keyId} ${err.message}`);
@@ -276,6 +318,10 @@ function createGitService(options = {}) {
   }
 
   return {
+    host,
+    provider,
+    label,
+    canManageHost,
     owner,
     token,
     ensureRepo,
@@ -283,9 +329,9 @@ function createGitService(options = {}) {
     revokeDeployKey,
     repoExists,
     defaultBranch,
-    repoUrl,
-    httpsUrl,
-    webUrl,
+    repoUrl: (fullName) => repoUrl(fullName, host),
+    httpsUrl: (fullName) => httpsUrl(fullName, host),
+    webUrl: (fullName) => webUrl(fullName, host),
   };
 }
 

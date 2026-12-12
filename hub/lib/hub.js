@@ -56,6 +56,7 @@ const {
 } = require('./goals');
 const goalTarget = require('./goal-target');
 const routingRules = require('./routing-rules');
+const gitAccountsRegistry = require('./git-accounts');
 const systemMap = require('./system-map');
 const {
   BRAIN_ACTIONS,
@@ -462,6 +463,12 @@ class Hub {
       dataDir: this.dataDir,
       log: (level, msg) => this.log(level, `[git] ${msg}`),
     });
+    // 多 Git 账号：默认读 <dataDir>/git-accounts.json（与 routing-rules.json 同级、按 mtime 热加载）。
+    this.gitAccountsFile = typeof options.gitAccountsFile === 'string' && options.gitAccountsFile
+      ? path.resolve(options.gitAccountsFile)
+      : path.join(this.dataDir, 'git-accounts.json');
+    this._gitAccountsCache = null;
+    this._gitServices = new Map();
 
     this.ttlMs = util.clampInt(options.ttlMs, LIMITS.HEARTBEAT_TTL_MS, 50, 24 * 3600 * 1000);
     this.heartbeatIntervalMs = util.clampInt(
@@ -5632,13 +5639,15 @@ class Hub {
         return { kind: 'fallback', note: `线程亲和主机「${deviceDisplayName(device)}」并发已满，子任务改走自动路由` };
       }
     }
-    if (!device.online) return { kind: 'wait', note: `亲和主机「${deviceDisplayName(device)}」离线，等待上线` };
-    if ((occupancy.get(device.id) || 0) >= this._maxConcurrent(device)) {
-      return { kind: 'wait', note: `亲和主机「${deviceDisplayName(device)}」并发已满，等待空槽` };
-    }
+    // 首选设备缺少任务硬性能力（如流水线步骤要求 programmer skill）时不能干等：
+    // 它永远不会满足，直接交给自动路由找有能力的机器。
     const matched = protocol.matchRequirements(this._capabilitiesForMatch(device), task.requirements || {});
     if (!matched.ok) {
       return { kind: 'fallback', note: `亲和主机缺少 ${matched.missing.join(', ')}` };
+    }
+    if (!device.online) return { kind: 'wait', note: `亲和主机「${deviceDisplayName(device)}」离线，等待上线` };
+    if ((occupancy.get(device.id) || 0) >= this._maxConcurrent(device)) {
+      return { kind: 'wait', note: `亲和主机「${deviceDisplayName(device)}」并发已满，等待空槽` };
     }
     return { kind: 'lock', device };
   }
@@ -6215,6 +6224,129 @@ class Hub {
     return this.routingRulesInfo();
   }
 
+  // ---------------------------------------------------------- 多 Git 账号
+
+  /**
+   * 已登记的 Git 账号（按文件 mtime 热加载；文件不存在 = 空列表，规则回退默认 gh 账号）。
+   * @returns {{accounts:object[], errors:string[], file:string, mtimeMs?:number, size?:number}}
+   */
+  gitAccounts() {
+    let stat = null;
+    try {
+      stat = fs.statSync(this.gitAccountsFile);
+    } catch {
+      this._gitAccountsCache = { accounts: [], errors: [], file: this.gitAccountsFile };
+      return this._gitAccountsCache;
+    }
+    const cached = this._gitAccountsCache;
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached;
+    const errors = [];
+    let accounts = [];
+    let raw = null;
+    let parseError = null;
+    try {
+      raw = JSON.parse(fs.readFileSync(this.gitAccountsFile, 'utf8'));
+    } catch (err) {
+      parseError = err.message;
+    }
+    if (parseError) {
+      errors.push(`git-accounts.json 解析失败：${parseError}`);
+    } else if (!raw || !Array.isArray(raw.accounts)) {
+      errors.push('git-accounts.json 缺少 accounts 数组');
+    } else {
+      const checked = gitAccountsRegistry.validate(raw.accounts);
+      accounts = checked.accounts;
+      errors.push(...checked.errors);
+    }
+    this._gitAccountsCache = {
+      accounts,
+      errors,
+      file: this.gitAccountsFile,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+    };
+    return this._gitAccountsCache;
+  }
+
+  /** API 读接口：隐藏 token，只告诉前端有没有存过。 */
+  gitAccountsInfo() {
+    const current = this.gitAccounts();
+    return {
+      file: this.gitAccountsFile,
+      accounts: gitAccountsRegistry.mask(current.accounts),
+      errors: current.errors,
+      at: protocol.nowIso(),
+    };
+  }
+
+  /** 校验并写入账号文件（PUT /api/git/accounts）；token 留空时保留旧值。 */
+  setGitAccounts(input) {
+    const items = Array.isArray(input) ? input : input && Array.isArray(input.accounts) ? input.accounts : null;
+    if (!items) throw badRequest('需要 accounts 数组');
+    const previous = this.gitAccounts().accounts;
+    const checked = gitAccountsRegistry.validate(items, { previous });
+    if (checked.errors.length) throw badRequest(checked.errors.join('；'));
+    const payload = `${JSON.stringify({ version: 1, accounts: checked.accounts }, null, 2)}\n`;
+    fs.mkdirSync(path.dirname(this.gitAccountsFile), { recursive: true });
+    const tmp = `${this.gitAccountsFile}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, payload, 'utf8');
+    fs.renameSync(tmp, this.gitAccountsFile);
+    this._gitAccountsCache = null;
+    this._gitServices.clear();
+    const info = this.gitAccountsInfo();
+    this.broadcast('git-accounts.updated', { accounts: info.accounts, at: protocol.nowIso() });
+    this.log('info', `Git 账号已更新：${checked.accounts.length} 个（${this.gitAccountsFile}）`);
+    return info;
+  }
+
+  /** 按账号配置创建 git 服务（同一账号复用实例）。 */
+  _gitServiceForAccount(account) {
+    const key = `${account.id}|${account.host}|${account.owner}|${account.auth}`;
+    const cached = this._gitServices.get(key);
+    if (cached) return cached;
+    const service = gitWorkspace.createGitService({
+      dataDir: this.dataDir,
+      host: account.host,
+      provider: account.provider,
+      label: account.name,
+      owner: account.owner || undefined,
+      // gh-cli：不传 token，让服务自己走 gh auth token；token/env：按账号取。
+      token: account.auth === 'token'
+        ? () => account.token || null
+        : account.auth === 'env'
+          ? () => process.env[account.tokenEnv] || null
+          : undefined,
+      log: (level, msg) => this.log(level, `[git:${account.name}] ${msg}`),
+    });
+    this._gitServices.set(key, service);
+    return service;
+  }
+
+  /** 按规则里的账号名 / 指令里的仓库域名选 git 服务；没有账号时回退默认服务。 */
+  _resolvePipelineGit(config, instruction) {
+    const detected = gitWorkspace.detectRepo(instruction);
+    const accounts = this.gitAccounts().accounts;
+    if (!accounts.length) return { service: this.git, account: null, why: '默认 gh 账号' };
+    const picked = gitAccountsRegistry.resolve(accounts, {
+      ref: String(config.account || ''),
+      host: detected ? detected.host : '',
+    });
+    if (!picked.account) return { service: this.git, account: null, why: picked.why };
+    return {
+      service: this._gitServiceForAccount(picked.account),
+      account: picked.account,
+      why: picked.why,
+      warning: picked.error || '',
+    };
+  }
+
+  /** 给流水线 git 信息找回对应的服务（Hub 重启后 token 内存丢失时现取）。 */
+  _pipelineGitService(info) {
+    if (!info || !info.account) return this.git;
+    const account = this.gitAccounts().accounts.find((item) => item.name === info.account || item.id === info.account);
+    return account ? this._gitServiceForAccount(account) : this.git;
+  }
+
   /** 任务来源：user（主人/界面）/ brain（自主大脑）/ plan（计划子任务）/ system（系统生成）。 */
   _routingSource(input, internal = {}) {
     const origin = internal && internal.mandate && internal.mandate.origin ? String(internal.mandate.origin) : '';
@@ -6461,14 +6593,19 @@ class Hub {
   }
 
   /**
-   * 给流水线准备 GitHub 仓库：
+   * 给流水线准备 Git 仓库（支持多个命名账号）：
    * - 指令里写了仓库（URL/owner/name）→ 用现成的；
    * - 规则 mode=existing → 必须用 config.repo（不新建）；
    * - 其余 mode=auto → 新建（默认私有）仓库，默认名从指令里取英文关键词。
-   * 同时注册一把该仓库专用的可写部署密钥，任务结束时撤销。
+   * 账号：规则 pipeline.git.account 指定名字 → 否则按指令里的仓库域名 → 否则默认账号。
+   * 认证默认用账号的 token（母机 gh 登录 / 账号 token / 环境变量），规则 auth=deploy-key 时改用一次性部署密钥。
    */
   _preparePipelineGit({ config, parentId, instruction }) {
     const detected = gitWorkspace.detectRepo(instruction);
+    const resolved = this._resolvePipelineGit(config, instruction);
+    const git = resolved.service;
+    const account = resolved.account;
+    const accountOwner = account && account.owner ? account.owner : '';
     const useExisting = Boolean(detected) || config.mode === 'existing';
     let fullName;
     if (detected) {
@@ -6476,9 +6613,9 @@ class Hub {
     } else if (config.repo) {
       fullName = config.repo.includes('/')
         ? config.repo
-        : `${config.owner || this.git.owner()}/${config.repo}`;
+        : `${accountOwner || config.owner || git.owner()}/${config.repo}`;
     } else {
-      const owner = config.owner || this.git.owner();
+      const owner = accountOwner || config.owner || git.owner();
       // 仓库名 = 指令关键词（可读）+ 任务号后缀（避免同名/重复建仓）
       const short = String(parentId).replace(/^task_/, '').slice(-6) || Date.now().toString(36).slice(-6);
       const slug = gitWorkspace.slugify(instruction, 'battlestar').slice(0, 24).replace(/-+$/, '') || 'battlestar';
@@ -6486,7 +6623,7 @@ class Hub {
     }
     let created = false;
     if (!useExisting) {
-      const repo = this.git.ensureRepo({
+      const repo = git.ensureRepo({
         fullName,
         visibility: config.visibility || 'private',
         description: instruction,
@@ -6496,24 +6633,25 @@ class Hub {
     }
     const keyTitle = `battlestar-${String(parentId).replace(/^task_/, '').slice(0, 24)}`;
     // 基线分支以上游仓库的真实默认分支为准（新建仓库不一定是 main）。
-    const baseBranch = typeof this.git.defaultBranch === 'function' ? this.git.defaultBranch(fullName) : 'main';
-    // 认证方式：默认用母机的 gh token（设备侧 HTTPS 推送，编码机不需要登录 GitHub）；
-    // 规则写 auth=deploy-key 时改用一次性部署密钥。
+    const baseBranch = typeof git.defaultBranch === 'function' ? git.defaultBranch(fullName) : 'main';
     const authMode = String(config.auth || 'auto') === 'deploy-key' ? 'deploy-key' : 'auto';
-    const ghToken = authMode === 'deploy-key' || typeof this.git.token !== 'function' ? null : this.git.token();
-    const key = ghToken ? null : this.git.ensureDeployKey({ fullName, title: keyTitle });
+    const ghToken = authMode === 'deploy-key' || typeof git.token !== 'function' ? null : git.token();
+    const key = ghToken ? null : git.ensureDeployKey({ fullName, title: keyTitle });
     const branchPrefix = String(config.branchPrefix || 'dev').replace(/[^A-Za-z0-9._-]/g, '') || 'dev';
     const branch = `${branchPrefix}/${String(parentId).replace(/^task_/, '').slice(-8)}`;
     const [owner, name] = fullName.split('/');
+    const link = (fn) => (typeof git[fn] === 'function' ? git[fn](fullName) : gitWorkspace[fn](fullName, git.host));
     return {
       mode: useExisting ? 'existing' : 'auto',
       created,
       owner,
       name,
       fullName,
-      webUrl: gitWorkspace.webUrl(fullName),
-      url: gitWorkspace.repoUrl(fullName),
-      httpsUrl: gitWorkspace.httpsUrl(fullName),
+      account: account ? account.name : null,
+      accountHost: git.host,
+      webUrl: link('webUrl'),
+      url: link('repoUrl'),
+      httpsUrl: link('httpsUrl'),
       auth: ghToken ? 'token' : 'deploy-key',
       token: ghToken || null,
       branch,
@@ -6547,11 +6685,12 @@ class Hub {
       }
     }
     // token 只走「Hub→设备」的 run_command payload，不落进任务正文/UI/大脑快照/state.json。
-    // 内存里没有时（Hub 重启过）从母机 gh 现取一次。
+    // 内存里没有时（Hub 重启过）按账号现取一次。
     let token = info.token || null;
-    if (info.auth === 'token' && !token && typeof this.git.token === 'function') {
+    const tokenService = this._pipelineGitService(info);
+    if (info.auth === 'token' && !token && tokenService && typeof tokenService.token === 'function') {
       try {
-        token = this.git.token();
+        token = tokenService.token();
         if (token) info.token = token;
       } catch (err) {
         token = null;
@@ -6582,7 +6721,8 @@ class Hub {
     try {
       let result = { revoked: true };
       if (info.auth !== 'token') {
-        result = this.git.revokeDeployKey({
+        const service = this._pipelineGitService(info);
+        result = service.revokeDeployKey({
           fullName: info.fullName,
           keyId: info.keyId,
           keyPath: info.keyPath,

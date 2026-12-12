@@ -5203,3 +5203,12 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
 .pipeline-rules { margin-top: 4px; border-top: 1px solid var(--line); padding-top: 10px; }
 .pipeline-rules summary { cursor: pointer; font-size: 13px; color: var(--text-dim); }
 .pipeline-rules-json { width: 100%; margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; background: rgba(6, 9, 20, 0.72); color: var(--text); border: 1px solid var(--line-strong); border-radius: var(--radius-sm); padding: 10px; resize: vertical; }
+
+
+/* 多 Git 账号卡片 */
+.git-account-list { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.git-account-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: rgba(6, 9, 20, 0.45); align-items: end; }
+.git-account-row label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+.git-account-row input, .git-account-row select { padding: 6px 8px; font-size: 12px; background: rgba(6, 9, 20, 0.72); color: var(--text); border: 1px solid var(--line-strong); border-radius: 6px; }
+.git-account-default { flex-direction: row; align-items: center; gap: 6px; font-size: 12px; color: var(--text); }
+.git-account-row [data-remove] { justify-self: start; align-self: center; }

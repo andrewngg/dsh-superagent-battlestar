@@ -835,6 +835,13 @@
         'Edit the JSON below — saving applies immediately. `when.instruction` is a regex string; `pipeline.git.mode` is auto (create repo) / existing (use the repo named in the instruction) / none.',
       '重新加载': 'Reload',
       '保存规则': 'Save rules',
+      'Git 账户（可绑定多个 GitHub / GitLab 账号）': 'Git accounts (bind multiple GitHub / GitLab accounts)',
+      '给每个账号起个名字，路由规则里写': 'Name each account; in routing rules write',
+      '就能指定用哪个账号；指令里出现仓库地址时也会按域名自动选。token 只存在本机 data 目录，接口不回显；留空表示沿用母机 gh 登录。':
+        'to pick that account; a repo URL in the instruction also selects by host. Tokens live only in the local data folder and are never returned by the API; leave empty to keep using the machine’s gh login.',
+      '添加账号': 'Add account',
+      '保存账户': 'Save accounts',
+      '还没有登记账号，默认使用母机的 gh 登录（GitHub）。': 'No accounts yet — the machine’s gh login (GitHub) is used by default.',
       '路由规则 JSON': 'Routing rules JSON',
       '有步骤失败': 'A step failed',
       '已合并验收': 'Merged & verified',

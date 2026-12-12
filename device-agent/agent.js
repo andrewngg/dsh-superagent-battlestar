@@ -849,7 +849,7 @@ class Agent {
   _launchCommand(command) {
     const promise = this._runCommand(command)
       .catch((err) => {
-        this.log.error(`命令处理异常：${err && err.message ? err.message : err}`);
+        this.log.error(`命令处理异常：${err && err.message ? err.message : err}${err && err.stack ? `\n${String(err.stack).split('\n').slice(1, 6).join('\n')}` : ''}`);
       })
       .finally(() => {
         this.executions.delete(promise);
@@ -942,10 +942,8 @@ class Agent {
   _materializeGit(task) {
     const git = isPlainObject(task.git) ? task.git : null;
     if (!git || !git.url) return;
-    const base = (this.config
-      && this.config.executor
-      && this.config.executor.cli
-      && nonEmptyString(this.config.executor.cli.workdir))
+    const cli = (this.config && this.config.executor && this.config.executor.cli) || {};
+    const base = (nonEmptyString(cli.workdir) ? cli.workdir : '')
       || this.config.cwd
       || process.cwd();
     const repoName = String(git.repoName || (git.fullName || '').split('/').pop() || 'repo')

@@ -11648,7 +11648,7 @@
    * 展示「规则命中 → GitHub 仓库 → 各步状态」，并允许直接编辑路由规则 JSON。
    * 规则读取按需进行（切到开发分类 / 展开规则面板），避免每次快照重建覆盖正在编辑的文本。
    */
-  const pipelineState = { rulesLoaded: false, runsSig: '' };
+  const pipelineState = { rulesLoaded: false, runsSig: '', gitAccountsLoaded: false, gitAccounts: [] };
 
   function pipelineStepStatus(child) {
     if (!child) return 'is-pending';
@@ -11681,6 +11681,7 @@
     const sig = runs
       .map((task) => `${task.id}:${task.status}:${(task.childTaskIds || []).join(',')}`)
       .concat(runs.map((task) => String((task.pipeline.git || {}).revoked)))
+      .concat(runs.map((task) => `${(task.pipeline.git || {}).auth || ''}:${(task.pipeline.git || {}).account || ''}`))
       .join('|');
     if (sig === pipelineState.runsSig) return;
     pipelineState.runsSig = sig;
@@ -11701,7 +11702,10 @@
           ? `<a href="${escapeHtml(git.webUrl || '#')}" target="_blank" rel="noopener">${escapeHtml(git.fullName)}</a>`
           : '仓库未创建';
         const branch = git.branch ? `<span>分支 ${escapeHtml(git.branch)}</span>` : '';
-        const keyState = git.revoked ? '部署密钥已撤销' : '部署密钥使用中';
+        const keyState = git.auth === 'token'
+          ? (git.revoked ? 'Token 认证（已撤销）' : 'Token 认证（母机账号）')
+          : (git.revoked ? '部署密钥已撤销' : '部署密钥使用中');
+        const accountChip = git.account ? `<span>账号 ${escapeHtml(git.account)}</span>` : '';
         const ruleName = task.pipeline.ruleName || task.pipeline.ruleId || '';
         return `
           <div class="pipeline-run">
@@ -11710,7 +11714,7 @@
               <span class="pipeline-run-state ${overall.cls}">${overall.label}</span>
             </div>
             <div class="pipeline-run-meta">
-              <span>${escapeHtml(ruleName)}</span>${repo}${branch}<span>${keyState}</span>
+              <span>${escapeHtml(ruleName)}</span>${repo}${branch}${accountChip}<span>${keyState}</span>
             </div>
             <div class="pipeline-steps">${chips}</div>
           </div>`;
@@ -11773,6 +11777,148 @@
       toast('路由规则已保存并生效', 'success');
     } catch (err) {
       setPipelineStatus(`保存失败：${err.message}`, 'error');
+    }
+  }
+
+  // ---------------------------------------------------------- Git 多账号
+
+  const GIT_PROVIDERS = [
+    ['github', 'GitHub'],
+    ['gitlab', 'GitLab'],
+    ['other', '其它'],
+  ];
+  const GIT_AUTHS = [
+    ['gh-cli', 'gh-cli（母机登录）'],
+    ['token', 'token'],
+    ['env', '环境变量'],
+  ];
+
+  function setGitAccountStatus(text, tone = '') {
+    const el = $('#git-account-status');
+    if (!el) return;
+    el.textContent = text || '';
+    el.dataset.tone = tone || '';
+  }
+
+  function renderGitAccounts() {
+    const box = $('#git-account-list');
+    if (!box) return;
+    const accounts = pipelineState.gitAccounts;
+    if (!accounts.length) {
+      box.innerHTML = '<div class="pipeline-empty">还没有登记账号，默认使用母机的 gh 登录（GitHub）。</div>';
+      return;
+    }
+    box.innerHTML = accounts
+      .map((account, index) => {
+        const providers = GIT_PROVIDERS.map(
+          ([value, label]) => `<option value="${value}"${account.provider === value ? ' selected' : ''}>${label}</option>`
+        ).join('');
+        const auths = GIT_AUTHS.map(
+          ([value, label]) => `<option value="${value}"${account.auth === value ? ' selected' : ''}>${label}</option>`
+        ).join('');
+        const tokenHint = account.hasToken ? '已保存，留空不改' : 'ghp_… / glpat_…';
+        return `
+          <div class="git-account-row" data-index="${index}">
+            <label>名字<input data-field="name" value="${escapeHtml(account.name || '')}" maxlength="40" placeholder="例如 GitHub 主号"></label>
+            <label>类型<select data-field="provider">${providers}</select></label>
+            <label>域名<input data-field="host" value="${escapeHtml(account.host || '')}" placeholder="github.com"></label>
+            <label>归属<input data-field="owner" value="${escapeHtml(account.owner || '')}" placeholder="owner / 群组"></label>
+            <label>认证<select data-field="auth">${auths}</select></label>
+            <label>token<input type="password" autocomplete="new-password" data-field="token" value="" placeholder="${tokenHint}"></label>
+            <label>环境变量名<input data-field="tokenEnv" value="${escapeHtml(account.tokenEnv || '')}" placeholder="GITLAB_TOKEN"></label>
+            <label class="git-account-default"><input type="checkbox" data-field="default"${account.default ? ' checked' : ''}>默认账号</label>
+            <button type="button" class="btn btn-ghost btn-sm" data-remove="1">移除</button>
+          </div>`;
+      })
+      .join('');
+    box.querySelectorAll('.git-account-row').forEach((row) => {
+      const index = Number(row.dataset.index);
+      const account = pipelineState.gitAccounts[index];
+      row.querySelectorAll('[data-field]').forEach((input) => {
+        const field = input.dataset.field;
+        const sync = () => {
+          if (!pipelineState.gitAccounts[index]) return;
+          if (input.type === 'checkbox') {
+            pipelineState.gitAccounts[index][field] = input.checked;
+            if (field === 'default' && input.checked) {
+              pipelineState.gitAccounts.forEach((item, i) => {
+                if (i !== index) item.default = false;
+              });
+              renderGitAccounts();
+            }
+          } else {
+            pipelineState.gitAccounts[index][field] = input.value.trim();
+          }
+        };
+        input.addEventListener('input', sync);
+        input.addEventListener('change', sync);
+      });
+      const remove = row.querySelector('[data-remove]');
+      if (remove) {
+        remove.addEventListener('click', () => {
+          pipelineState.gitAccounts.splice(index, 1);
+          renderGitAccounts();
+        });
+      }
+    });
+  }
+
+  function addGitAccount() {
+    pipelineState.gitAccounts.push({
+      id: '',
+      name: '',
+      provider: 'github',
+      host: 'github.com',
+      owner: '',
+      auth: 'gh-cli',
+      token: '',
+      tokenEnv: '',
+      hasToken: false,
+      default: pipelineState.gitAccounts.length === 0,
+    });
+    renderGitAccounts();
+    const rows = $$('#git-account-list .git-account-row');
+    const last = rows[rows.length - 1];
+    const nameInput = last && last.querySelector('[data-field="name"]');
+    if (nameInput) nameInput.focus();
+  }
+
+  async function loadGitAccounts({ force = false } = {}) {
+    if (pipelineState.gitAccountsLoaded && !force) return;
+    try {
+      const res = await api('/api/git/accounts', { timeout: 15000 });
+      pipelineState.gitAccounts = arr(res && res.accounts);
+      pipelineState.gitAccountsLoaded = true;
+      renderGitAccounts();
+      if (arr(res && res.errors).length) setGitAccountStatus(arr(res.errors).join('；'), 'error');
+      else setGitAccountStatus('');
+    } catch (err) {
+      setGitAccountStatus(`读取账号失败：${err.message}`, 'error');
+    }
+  }
+
+  async function saveGitAccounts() {
+    const accounts = pipelineState.gitAccounts.map((account) => ({
+      id: account.id || undefined,
+      name: account.name,
+      provider: account.provider,
+      host: account.host,
+      owner: account.owner,
+      auth: account.auth,
+      token: account.token || '',
+      tokenEnv: account.tokenEnv,
+      default: Boolean(account.default),
+    }));
+    setGitAccountStatus('保存中…');
+    try {
+      const res = await api('/api/git/accounts', { method: 'PUT', body: { accounts }, timeout: 20000 });
+      pipelineState.gitAccounts = arr(res && res.accounts);
+      pipelineState.gitAccountsLoaded = true;
+      renderGitAccounts();
+      setGitAccountStatus(`已保存 ${pipelineState.gitAccounts.length} 个账号`, 'ok');
+      toast('Git 账号已保存', 'success');
+    } catch (err) {
+      setGitAccountStatus(`保存失败：${err.message}`, 'error');
     }
   }
 
@@ -12017,6 +12163,7 @@
     if (next === 'developer') {
       void resumeDevJob();
       void loadPipelineRules();
+      void loadGitAccounts();
     }
     if (next === 'reminders') ensureRemindersLoaded();
     if (next === 'goals') ensureGoalsLoaded();
@@ -12273,6 +12420,16 @@
     if (rulesBox) {
       rulesBox.addEventListener('toggle', () => {
         if (rulesBox.open) void loadPipelineRules();
+      });
+    }
+    const accountAdd = $('#git-account-add');
+    if (accountAdd) accountAdd.addEventListener('click', addGitAccount);
+    const accountSave = $('#git-account-save');
+    if (accountSave) accountSave.addEventListener('click', () => void saveGitAccounts());
+    const accountsBox = $('#git-accounts-box');
+    if (accountsBox) {
+      accountsBox.addEventListener('toggle', () => {
+        if (accountsBox.open) void loadGitAccounts();
       });
     }
     const devScope = $('#dev-scope');

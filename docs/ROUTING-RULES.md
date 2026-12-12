@@ -68,6 +68,23 @@ curl -s -X PUT -H "x-butler-token: $TOKEN" -H 'content-type: application/json' \
 
 内置默认规则随代码发布（`hub/lib/routing-rules.js` 的 `DEFAULT_RULES`）；想恢复默认，删掉 `hub/data/routing-rules.json` 后重启 Hub。
 
+## 多 Git 账号（GitHub / GitLab，可命名）
+
+默认全部走母机的 `gh` 登录；需要在多个账号之间切换时，在 Hub 控制台 **开发 → 开发流水线 → Git 账户** 登记，或直接调 API（文件 `hub/data/git-accounts.json`）：
+
+```bash
+# 查看（token 不回显，只给 hasToken）
+curl -s -H "x-butler-token: $TOKEN" http://127.0.0.1:7317/api/git/accounts
+# 整体保存（token 留空 = 保留原值）
+curl -s -X PUT -H "x-butler-token: $TOKEN" -H 'content-type: application/json' \
+  -d '{"accounts":[{"name":"主 GitHub","provider":"github.com","owner":"andrewngg","auth":"gh-cli","default":true}]}' \
+  http://127.0.0.1:7317/api/git/accounts
+```
+
+字段：`name`（路由规则里用的名字）、`provider`（`github.com` / `gitlab.com` / 其它域名）、`owner`（默认归属，留空用母机 gh 的登录用户）、`auth` = `gh-cli`（走母机登录）/ `token`（存明文在本机 data 目录）/ `env`（读 `tokenEnv` 环境变量）、`default`（不写 `pipeline.git.account` 时的默认账号）。
+
+选择顺序：规则里 `pipeline.git.account: "主 GitHub"` → 指令里出现的仓库域名 → 默认账号 → 母机 `gh` 登录。GitLab 账号目前支持「已有仓库 + token 推送」，暂不自动建仓；自动建仓仍限 `github.com`。
+
 ## 排查
 
 | 现象 | 原因 / 处理 |

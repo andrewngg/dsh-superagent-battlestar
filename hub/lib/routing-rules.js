@@ -193,8 +193,10 @@ function normalizeGit(raw, prefix = 'pipeline.git') {
     errors.push(`${prefix}.repo 需是 name 或 owner/name`);
   }
   const branchPrefix = (cleanText(raw.branchPrefix, 20) || 'dev').replace(/[^A-Za-z0-9._-]/g, '') || 'dev';
+  // 多账号：填账号名字（或 id）使用 /api/git/accounts 里登记的 GitHub/GitLab 账号；留空按仓库域名取默认账号。
+  const account = cleanText(raw.account, 40);
   return {
-    value: { mode, visibility, owner, repo, branchPrefix },
+    value: { mode, visibility, owner, repo, branchPrefix, account },
     errors,
   };
 }

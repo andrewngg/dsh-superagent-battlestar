@@ -995,6 +995,19 @@ async function handleRequest(hub, req, res) {
     throw notFound('接口不存在');
   }
 
+  // 多 Git 账号：GET 列表（token 隐藏），PUT 整体保存（token 留空 = 保留原值）。
+  if (pathname === '/api/git/accounts') {
+    requireAdmin(hub, req, url);
+    if (method === 'GET') {
+      return sendJson(res, 200, hub.gitAccountsInfo());
+    }
+    if (method === 'PUT' || method === 'POST') {
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, hub.setGitAccounts(body));
+    }
+    throw notFound('接口不存在');
+  }
+
   if (pathname === '/api/tasks') {
     requireAdmin(hub, req, url);
     if (method === 'POST') {
