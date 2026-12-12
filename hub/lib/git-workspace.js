@@ -95,6 +95,47 @@ function webUrl(fullName, host = DEFAULT_HOST) {
   return `https://${host}/${fullName}`;
 }
 
+function num(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * 把 GitHub / GitLab 仓库对象归一化成前端「项目一览」用的形状。
+ * 两个平台字段名不同（full_name / path_with_namespace、html_url / web_url …），在这里抹平。
+ */
+function normalizeRepo(raw, { host, provider } = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  const fullName = String(raw.full_name || raw.path_with_namespace || '').trim();
+  const name = String(raw.name || fullName.split('/').pop() || '').trim();
+  if (!name) return null;
+  const visibility = String(raw.visibility || (raw.private ? 'private' : 'public'));
+  return {
+    name,
+    fullName: fullName || name,
+    webUrl: String(raw.html_url || raw.web_url || (fullName ? webUrl(fullName, host) : '')),
+    httpsUrl: String(raw.clone_url || raw.http_url_to_repo || (fullName ? httpsUrl(fullName, host) : '')),
+    sshUrl: String(raw.ssh_url || raw.ssh_url_to_repo || ''),
+    visibility,
+    private: provider === 'gitlab' ? visibility !== 'public' : Boolean(raw.private),
+    fork: Boolean(raw.fork || raw.forked_from_project),
+    archived: Boolean(raw.archived),
+    description: String(raw.description || '').slice(0, 400),
+    language: String(raw.language || ''),
+    stars: num(raw.stargazers_count != null ? raw.stargazers_count : raw.star_count),
+    forks: num(raw.forks_count != null ? raw.forks_count : raw.forks),
+    openIssues: num(raw.open_issues_count != null ? raw.open_issues_count : raw.open_issues),
+    sizeKB: num(raw.size),
+    defaultBranch: String(raw.default_branch || ''),
+    pushedAt: String(raw.pushed_at || raw.last_activity_at || ''),
+    updatedAt: String(raw.updated_at || raw.last_activity_at || ''),
+    createdAt: String(raw.created_at || ''),
+    homepage: String(raw.homepage || ''),
+    topics: Array.isArray(raw.topics) ? raw.topics.slice(0, 8).map((item) => String(item).slice(0, 40)) : [],
+  };
+}
+
+
 /**
  * @param {{dataDir?:string, log?:(level:string,msg:string)=>void, ghPath?:string, sshKeygenPath?:string,
  *   timeoutMs?:number, exec?:Function, host?:string, provider?:string, label?:string,
@@ -317,6 +358,183 @@ function createGitService(options = {}) {
     return result;
   }
 
+  // ---------------------------------------------------------------- 项目一览
+  // 「账号卡片 → 项目一览」：只读取该账号名下的仓库列表（不建仓、不改权限）。
+
+  const fetchImpl = typeof options.fetchImpl === 'function'
+    ? options.fetchImpl
+    : (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
+
+  function ghJson(args) {
+    const out = ghWithToken(args);
+    try {
+      return JSON.parse(out || 'null');
+    } catch (err) {
+      throw new Error(`解析 ${args[1]} 返回的 JSON 失败：${err.message}`);
+    }
+  }
+
+  /** 列表用的归属：优先账号显式 owner，其次 token/登录账号。 */
+  function listOwner() {
+    if (options.owner) return String(options.owner).replace(/^\/+|\/+$/g, '');
+    try {
+      const mine = ghWithToken(['api', 'user', '--jq', '.login']);
+      if (mine) return mine;
+    } catch (err) {
+      // 落到 owner() 抛更完整的错误
+    }
+    return owner();
+  }
+
+  function sortByPushed(list) {
+    return list.slice().sort((a, b) => {
+      const left = String(a.pushedAt || a.updatedAt || '');
+      const right = String(b.pushedAt || b.updatedAt || '');
+      return right.localeCompare(left);
+    });
+  }
+
+  async function listGithubRepos(max) {
+    const who = listOwner();
+    let me = '';
+    try {
+      me = ghWithToken(['api', 'user', '--jq', '.login']);
+    } catch (err) {
+      me = '';
+    }
+    const collected = new Map();
+    const addAll = (items) => {
+      for (const raw of Array.isArray(items) ? items : []) {
+        const repo = normalizeRepo(raw, { host, provider: 'github' });
+        if (repo) collected.set(repo.fullName.toLowerCase(), repo);
+      }
+    };
+    const errors = [];
+    let count = 0;
+    const pages = Math.max(1, Math.ceil(Math.min(max, 200) / 100));
+    const load = (endpoint, extraQuery = '') => {
+      for (let page = 1; page <= pages && count < max; page += 1) {
+        const query = `per_page=100&sort=pushed&page=${page}${extraQuery ? `&${extraQuery}` : ''}`;
+        let items = null;
+        try {
+          items = ghJson(['api', `${endpoint}?${query}`]);
+          addAll(items);
+          count += Array.isArray(items) ? items.length : 0;
+        } catch (err) {
+          errors.push(err.message);
+          break;
+        }
+        if (!Array.isArray(items) || items.length < 100) break;
+      }
+    };
+    if (who && me && who.toLowerCase() === String(me).toLowerCase()) {
+      load('user/repos', 'affiliation=owner');
+    } else if (who) {
+      load(`users/${encodeURIComponent(who)}/repos`);
+      if (count < max) load(`orgs/${encodeURIComponent(who)}/repos`, 'type=all');
+    } else {
+      load('user/repos');
+    }
+    const repos = sortByPushed([...collected.values()]).slice(0, max);
+    if (!repos.length && errors.length) throw new Error(errors[0]);
+    return {
+      repos,
+      owner: who || me || '',
+      provider: 'github',
+      host,
+      fetchedAt: new Date().toISOString(),
+      note: repos.length ? '' : '该账号下没有可见仓库（认证方式可能只能看到公开仓库）',
+    };
+  }
+
+  async function gitlabGet(pathname) {
+    if (!fetchImpl) throw new Error('当前 Node 运行时没有 fetch，无法访问 GitLab API');
+    const headers = { 'user-agent': 'battlestar-hub' };
+    const tokenValue = token();
+    if (tokenValue) headers['PRIVATE-TOKEN'] = tokenValue;
+    let res;
+    try {
+      res = await fetchImpl(`https://${host}/api/v4${pathname}`, {
+        headers,
+        signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(timeoutMs)
+          : undefined,
+      });
+    } catch (err) {
+      throw new Error(`访问 ${host} 失败：${err.message}`);
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(`${host} 拒绝了请求（HTTP ${res.status}），请检查账号 token 与可见范围`);
+    }
+    if (res.status === 404) return { ok: false, status: 404, data: null };
+    if (!res.ok) {
+      let text = '';
+      try {
+        text = await res.text();
+      } catch (err) {
+        text = '';
+      }
+      throw new Error(`${host} 返回 HTTP ${res.status}${text ? `：${String(text).slice(0, 140)}` : ''}`);
+    }
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (err) {
+      throw new Error(`解析 ${host} 返回的 JSON 失败：${err.message}`);
+    }
+    return { ok: true, status: res.status, data };
+  }
+
+  async function listGitlabRepos(max) {
+    let who = options.owner ? String(options.owner).replace(/^\/+|\/+$/g, '') : '';
+    const collected = new Map();
+    const addAll = (items) => {
+      for (const raw of Array.isArray(items) ? items : []) {
+        const repo = normalizeRepo(raw, { host, provider: 'gitlab' });
+        if (repo) collected.set(repo.fullName.toLowerCase(), repo);
+      }
+    };
+    if (who) {
+      const resp = await gitlabGet(`/users/${encodeURIComponent(who)}/projects?per_page=100&order_by=last_activity_at`);
+      if (resp.ok) addAll(resp.data);
+      else if (resp.status !== 404) throw new Error(`${host} 上没有找到用户 ${who}`);
+    } else {
+      const resp = await gitlabGet('/projects?per_page=100&membership=true&order_by=last_activity_at');
+      if (resp.ok) addAll(resp.data);
+      try {
+        const me = await gitlabGet('/user');
+        if (me.ok && me.data && me.data.username) who = String(me.data.username);
+      } catch (err) {
+        // 认不出用户也不影响列表
+      }
+    }
+    if (!collected.size && who) {
+      const group = await gitlabGet(`/groups/${encodeURIComponent(who)}/projects?per_page=100&order_by=last_activity_at&include_subgroups=false`);
+      if (group.ok) addAll(group.data);
+    }
+    const repos = sortByPushed([...collected.values()]).slice(0, max);
+    return {
+      repos,
+      owner: who,
+      provider: 'gitlab',
+      host,
+      fetchedAt: new Date().toISOString(),
+      note: repos.length ? '' : '该账号下没有可见项目（私有项目需要 PRIVATE-TOKEN 权限足够的 token）',
+    };
+  }
+
+  /**
+   * 列出该账号名下的仓库（账号卡片「项目一览」）。
+   * @param {{limit?:number}} listOptions
+   * @returns {Promise<{repos:object[],owner:string,provider:string,host:string,fetchedAt:string,note:string}>}
+   */
+  async function listRepos({ limit = 100 } = {}) {
+    const max = Math.min(200, Math.max(1, Number(limit) || 100));
+    if (provider === 'gitlab') return listGitlabRepos(max);
+    if (canManageHost || provider === 'github') return listGithubRepos(max);
+    throw new Error(`账号「${label}」的 host=${host} 暂不支持项目一览（目前支持 github.com 与 gitlab.com）`);
+  }
+
   return {
     host,
     provider,
@@ -327,6 +545,7 @@ function createGitService(options = {}) {
     ensureRepo,
     ensureDeployKey,
     revokeDeployKey,
+    listRepos,
     repoExists,
     defaultBranch,
     repoUrl: (fullName) => repoUrl(fullName, host),
@@ -341,5 +560,6 @@ module.exports = {
   repoUrl,
   httpsUrl,
   webUrl,
+  normalizeRepo,
   createGitService,
 };

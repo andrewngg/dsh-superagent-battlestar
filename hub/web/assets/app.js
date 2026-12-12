@@ -269,6 +269,27 @@
     return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
   }
 
+  /** 相对时间（项目一览等地方用，比完整时间更易扫读）。 */
+  function fmtAgo(iso) {
+    const t = parseIso(iso);
+    if (t === null) return '—';
+    const diff = Math.max(0, Date.now() - t);
+    if (diff < 60000) return '刚刚';
+    if (diff < 3600000) return `${Math.floor(diff / 60000)} 分钟前`;
+    if (diff < 86400000) return `${Math.floor(diff / 3600000)} 小时前`;
+    if (diff < 30 * 86400000) return `${Math.floor(diff / 86400000)} 天前`;
+    if (diff < 365 * 86400000) return `${Math.floor(diff / (30 * 86400000))} 个月前`;
+    return `${Math.floor(diff / (365 * 86400000))} 年前`;
+  }
+
+  /** 仓库体积（GitHub/GitLab 给的是 KB）。 */
+  function fmtRepoSize(sizeKB) {
+    const kb = Math.max(0, Number(sizeKB) || 0);
+    if (kb < 1024) return `${Math.round(kb)} KB`;
+    if (kb < 1024 * 1024) return `${(kb / 1024).toFixed(1)} MB`;
+    return `${(kb / 1024 / 1024).toFixed(2)} GB`;
+  }
+
   function fmtDuration(ms) {
     const v = Math.max(0, Number(ms) || 0);
     if (v < 1000) return `${Math.round(v)} 毫秒`;
@@ -11806,6 +11827,7 @@
     const accounts = pipelineState.gitAccounts;
     if (!accounts.length) {
       box.innerHTML = '<div class="pipeline-empty">还没有登记账号，默认使用母机的 gh 登录（GitHub）。</div>';
+      renderGitAccountCards();
       return;
     }
     box.innerHTML = accounts
@@ -11861,6 +11883,7 @@
         });
       }
     });
+    renderGitAccountCards();
   }
 
   function addGitAccount() {
@@ -11920,6 +11943,273 @@
     } catch (err) {
       setGitAccountStatus(`保存失败：${err.message}`, 'error');
     }
+  }
+
+  // ---------------------------------------------------------- 账号项目一览
+  // 账号卡片点开 = 抽屉里列出该账号名下的仓库：搜索、按语言/可见性筛选、按更新时间/名称/星标排序。
+  const repoView = {
+    accountId: '',
+    accountName: '',
+    account: null,
+    loading: false,
+    error: '',
+    data: null,
+    refreshAt: '',
+    query: '',
+    language: 'all',
+    visibility: 'all',
+    sort: 'updated',
+  };
+
+  function gitProviderLabel(provider) {
+    const found = GIT_PROVIDERS.find(([value]) => value === provider);
+    return found ? found[1] : '其它';
+  }
+
+  function renderGitAccountCards() {
+    const box = $('#git-account-cards');
+    if (!box) return;
+    const accounts = pipelineState.gitAccounts.filter((account) => account && account.id);
+    if (!accounts.length) {
+      box.innerHTML = '<div class="pipeline-empty">还没有登记 Git 账号。展开下面的「Git 账户管理」添加 GitHub / GitLab 账号后，就能在这里点开看项目一览。</div>';
+      return;
+    }
+    box.innerHTML = accounts
+      .map((account) => `
+        <button type="button" class="git-account-card" data-account="${escapeHtml(account.id)}" title="查看 ${escapeHtml(account.name || account.id)} 的项目一览">
+          <span class="git-account-card-top">
+            <span class="git-account-card-name">${escapeHtml(account.name || account.id)}</span>
+            <span class="repo-badge">${escapeHtml(gitProviderLabel(account.provider))}</span>
+            ${account.default ? '<span class="repo-badge is-default">默认</span>' : ''}
+          </span>
+          <span class="git-account-card-meta">${escapeHtml(account.owner || '未填归属')} · ${escapeHtml(account.host || '')}</span>
+          <span class="git-account-card-hint">查看项目一览 →</span>
+        </button>`)
+      .join('');
+    box.querySelectorAll('.git-account-card').forEach((card) => {
+      card.addEventListener('click', () => void openAccountRepos(card.dataset.account));
+    });
+  }
+
+  function reposOfData() {
+    const data = repoView.data;
+    return Array.isArray(data && data.repos) ? data.repos.slice() : [];
+  }
+
+  function repoLanguageOptions(repos) {
+    const languages = [...new Set(repos.map((repo) => String(repo.language || '').trim()).filter(Boolean))].sort();
+    const options = ['<option value="all">全部语言</option>'];
+    for (const language of languages) options.push(`<option value="${escapeHtml(language)}">${escapeHtml(language)}</option>`);
+    return options.join('');
+  }
+
+  function visibleRepos() {
+    const query = repoView.query.trim().toLowerCase();
+    const list = reposOfData().filter((repo) => {
+      if (repoView.language !== 'all' && String(repo.language || '') !== repoView.language) return false;
+      if (repoView.visibility === 'public' && repo.private) return false;
+      if (repoView.visibility === 'private' && !repo.private) return false;
+      if (!query) return true;
+      return `${repo.name || ''} ${repo.fullName || ''} ${repo.description || ''}`.toLowerCase().includes(query);
+    });
+    if (repoView.sort === 'name') list.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+    else if (repoView.sort === 'stars') list.sort((a, b) => (Number(b.stars) || 0) - (Number(a.stars) || 0));
+    else list.sort((a, b) => String(b.pushedAt || b.updatedAt || '').localeCompare(String(a.pushedAt || a.updatedAt || '')));
+    return list;
+  }
+
+  function repoCardHtml(repo) {
+    const badges = [
+      repo.private
+        ? '<span class="repo-badge is-private">私有</span>'
+        : '<span class="repo-badge is-public">公开</span>',
+      repo.archived ? '<span class="repo-badge is-warn">归档</span>' : '',
+      repo.fork ? '<span class="repo-badge">fork</span>' : '',
+    ].filter(Boolean).join('');
+    const meta = [
+      repo.language ? `语言 ${escapeHtml(repo.language)}` : '',
+      repo.stars ? `★ ${repo.stars}` : '',
+      repo.forks ? `fork ${repo.forks}` : '',
+      repo.openIssues ? `issue ${repo.openIssues}` : '',
+      repo.sizeKB ? fmtRepoSize(repo.sizeKB) : '',
+      repo.defaultBranch ? `默认分支 ${escapeHtml(repo.defaultBranch)}` : '',
+      repo.pushedAt ? `更新 ${fmtAgo(repo.pushedAt)}` : '',
+    ].filter(Boolean);
+    const topics = (Array.isArray(repo.topics) ? repo.topics : [])
+      .slice(0, 6)
+      .map((topic) => `<span class="repo-topic">${escapeHtml(topic)}</span>`)
+      .join('');
+    return `
+      <article class="repo-card">
+        <div class="repo-card-head">
+          <span class="repo-card-name" title="${escapeHtml(repo.fullName || repo.name || '')}">${escapeHtml(repo.name || '')}</span>
+          ${badges}
+        </div>
+        <p class="repo-card-desc${repo.description ? '' : ' is-muted'}">${escapeHtml(repo.description || '（没有描述）')}</p>
+        ${topics ? `<div class="repo-topics">${topics}</div>` : ''}
+        <div class="repo-card-meta">${meta.map((item) => `<span>${item}</span>`).join('')}</div>
+        <div class="repo-card-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-open="${escapeHtml(repo.webUrl || '')}">打开仓库</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-copy="${escapeHtml(repo.httpsUrl || '')}">复制地址</button>
+          <span class="repo-card-full" title="${escapeHtml(repo.fullName || '')}">${escapeHtml(repo.fullName || '')}</span>
+        </div>
+      </article>`;
+  }
+
+  function renderRepoList() {
+    const list = $('#repo-list');
+    if (!list) return;
+    const summary = $('#repo-summary');
+    if (repoView.loading) {
+      list.innerHTML = '<div class="repo-empty">正在读取账号下的项目…</div>';
+      if (summary) summary.textContent = '';
+      return;
+    }
+    if (repoView.error) {
+      list.innerHTML = `<div class="repo-empty is-error">读取失败：${escapeHtml(repoView.error)}</div>`;
+      if (summary) summary.textContent = '';
+      return;
+    }
+    const all = reposOfData();
+    const items = visibleRepos();
+    const data = repoView.data || {};
+    if (summary) {
+      const parts = [
+        `共 ${all.length} 个仓库`,
+        `显示 ${items.length} 个`,
+        `${data.provider || ''}${data.owner ? ` / ${data.owner}` : ''}`,
+        `同步于 ${fmtDateTime(repoView.refreshAt || data.fetchedAt || '')}`,
+      ].filter(Boolean);
+      if (data.cached) parts.push('缓存');
+      summary.textContent = parts.join(' · ');
+    }
+    if (!items.length) {
+      list.innerHTML = `<div class="repo-empty">${all.length ? '没有符合筛选条件的仓库。' : escapeHtml(data.note || '该账号下没有可见仓库。')}</div>`;
+      return;
+    }
+    list.innerHTML = items.map(repoCardHtml).join('');
+    list.querySelectorAll('[data-open]').forEach((button) => {
+      button.addEventListener('click', () => openServiceUrl(button.dataset.open));
+    });
+    list.querySelectorAll('[data-copy]').forEach((button) => {
+      button.addEventListener('click', () => copyText(button.dataset.copy, '仓库地址已复制'));
+    });
+  }
+
+  function renderRepoShell() {
+    const root = $('#repo-drawer');
+    if (!root) return;
+    const repos = reposOfData();
+    root.innerHTML = `
+      <div class="repo-toolbar">
+        <input id="repo-search" class="repo-search" type="search" placeholder="搜索仓库名 / 描述" value="${escapeHtml(repoView.query)}" aria-label="搜索仓库" />
+        <select id="repo-language" aria-label="语言">${repoLanguageOptions(repos)}</select>
+        <select id="repo-visibility" aria-label="可见性">
+          <option value="all">全部可见性</option>
+          <option value="public">公开</option>
+          <option value="private">私有</option>
+        </select>
+        <select id="repo-sort" aria-label="排序">
+          <option value="updated">最近更新</option>
+          <option value="name">名称 A→Z</option>
+          <option value="stars">星标最多</option>
+        </select>
+        <button type="button" class="btn btn-ghost btn-sm" id="repo-refresh">刷新</button>
+      </div>
+      <div id="repo-summary" class="repo-summary"></div>
+      <div id="repo-list" class="repo-list"></div>`;
+    const languageSelect = root.querySelector('#repo-language');
+    const visibilitySelect = root.querySelector('#repo-visibility');
+    const sortSelect = root.querySelector('#repo-sort');
+    if (languageSelect) languageSelect.value = repoView.language;
+    if (visibilitySelect) visibilitySelect.value = repoView.visibility;
+    if (sortSelect) sortSelect.value = repoView.sort;
+    const search = root.querySelector('#repo-search');
+    if (search) {
+      search.addEventListener('input', () => {
+        repoView.query = search.value;
+        renderRepoList();
+      });
+    }
+    if (languageSelect) {
+      languageSelect.addEventListener('change', () => {
+        repoView.language = languageSelect.value;
+        renderRepoList();
+      });
+    }
+    if (visibilitySelect) {
+      visibilitySelect.addEventListener('change', () => {
+        repoView.visibility = visibilitySelect.value;
+        renderRepoList();
+      });
+    }
+    if (sortSelect) {
+      sortSelect.addEventListener('change', () => {
+        repoView.sort = sortSelect.value;
+        renderRepoList();
+      });
+    }
+    const refresh = root.querySelector('#repo-refresh');
+    if (refresh) refresh.addEventListener('click', () => void fetchAccountRepos({ force: true }));
+  }
+
+  function renderReposBody() {
+    const root = $('#repo-drawer');
+    if (!root) return;
+    if (!repoView.data && !repoView.loading && !repoView.error) {
+      root.innerHTML = '<div class="repo-empty">还没有读取项目，点「刷新」重新拉取。</div>';
+      return;
+    }
+    if (!root.querySelector('.repo-toolbar')) renderRepoShell();
+    renderRepoList();
+  }
+
+  async function fetchAccountRepos({ force = false } = {}) {
+    if (!repoView.accountId) return;
+    repoView.loading = true;
+    repoView.error = '';
+    renderRepoList();
+    try {
+      const suffix = force ? '?refresh=1' : '';
+      const res = await api(`/api/git/accounts/${encodeURIComponent(repoView.accountId)}/repos${suffix}`, { timeout: 30000 });
+      repoView.data = res || null;
+      repoView.refreshAt = (res && res.fetchedAt) || new Date().toISOString();
+    } catch (err) {
+      repoView.error = err && err.message ? err.message : String(err);
+    } finally {
+      repoView.loading = false;
+      renderReposBody();
+    }
+  }
+
+  async function openAccountRepos(accountId) {
+    const account = pipelineState.gitAccounts.find((item) => item && item.id === accountId);
+    if (!account) {
+      toast('先保存账号，再查看项目一览', 'warn');
+      return;
+    }
+    repoView.accountId = account.id;
+    repoView.accountName = account.name || account.id;
+    repoView.account = account;
+    repoView.data = null;
+    repoView.error = '';
+    repoView.query = '';
+    repoView.language = 'all';
+    repoView.visibility = 'all';
+    repoView.sort = 'updated';
+    repoView.loading = true;
+    openDrawer({
+      kind: 'account-repos',
+      id: account.id,
+      title: `${repoView.accountName} · 项目一览`,
+      subNodes: [
+        el('span', { className: 'chip', text: gitProviderLabel(account.provider) }),
+        el('span', { className: 'chip', text: account.owner || account.host || '' }),
+      ],
+      body: el('div', { className: 'repo-drawer', id: 'repo-drawer' }),
+      footerNodes: [],
+    });
+    await fetchAccountRepos();
   }
 
 

@@ -32,6 +32,7 @@ const REMINDER_ADMIN_RE = /^\/api\/reminders\/([^/]+)(?:\/(fire))?$/;
 const REVIEW_NOTE_RE = /^\/api\/review-notes\/([^/]+)$/;
 const RECORD_RE = /^\/api\/records\/([^/]+)$/;
 const DSH_JOB_RE = /^\/api\/dsh\/job\/([^/]+)$/;
+const GIT_ACCOUNT_REPOS_RE = /^\/api\/git\/accounts\/([^/]+)\/repos$/;
 // DSH 的 Web 端口每次启动都可能变化（桌面版默认随机端口），因此 bridge 地址是可运行时
 // 更新的：优先用插件通过 POST /api/dsh/bridge 同步进来的值（同时落盘 <dataDir>/dsh-bridge.json），
 // 其次环境变量 DSH_BRIDGE_URL，最后才是历史默认端口。
@@ -1006,6 +1007,24 @@ async function handleRequest(hub, req, res) {
       return sendJson(res, 200, hub.setGitAccounts(body));
     }
     throw notFound('接口不存在');
+  }
+
+  // 账号卡片「项目一览」：GET /api/git/accounts/:id/repos?refresh=1（只读）。
+  const gitReposMatch = GIT_ACCOUNT_REPOS_RE.exec(pathname);
+  if (gitReposMatch) {
+    requireAdmin(hub, req, url);
+    if (method !== 'GET') throw notFound('接口不存在');
+    let accountId;
+    try {
+      accountId = decodeURIComponent(gitReposMatch[1]);
+    } catch (err) {
+      throw badRequest('账号 ID 非法');
+    }
+    const out = await hub.gitAccountRepos(accountId, {
+      refresh: queryString(url, 'refresh') === '1',
+      limit: queryNumber(url, 'limit'),
+    });
+    return sendJson(res, 200, out);
   }
 
   if (pathname === '/api/tasks') {

@@ -11,7 +11,7 @@
   <title>BattleStar · 控制台</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="assets/vendor/select2.min.css">
-  <link rel="stylesheet" href="assets/style.css?v=20261212d">
+  <link rel="stylesheet" href="assets/style.css?v=20261212f">
 </head>
 <body>
   <!-- 静态图标库（仅常量路径，不承载用户数据） -->
@@ -582,11 +582,13 @@
                 </div>
                 <span id="pipeline-source" class="pipeline-source">加载中…</span>
               </div>
+              <p class="panel-sub pipeline-accounts-hint">点账号卡片查看该账号下的项目：仓库、语言、星标、最近更新。</p>
+              <div id="git-account-cards" class="git-account-cards" aria-live="polite"></div>
               <div id="pipeline-runs" class="pipeline-runs" aria-live="polite">
                 <div class="pipeline-empty">还没有开发流水线。发出「写代码实现…」这类任务就会自动创建仓库并展开流水线。</div>
               </div>
               <details class="pipeline-rules" id="git-accounts-box">
-                <summary>Git 账户（可绑定多个 GitHub / GitLab 账号）</summary>
+                <summary>Git 账户管理（绑定多个 GitHub / GitLab 账号）</summary>
                 <p class="panel-sub">给每个账号起个名字，路由规则里写 <code>pipeline.git.account</code> 就能指定用哪个账号；指令里出现仓库地址时也会按域名自动选。token 只存在本机 data 目录，接口不回显；留空表示沿用母机 gh 登录。</p>
                 <div id="git-account-list" class="git-account-list"></div>
                 <div class="dev-actions">
@@ -787,8 +789,8 @@
 
   <script src="assets/vendor/jquery.min.js" defer></script>
   <script src="assets/vendor/select2.min.js" defer></script>
-  <script src="assets/i18n.js?v=20261212d" defer></script>
+  <script src="assets/i18n.js?v=20261212f" defer></script>
   <script src="assets/review-pages.js?v=20261210a" defer></script>
-  <script src="assets/app.js?v=20261212d" defer></script>
+  <script src="assets/app.js?v=20261212f" defer></script>
 </body>
 </html>

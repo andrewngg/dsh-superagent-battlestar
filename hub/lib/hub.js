@@ -469,6 +469,7 @@ class Hub {
       : path.join(this.dataDir, 'git-accounts.json');
     this._gitAccountsCache = null;
     this._gitServices = new Map();
+    this._gitRepoCache = new Map();
 
     this.ttlMs = util.clampInt(options.ttlMs, LIMITS.HEARTBEAT_TTL_MS, 50, 24 * 3600 * 1000);
     this.heartbeatIntervalMs = util.clampInt(
@@ -6297,6 +6298,30 @@ class Hub {
     this.broadcast('git-accounts.updated', { accounts: info.accounts, at: protocol.nowIso() });
     this.log('info', `Git 账号已更新：${checked.accounts.length} 个（${this.gitAccountsFile}）`);
     return info;
+  }
+
+  /**
+   * 账号卡片「项目一览」：读该账号名下的仓库列表（只读，60s 内存缓存）。
+   * @param {string} accountId
+   * @param {{refresh?:boolean, limit?:number}} options
+   */
+  async gitAccountRepos(accountId, options = {}) {
+    const id = String(accountId || '').trim();
+    const account = this.gitAccounts().accounts.find((item) => item.id === id) || null;
+    if (!account) throw notFound('Git 账号不存在：' + id);
+    const cacheKey = [account.id, account.host, account.owner, account.auth].join('|');
+    const ttlMs = 60 * 1000;
+    const cached = this._gitRepoCache.get(cacheKey);
+    const wantRefresh = options.refresh === true || options.refresh === '1';
+    const masked = gitAccountsRegistry.mask([account])[0];
+    if (!wantRefresh && cached && Date.now() - cached.at < ttlMs) {
+      return { account: masked, ...cached.data, cached: true, at: new Date(cached.at).toISOString() };
+    }
+    const service = this._gitServiceForAccount(account);
+    const limit = Math.min(200, Math.max(1, Number(options.limit) || 100));
+    const data = await service.listRepos({ limit });
+    this._gitRepoCache.set(cacheKey, { at: Date.now(), data });
+    return { account: masked, ...data, cached: false, at: new Date().toISOString() };
   }
 
   /** 按账号配置创建 git 服务（同一账号复用实例）。 */

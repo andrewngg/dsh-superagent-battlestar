@@ -5233,3 +5233,45 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
 .git-account-row input, .git-account-row select { padding: 6px 8px; font-size: 12px; background: rgba(6, 9, 20, 0.72); color: var(--text); border: 1px solid var(--line-strong); border-radius: 6px; }
 .git-account-default { flex-direction: row; align-items: center; gap: 6px; font-size: 12px; color: var(--text); }
 .git-account-row [data-remove] { justify-self: start; align-self: center; }
+
+/* 账号卡片：点开看该账号下的项目一览 */
+.pipeline-accounts-hint { margin: 0 0 8px; }
+.git-account-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; margin: 0 0 14px; }
+.git-account-card { display: flex; flex-direction: column; gap: 6px; text-align: left; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: rgba(124, 140, 255, 0.05); color: var(--text); cursor: pointer; font: inherit; min-width: 0; transition: border-color 0.15s ease, transform 0.15s ease; }
+.git-account-card:hover { border-color: var(--accent-soft); transform: translateY(-1px); }
+.git-account-card-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.git-account-card-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.git-account-card-meta { font-size: 12px; color: var(--text-mute); overflow-wrap: anywhere; }
+.git-account-card-hint { font-size: 12px; color: var(--accent-soft); margin-top: auto; }
+
+.repo-drawer { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.repo-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.repo-toolbar input, .repo-toolbar select { padding: 6px 8px; font-size: 12px; background: rgba(6, 9, 20, 0.72); color: var(--text); border: 1px solid var(--line-strong); border-radius: 6px; min-width: 0; }
+.repo-toolbar select { width: auto; max-width: 100%; flex: 0 1 auto; height: 30px; }
+.repo-toolbar input.repo-search { width: 100%; flex: 1 1 100%; height: 30px; }
+.repo-search { flex: 1 1 180px; }
+.repo-summary { font-size: 12px; color: var(--text-mute); overflow-wrap: anywhere; }
+.repo-list { display: grid; gap: 10px; min-width: 0; }
+.repo-card { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 10px 12px; background: rgba(6, 9, 20, 0.4); min-width: 0; overflow: hidden; }
+.repo-card-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.repo-card-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 100%; }
+.repo-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line-strong); color: var(--text-dim); white-space: nowrap; }
+.repo-badge.is-public { color: var(--green); border-color: rgba(70, 227, 160, 0.4); }
+.repo-badge.is-private { color: var(--violet); border-color: rgba(124, 140, 255, 0.45); }
+.repo-badge.is-warn { color: var(--amber); border-color: rgba(245, 196, 81, 0.45); }
+.repo-badge.is-default { color: var(--cyan); border-color: rgba(86, 212, 255, 0.45); }
+.repo-card-desc { margin: 6px 0 0; font-size: 12px; color: var(--text-dim); overflow-wrap: anywhere; }
+.repo-card-desc.is-muted { color: var(--text-mute); }
+.repo-topics { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
+.repo-topic { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: rgba(124, 140, 255, 0.12); color: var(--accent-soft); overflow-wrap: anywhere; }
+.repo-card-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 8px; font-size: 12px; color: var(--text-mute); overflow-wrap: anywhere; }
+.repo-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.repo-card-full { font-size: 11px; color: var(--text-mute); overflow-wrap: anywhere; min-width: 0; }
+.repo-empty { font-size: 13px; color: var(--text-mute); padding: 10px 0; }
+.repo-empty.is-error { color: var(--red); }
+
+@media (max-width: 640px) {
+  .git-account-cards { grid-template-columns: 1fr; }
+  .repo-toolbar select { flex: 1 1 45%; }
+  .repo-card-actions { row-gap: 4px; }
+}

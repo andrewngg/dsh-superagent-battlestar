@@ -85,6 +85,19 @@ curl -s -X PUT -H "x-butler-token: $TOKEN" -H 'content-type: application/json' \
 
 选择顺序：规则里 `pipeline.git.account: "主 GitHub"` → 指令里出现的仓库域名 → 默认账号 → 母机 `gh` 登录。GitLab 账号目前支持「已有仓库 + token 推送」，暂不自动建仓；自动建仓仍限 `github.com`。
 
+### 账号卡片 → 项目一览
+
+开发页的每个 Git 账号是一张卡片，点开后是一个只读的「项目一览」抽屉：按最近推送排序的仓库列表，带可见性（公开/私有/归档/fork）、语言、星标、fork 数、体积、默认分支、最近更新时间、描述与 topics；顶部可搜索仓库名/描述、按语言和可见性筛选、切换排序（最近更新 / 名称 / 星标），每条仓库有「打开仓库」「复制地址」，底部备注是同步时间。
+
+接口（只读，60 秒内存缓存；`refresh=1` 强制刷新，`limit` 默认 100、最多 200）：
+
+```bash
+curl -s -H "x-butler-token: $TOKEN" \
+  "http://127.0.0.1:7317/api/git/accounts/<账号 id>/repos?limit=100"
+```
+
+返回 `{ account, repos: [...], owner, provider, host, fetchedAt, note, cached, at }`。GitHub 走母机 `gh api`（本人 `user/repos?affiliation=owner`，他人先 `users/:owner/repos` 再 `orgs/:owner/repos`）；GitLab 走 `api/v4`（`users/:owner/projects` → `/projects?membership=true` → `groups/:owner/projects`），带 `PRIVATE-TOKEN`。token 只在服务端使用，列表接口不回显；账号没有 token 时私有仓库不会出现，`note` 会说明原因。
+
 ## 排查
 
 | 现象 | 原因 / 处理 |
