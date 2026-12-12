@@ -63,6 +63,8 @@ public final class HubApi {
             conn.setReadTimeout(30000);
             conn.setRequestMethod(method);
             conn.setRequestProperty("Accept", "application/json");
+            // 命令接口是「取走即删」，任何一层缓存都会让命令丢失/重复
+            conn.setUseCaches(false);
             if (jsonBody != null) {
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json");
@@ -121,8 +123,8 @@ public final class HubApi {
                 "x-butler-device-token", deviceToken == null ? "" : deviceToken);
     }
 
-    /** 取待处理命令（waitMs=0，不阻塞）。返回命令数组（可能为空）。 */
-    public static JSONArray peekCommands(String hub, String deviceId, String deviceToken) {
+    /** 一次性取走待处理命令（waitMs=0，不阻塞）。注意：Hub 侧 GET /commands 是「取出即删除」，不是窥探。 */
+    public static JSONArray takeCommands(String hub, String deviceId, String deviceToken) {
         Result res = http("GET", hub + "/api/devices/" + enc(deviceId) + "/commands?waitMs=0&limit=5",
                 null, "x-butler-device-token", deviceToken == null ? "" : deviceToken);
         if (!res.ok()) return new JSONArray();

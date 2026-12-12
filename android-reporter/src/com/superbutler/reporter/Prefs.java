@@ -5,6 +5,9 @@ import android.content.SharedPreferences;
 
 /** 定位上报 App 的本地配置（SharedPreferences）。 */
 public final class Prefs {
+    /** 与 AndroidManifest.xml 的 versionName 保持一致（构建脚本会校验两者相同）。 */
+    public static final String APP_VERSION = "0.1.1";
+
     public static final String HUB_URL = "hub_url";
     public static final String JOIN_CODE = "join_code";
     public static final String DEVICE_NAME = "device_name";
@@ -15,6 +18,8 @@ public final class Prefs {
     public static final String LAST_REPORT_AT = "last_report_at";
     public static final String LAST_REPORT_MSG = "last_report_msg";
     public static final String LAST_LOCATION = "last_location";
+    public static final String RETRY_COUNT = "retry_count";
+    public static final String LAST_RETRY_AT = "last_retry_at";
 
     public static final int DEFAULT_INTERVAL_MIN = 20;
     public static final int MIN_INTERVAL_MIN = 15; // 与 AlarmManager 周期下限一致，省电
@@ -53,6 +58,11 @@ public final class Prefs {
     }
     public void saveIntervalMinutes(int min) { sp.edit().putInt(INTERVAL_MIN, min).apply(); }
     public void setRunning(boolean v) { sp.edit().putBoolean(RUNNING, v).apply(); }
+
+    public int retryCount() { return sp.getInt(RETRY_COUNT, 0); }
+    public void setRetryCount(int n) { sp.edit().putInt(RETRY_COUNT, Math.max(0, n)).apply(); }
+    public String lastRetryAt() { return sp.getString(LAST_RETRY_AT, ""); }
+    public void setLastRetryAt(String iso) { sp.edit().putString(LAST_RETRY_AT, iso == null ? "" : iso).apply(); }
     public void saveLastReport(String at, String msg, String location) {
         SharedPreferences.Editor e = sp.edit();
         e.putString(LAST_REPORT_AT, at == null ? "" : at);

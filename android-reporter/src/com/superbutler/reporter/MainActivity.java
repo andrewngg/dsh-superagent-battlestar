@@ -2,7 +2,6 @@ package com.superbutler.reporter;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -49,7 +48,6 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         p = new Prefs(this);
         setContentView(buildLayout());
-        bindViews();
         load();
         requestPermissionsIfNeeded();
     }
@@ -169,30 +167,48 @@ public class MainActivity extends Activity {
         return scroll;
     }
 
-    private void bindViews() {
-        // 无（已在 buildLayout 里绑定）
-    }
-
+    /** 重新从 Prefs 读配置与状态。状态是整体重建的，不能在旧文本上追加（否则每次 onResume 都多一行）。 */
     private void load() {
         hubEdit.setText(p.hubUrl());
         joinEdit.setText(p.joinCode());
         nameEdit.setText(p.deviceName());
         intervalEdit.setText(String.valueOf(p.intervalMinutes()));
-        refreshStatus();
-        boolean registered = !p.deviceId().isEmpty() && !p.deviceToken().isEmpty();
-        startBtn.setEnabled(registered);
-        stopBtn.setEnabled(registered);
+
+        boolean registered = registered();
+        startBtn.setEnabled(registered && !p.running());
+        stopBtn.setEnabled(registered && p.running());
         nowBtn.setEnabled(registered);
-        if (registered) {
-            statusView.setText(statusView.getText() + "\n已注册设备：" + p.deviceId());
-        }
+        refreshStatus();
+    }
+
+    private boolean registered() {
+        return !p.deviceId().isEmpty() && !p.deviceToken().isEmpty();
     }
 
     private void refreshStatus() {
-        String base = "上次上报：" + (p.lastReportAt().isEmpty() ? "无" : p.lastReportAt());
-        if (!p.lastReportMsg().isEmpty()) base += "\n" + p.lastReportMsg();
-        if (!p.lastLocation().isEmpty()) base += "\n最近位置：" + p.lastLocation();
-        statusView.setText(base);
+        StringBuilder sb = new StringBuilder();
+        sb.append(p.running()
+                ? "周期上报：已开启（每 " + p.intervalMinutes() + " 分钟一次）"
+                : "周期上报：未开启");
+        if (!registered()) {
+            sb.append("\n尚未注册设备：先填 Hub 地址与加入码，点「注册并连接 Hub」。");
+        } else {
+            sb.append("\n设备 ID：").append(p.deviceId());
+        }
+        boolean locGranted = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        if (!locGranted) {
+            sb.append("\n⚠ 定位权限未授予：上报会一直跳过，请到系统设置里允许定位。");
+        }
+        sb.append("\n上次上报：").append(p.lastReportAt().isEmpty() ? "无" : p.lastReportAt());
+        if (!p.lastReportMsg().isEmpty()) sb.append("\n").append(p.lastReportMsg());
+        if (!p.lastLocation().isEmpty()) sb.append("\n最近位置：").append(p.lastLocation());
+        int retry = p.retryCount();
+        if (retry > 0) {
+            sb.append("\n已安排重试：第 ").append(retry).append(" 次");
+        }
+        sb.append("\n\n版本 ").append(Prefs.APP_VERSION);
+        statusView.setText(sb.toString());
     }
 
     private void requestPermissionsIfNeeded() {
@@ -215,11 +231,13 @@ public class MainActivity extends Activity {
         for (int r : grantResults) {
             if (r != PackageManager.PERMISSION_GRANTED) {
                 toast("部分权限被拒绝：定位/通知权限会影响上报，请在系统设置里开启。");
-                return;
+                break;
             }
         }
+        refreshStatus();
     }
 
+    /** 保存基础配置；间隔被夹到下限，运行中改间隔会立即重排闹钟。 */
     private void saveBasic() {
         p.saveHubUrl(hubEdit.getText().toString());
         p.saveJoinCode(joinEdit.getText().toString());
@@ -230,7 +248,13 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             interval = Prefs.DEFAULT_INTERVAL_MIN;
         }
+        if (interval < Prefs.MIN_INTERVAL_MIN) interval = Prefs.MIN_INTERVAL_MIN;
+        boolean changed = interval != p.intervalMinutes();
         p.saveIntervalMinutes(interval);
+        intervalEdit.setText(String.valueOf(interval));
+        if (changed && p.running()) {
+            Scheduler.schedule(this);
+        }
     }
 
     private void doRegister() {
@@ -245,26 +269,32 @@ public class MainActivity extends Activity {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
-                final HubApi.Result res = HubApi.register(hub, join, p.deviceName(), "0.1.0");
+                final HubApi.Result res = HubApi.register(hub, join, p.deviceName(), Prefs.APP_VERSION);
+                final JSONObject body = res.json(); // 只解析一次；响应不是 JSON 时为 null
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        if (res.ok()) {
-                            JSONObject j = res.json();
-                            String deviceId = j.optString("deviceId", "");
-                            String deviceToken = j.optString("deviceToken", "");
+                        if (res.ok() && body != null) {
+                            String deviceId = body.optString("deviceId", "");
+                            String deviceToken = body.optString("deviceToken", "");
+                            if (deviceId.isEmpty() || deviceToken.isEmpty()) {
+                                statusView.setText("注册失败：Hub 返回内容缺少设备 ID / 令牌。");
+                                return;
+                            }
                             p.saveDevice(deviceId, deviceToken);
-                            statusView.setText("已注册并连接成功。\n设备 ID：" + deviceId);
+                            String rotated = body.optString("joinCode", "");
+                            if (!rotated.isEmpty()) p.saveJoinCode(rotated); // 母机可能已轮换加入码
                             toast("注册成功，设备 ID：" + deviceId);
-                            startBtn.setEnabled(true);
-                            stopBtn.setEnabled(true);
-                            nowBtn.setEnabled(true);
+                            load();
+                            statusView.setText("已注册并连接成功。\n设备 ID：" + deviceId);
                         } else if (res.status == 401 || res.status == 403) {
-                            statusView.setText("注册失败：加入码无效或 Hub 拒绝（403）。请检查加入码。");
+                            statusView.setText("注册失败：加入码无效或 Hub 拒绝（HTTP " + res.status + "）。请检查加入码。");
                         } else if (res.status == -1) {
                             statusView.setText("注册失败：无法连接 " + hub + "（" + res.error() + "）");
-                        } else {
+                        } else if (!res.ok()) {
                             statusView.setText("注册失败 HTTP " + res.status + "：" + res.error());
+                        } else {
+                            statusView.setText("注册失败：Hub 响应解析失败（" + res.body + "）");
                         }
                     }
                 });
@@ -274,33 +304,36 @@ public class MainActivity extends Activity {
     }
 
     private void doStart() {
-        if (p.deviceId().isEmpty() || p.deviceToken().isEmpty()) {
+        if (!registered()) {
             toast("请先「注册并连接 Hub」。");
             return;
         }
+        saveBasic();
         p.setRunning(true);
         Scheduler.schedule(this);
-        AlarmReceiver.startReport(this); // 立即先报一次
+        boolean ok = AlarmReceiver.startReport(this); // 立即先报一次
         refreshStatus();
-        statusView.setText("已开启周期上报（每 " + p.intervalMinutes() + " 分钟一次）。");
-        toast("周期上报已开启。");
+        if (ok) {
+            toast("周期上报已开启（每 " + p.intervalMinutes() + " 分钟一次）。");
+        } else {
+            toast("周期上报已开启，但本次立即上报未能启动（稍后由系统作业补报）。");
+        }
     }
 
     private void doStop() {
         p.setRunning(false);
         Scheduler.cancel(this);
         refreshStatus();
-        statusView.setText("已停止周期上报。");
         toast("周期上报已停止。");
     }
 
     private void doNow() {
-        if (p.deviceId().isEmpty() || p.deviceToken().isEmpty()) {
+        if (!registered()) {
             toast("请先「注册并连接 Hub」。");
             return;
         }
-        AlarmReceiver.startReport(this);
-        statusView.setText("正在立即上报一次…");
+        boolean ok = AlarmReceiver.startReport(this);
+        statusView.setText(ok ? "正在立即上报一次…" : "无法立即上报（没拿到定位权限或被系统限制），请稍后重试。");
     }
 
     private void requestBatteryExemption() {

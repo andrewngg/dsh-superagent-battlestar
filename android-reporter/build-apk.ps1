@@ -7,7 +7,8 @@
 
 .DESCRIPTION
   输入：android-reporter/AndroidManifest.xml、android-reporter/res/**、android-reporter/src/**/*.java
-  输出：dist/FamilyLocationReporter-0.1.0.apk（已用 android-reporter/keystore/reporter.keystore 签名）
+  输出：dist/FamilyLocationReporter-<versionName>.apk（版本号取自 AndroidManifest.xml）
+        已用 android-reporter/keystore/reporter.keystore 签名（首次构建自动生成，不入库）
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File android-reporter\build-apk.ps1
@@ -33,7 +34,17 @@ $ResZip = Join-Path $BuildDir 'res.zip'
 $UnsignedApk = Join-Path $BuildDir 'app-unsigned.apk'
 $AlignedApk = Join-Path $BuildDir 'app-aligned.apk'
 $DistDir = Join-Path $RepoRoot 'dist'
-$ApkName = 'FamilyLocationReporter-0.1.0.apk'
+$ManifestPath = Join-Path $AndroidDir 'AndroidManifest.xml'
+
+# 版本号只有一个来源：AndroidManifest.xml。APK 文件名、badging 断言都从它派生，
+# 避免「脚本里写 0.1.0、manifest 里写 0.1.1」这种产物名对不上的情况。
+$ManifestXml = [xml](Get-Content $ManifestPath -Raw -Encoding UTF8)
+$VersionName = [string]$ManifestXml.manifest.versionName
+$VersionCode = [string]$ManifestXml.manifest.versionCode
+if (-not $VersionName -or -not $VersionCode) {
+    throw "AndroidManifest.xml 缺少 android:versionName / android:versionCode"
+}
+$ApkName = "FamilyLocationReporter-$VersionName.apk"
 $ApkOut = Join-Path $DistDir $ApkName
 $KeystoreDir = Join-Path $AndroidDir 'keystore'
 $Keystore = Join-Path $KeystoreDir 'reporter.keystore'
@@ -325,12 +336,16 @@ Write-Host ("APK: {0}" -f $ApkItem.FullName)
 Write-Host ("大小: {0} bytes ({1} MB)" -f $ApkItem.Length, $ApkSizeMb)
 Write-Host ("SHA256: {0}" -f (Get-FileHash $ApkOut -Algorithm SHA256).Hash)
 
-# 断言：包名 / SDK / 启动 Activity
+# 断言：包名 / 版本 / SDK / 启动 Activity
 $expectedBadging = @(
     "package: name='$PackageName'",
-    "sdkVersion:'$MinSdk'",
+    "versionCode='$VersionCode'",
+    "versionName='$VersionName'",
+    "minSdkVersion:'$MinSdk'",
     "targetSdkVersion:'$TargetSdk'",
-    "launchable-activity: name='$PackageName.MainActivity'"
+    "launchable-activity: name='$PackageName.MainActivity'",
+    "uses-permission: name='android.permission.ACCESS_WIFI_STATE'",
+    "uses-permission: name='android.permission.RECEIVE_BOOT_COMPLETED'"
 )
 foreach ($expect in $expectedBadging) {
     if ($Badging -notlike ("*" + $expect + "*")) {
@@ -341,7 +356,15 @@ if ($ApkItem.Length -ge $MaxApkBytes) {
     throw ("APK 体积 {0} MB 超过 5 MB 目标上限" -f $ApkSizeMb)
 }
 
+# 断言：界面显示的版本号常量与 manifest 保持一致（两者不一致会导致状态页版本显示错误）
+$PrefsPath = Join-Path $AndroidDir 'src/com/superbutler/reporter/Prefs.java'
+$PrefsText = Get-Content $PrefsPath -Raw -Encoding UTF8
+if ($PrefsText -notmatch ('APP_VERSION\s*=\s*"' + [regex]::Escape($VersionName) + '"')) {
+    throw ("Prefs.APP_VERSION 与 AndroidManifest versionName ({0}) 不一致" -f $VersionName)
+}
+Write-Host ("  [OK]   Prefs.APP_VERSION = {0}" -f $VersionName)
+
 Write-Host ''
-Write-Host '✅ 构建成功：dist/FamilyLocationReporter-0.1.0.apk 已生成并通过静态校验' -ForegroundColor Green
-Write-Host '安装：adb install -r "dist\FamilyLocationReporter-0.1.0.apk"' -ForegroundColor Green
+Write-Host ("✅ 构建成功：dist/{0} 已生成并通过静态校验" -f $ApkName) -ForegroundColor Green
+Write-Host ('安装：adb install -r "dist\' + $ApkName + '"') -ForegroundColor Green
 exit 0
