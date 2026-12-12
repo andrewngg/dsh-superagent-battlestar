@@ -8227,6 +8227,14 @@ class Hub {
       context.parentTaskId = task.parentTaskId;
     }
     const gitInfo = this._gitPayloadForTask(task);
+    // 注入的技能包即使被降级为软提示，也要随派发传给设备：技能是装在设备本机的，
+    // 设备 manifest 没有声明不代表不能用（Hermes 遇到 unknown_skill 会降级重试）。
+    const payloadRequirements = { ...task.requirements };
+    const autoSkills = util.arr(task.autoSkills).map(String).filter(Boolean);
+    if (autoSkills.length) {
+      const declared = util.arr(payloadRequirements.skills).map(String).filter(Boolean);
+      payloadRequirements.skills = [...new Set([...declared, ...autoSkills])].slice(0, 10);
+    }
     return {
       id: protocol.randomId('cmd'),
       type: 'run_task',
@@ -8234,7 +8242,7 @@ class Hub {
       createdAt: protocol.nowIso(),
       payload: {
         instruction: task.instruction,
-        requirements: { ...task.requirements },
+        requirements: payloadRequirements,
         priority: task.priority,
         timeoutSec: task.timeoutSec,
         // 时长档位：设备侧用它决定单次执行的墙钟上限（maxRunSec），与 Hub 计时器保持一致。

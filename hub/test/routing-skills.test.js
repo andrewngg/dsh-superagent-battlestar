@@ -64,8 +64,7 @@ test('显式 skills 保留，检测到的追加在后', async (t) => {
   assert.deepEqual(task.requirements.skills, ['custom-skill', 'uiux-design', 'coding-standards']);
 });
 
-test('流水线第 1 步合并步骤技能与检测技能', async (t) => {
-  const env = await startTestHub(t, { routingRules: [PIPELINE_RULE] });
+test('流水线第 1 步合并步骤技能与检测技能', async (t) => {  const env = await startTestHub(t, { routingRules: [PIPELINE_RULE] });
   // 设备声明了编码/设计技能包时，注入的技能不会被降级（没有设备支持才降级为 hint）。
   await registerDevice(
     env,
@@ -82,4 +81,24 @@ test('流水线第 1 步合并步骤技能与检测技能', async (t) => {
   assert.equal(parent.childTaskIds.length, 1);
   const step = await getTask(env, parent.childTaskIds[0]);
   assert.deepEqual(step.requirements.skills, ['programmer', 'uiux-design', 'coding-standards']);
+});
+
+test('降级为软提示时，派发载荷仍带注入技能（技能装在设备本机）', async (t) => {
+  const env = await startTestHub(t);
+  const device = await registerDevice(env, makeManifest({ skills: [] }));
+  const task = await createTask(env, {
+    instruction: '重做设置页的布局与配色，深色优先',
+    requirements: { deviceId: device.id },
+    timeoutSec: 120,
+  });
+  assert.deepEqual(task.requirements.skills, [], '没有设备声明技能包时不应保留硬技能');
+  assert.deepEqual(task.requirements.hint, ['uiux-design', 'coding-standards'], '应降级为提示');
+  const internal = env.hub.tasks.get(task.id);
+  const deviceObj = env.hub.devices.get(device.id);
+  const command = env.hub._buildRunCommand(internal, deviceObj);
+  assert.deepEqual(
+    command.payload.requirements.skills,
+    ['uiux-design', 'coding-standards'],
+    '发给设备的技能列表要包含注入的技能包',
+  );
 });
