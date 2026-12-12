@@ -1,4 +1,4 @@
-﻿# BattleStar · 架构设计
+# BattleStar · 架构设计
 
 > BattleStar 把「一个管家 + 多台家里的 AI 设备」组织成一个可观测、可指挥的私有集群。
 > 设计概念参考 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（目标—授权—执行—回报），

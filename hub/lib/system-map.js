@@ -16,17 +16,22 @@
  */
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
 const MAP_FILE = path.resolve(__dirname, '..', 'data', 'system-map.json');
+// 仓库内目录按相对位置推导；仓库外目录按用户主目录推导，避免在代码里写死本机绝对路径。
+const HUB_DIR = path.resolve(__dirname, '..');
+const REPO_ROOT = path.resolve(HUB_DIR, '..');
+const USER_DOCUMENTS = path.join(os.homedir(), 'Documents');
 
 const DEFAULT_ENTRIES = [
   {
     port: 8090,
     url: 'http://127.0.0.1:8090/',
     app: '反腐采购风险看板（mys 仪表盘）',
-    workspace: 'C:\\Users\\me\\Documents\\super ai\\super-butler\\worker-workspace\\mys',
+    workspace: path.join(REPO_ROOT, 'worker-workspace', 'mys'),
     marker: '/static/opening/app.js',
     note: 'opening 动画 + 四语言切换已集成在此应用；端口 8090 就是交付目标。',
   },
@@ -34,7 +39,7 @@ const DEFAULT_ENTRIES = [
     port: 7317,
     url: 'http://127.0.0.1:7317/',
     app: 'BattleStar Hub',
-    workspace: 'C:\\Users\\me\\Documents\\super ai\\super-butler\\hub',
+    workspace: HUB_DIR,
     marker: '',
     note: 'Hub 服务本身（目标调度/任务编排）。',
   },
@@ -42,7 +47,7 @@ const DEFAULT_ENTRIES = [
     port: 8000,
     url: 'http://127.0.0.1:8000/',
     app: 'ai-corruption（仅 opening 素材来源）',
-    workspace: 'C:\\Users\\me\\Documents\\ai-corruption',
+    workspace: path.join(USER_DOCUMENTS, 'ai-corruption'),
     marker: '',
     note: '只提供 opening 素材；不得作为 8090 目标的检查/修改/重启对象。',
   },

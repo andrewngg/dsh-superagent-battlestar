@@ -38,3 +38,8 @@ tmp/
 .smoke/
 .chrome-profile/
 .chrome-shot*/
+
+# 本机临时截图（adb 冒烟 / 应用验收，不入库）
+screenshots/adb-test/
+screenshots/malaypro-smoke-*/
+screenshots/malaypro-tts*/

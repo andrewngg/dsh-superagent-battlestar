@@ -32,7 +32,7 @@ test('target 归一化：URL/端口/目录/验收命令/禁碰目录', () => {
   const ok = normalizeGoalTarget({
     url: 'http://127.0.0.1:8090/',
     app: '反腐采购风险看板',
-    workspace: 'C:\\Users\\me\\Documents\\super ai\\super-butler\\worker-workspace\\mys\\',
+    workspace: 'C:\\Users\\me\\Documents\\mys\\',
     verifyCmd: 'curl -sS http://127.0.0.1:8090/ | Select-String -Pattern opening',
     marker: '/static/opening/app.js',
     forbidden: ['C:\\Users\\me\\Documents\\ai-corruption', '端口 8000'],
@@ -70,7 +70,7 @@ test('从自由文本提取 URL / 端口 / 目录', () => {
 
 test('一致性告警：绑定 8090 后指导提到 8000 → conflict', () => {
   const goal = {
-    target: { url: 'http://127.0.0.1:8090/', port: 8090, workspace: 'C:\\Users\\me\\Documents\\super ai\\super-butler\\worker-workspace\\mys' },
+    target: { url: 'http://127.0.0.1:8090/', port: 8090, workspace: 'C:\\Users\\me\\Documents\\mys' },
     description: '',
     guidance: [],
   };
