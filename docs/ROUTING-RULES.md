@@ -98,6 +98,22 @@ curl -s -H "x-butler-token: $TOKEN" \
 
 返回 `{ account, repos: [...], owner, provider, host, fetchedAt, note, cached, at }`。GitHub 走母机 `gh api`（本人 `user/repos?affiliation=owner`，他人先 `users/:owner/repos` 再 `orgs/:owner/repos`）；GitLab 走 `api/v4`（`users/:owner/projects` → `/projects?membership=true` → `groups/:owner/projects`），带 `PRIVATE-TOKEN`。token 只在服务端使用，列表接口不回显；账号没有 token 时私有仓库不会出现，`note` 会说明原因。
 
+## 技能包（uiux-design / coding-standards）
+
+Hub 会按任务内容自动给 Hermes 设备注入技能包（2026-12-12 起）：
+
+| 命中内容 | 注入的技能 | 说明 |
+| --- | --- | --- |
+| UI/UX/界面/页面/布局/排版/样式/配色/字体/动效/交互设计/设计稿/响应式/登录页/注册页/落地页/首页/landing/dashboard/视觉 | `uiux-design` + `coding-standards` | 页面设计类任务必须同时带编码规范 |
+| 实现/编写/新增/修复/重构/调试/排查/优化/代码/脚本/函数/接口/模块/bug/缺陷/测试/命令行/算法 | `coding-standards` | 纯编码类任务 |
+| 都不命中 | 不注入 | 避免让 Hermes 遇到未安装的技能 |
+
+- 合并规则：用户/规则显式给的 `requirements.skills` 在前，检测到的追加在后（上限 10）；任务事件里会有 `skills` 一条说明。
+- **软要求**：自动注入的技能不会把任务饿死。派发时如果没有任何在线设备声明该技能，会自动降级为 `requirements.hint`（事件里写「没有在线设备支持，已降级为提示」），任务照常派发；设备真正声明了技能（manifest 里带 id）时按硬能力匹配。
+- 技能包本体在 `hub/web/skills/<name>/SKILL.md`，Hub 直接静态服务：`http://<hub>:7317/skills/<name>/SKILL.md`（无鉴权，供工作机 `hermes skills install` 拉取）。
+- 流水线：只有第 1 步（开发步）合并检测到的技能；第 2/3 步沿用步骤自己声明的技能。
+- 运维/系统任务想跳过规则展开：`POST /api/tasks` 时带 `"pipeline": false`（只影响本次创建，不写状态）；指令里不要出现「写/实现…代码/脚本」这类会被规则命中的措辞更稳妥。
+
 ## 排查
 
 | 现象 | 原因 / 处理 |

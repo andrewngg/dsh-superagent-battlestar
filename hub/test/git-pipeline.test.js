@@ -243,3 +243,62 @@ test('流水线 git（token 认证）：派发带母机 token、不注册部署�
     'state.json 不能长期保存 token',
   );
 });
+
+test('流水线子任务超时按步骤声明，不被父任务预算截短', async (t) => {
+  const git = makeFakeGit();
+  const env = await startTestHub(t, { routingRules: [GIT_RULE], git });
+  await registerDevice(env, DEVICE_MANIFEST);
+
+  // 父任务 120s：旧逻辑会把第 1 步（声明 300s）砍成 120s，长开发步骤必然超时。
+  const parent = await createTask(env, { instruction: '帮我写代码实现一个导出功能', timeoutSec: 120 });
+  assert.equal(parent.isPlan, true);
+  const [step1Id, step2Id] = parent.childTaskIds;
+  const step1 = await waitFor(
+    async () => {
+      const task = await getTask(env, step1Id);
+      return task.timeoutSec >= 300 ? task : null;
+    },
+    { label: '第 1 步按声明时长' },
+  );
+  assert.equal(step1.timeoutSec, 300);
+  assert.ok(step1.maxRunSec >= 300, 'maxRunSec 不能低于 timeoutSec');
+  const step2 = await getTask(env, step2Id);
+  assert.equal(step2.timeoutSec, 300);
+});
+
+test('重试旧流水线子任务时按步骤声明恢复被截短的超时', async (t) => {
+  const git = makeFakeGit();
+  const env = await startTestHub(t, { routingRules: [GIT_RULE], git });
+  const device = await registerDevice(env, DEVICE_MANIFEST);
+  const parent = await createTask(env, { instruction: '帮我写代码实现一个导出功能', timeoutSec: 120 });
+  const [step1Id] = parent.childTaskIds;
+  await waitFor(
+    async () => {
+      const task = await getTask(env, step1Id);
+      return task.status === 'assigned' ? task : null;
+    },
+    { label: '第一步派发' },
+  );
+  const stored = env.hub.tasks.get(step1Id);
+  // 模拟旧版本留下的数据：步骤预算被父任务 120s 截短，重试也用这个短预算。
+  stored.timeoutSec = 120;
+  stored.maxRunSec = 120;
+  stored.attempts = 2;
+  env.hub._finishTask(stored, 'failed', { error: '执行超时' });
+  const retried = env.hub.retryTask(stored);
+  assert.equal(retried.timeoutSec, 300, '重试应恢复流水线第 1 步声明的 300s');
+  assert.ok(retried.maxRunSec >= 300, 'maxRunSec 也要跟着抬起来');
+});
+
+test('流水线后续步骤不继承父任务点名的设备', async (t) => {
+  const git = makeFakeGit();
+  const env = await startTestHub(t, { routingRules: [GIT_RULE], git });
+  const coding = await registerDevice(env, DEVICE_MANIFEST);
+  const parent = await createTask(env, {
+    instruction: '帮我写代码实现一个导出功能',
+    requirements: { deviceId: coding.deviceId },
+  });
+  const children = parent.childTaskIds.map((id) => env.hub.tasks.get(id));
+  assert.equal(children[0].requirements.deviceId, coding.deviceId, '第 1 步沿用点名设备');
+  assert.equal(children[1].requirements.deviceId, null, '后续步骤按自己的画像路由，不继承编码机');
+});

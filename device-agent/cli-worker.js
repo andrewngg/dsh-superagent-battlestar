@@ -828,18 +828,18 @@ async function runHermesLegacy(ctx) {
   const env = baseEnv({ HERMES_HOME: profileHome, HERMES_PROFILE: ctx.profile || '' });
   const targetDir = ctx.projectDir || ctx.workdir;
   const beforeSessions = sessionKey ? listHermesSessionIds(exe, env, targetDir) : new Set();
-  const buildArgs = (resumeId) => buildHermesArgs({
+  const buildArgs = (resumeId, skills = ctx.skills || '') => buildHermesArgs({
     instruction: composePrompt(ctx.promptPrefix, ctx.instruction),
     model: ctx.model || '',
     provider: ctx.provider || '',
-    skills: ctx.skills || '',
+    skills,
     sessionId: resumeId,
     workdir: targetDir,
     yolo: ctx.yolo !== false,
   });
-  const run = (resumeId) => runProcess({
+  const run = (resumeId, skills) => runProcess({
     exe,
-    args: buildArgs(resumeId),
+    args: buildArgs(resumeId, skills),
     cwd: targetDir,
     env,
     timeoutMs: ctx.timeoutMs,
@@ -848,6 +848,11 @@ async function runHermesLegacy(ctx) {
   let res = await run(sessionId);
   // 会话 ID 失效/隐私模式重启时，回退到新会话，避免整个任务失败。
   if (sessionId && res.code !== 0) res = await run('');
+  // 与 stream 路径一致：设备没装某个注入技能时降级为不带技能重试。
+  if (res.code !== 0 && ctx.skills && /unknown_skill|unknown skill/i.test(`${res.stdout}\n${res.stderr}`)) {
+    res = await run(sessionId, '');
+    if (sessionId && res.code !== 0) res = await run('', '');
+  }
   const text = res.stdout.trim() || res.stderr.trim();
   const foundSession = extractHermesSessionId(`${res.stdout}\n${res.stderr}`);
   if (foundSession && sessionKey) saveSessionId(sessionKey, foundSession);
@@ -985,6 +990,18 @@ async function runHermesStream(ctx) {
   if (desiredSession && !res.sawResult && res.code !== 0) {
     // 会话失效时换新会话重试一次（与旧版 -z 行为一致）。
     res = await runHermesStreamAttempt(ctx, '');
+  }
+  // Hub 可能按任务内容注入技能包（如 uiux-design / coding-standards），但设备上不一定装了：
+  // Hermes 遇到未知技能会直接以 unknown_skill 退出。这里降级为不带技能重试一次，
+  // 把"设备缺技能"从任务失败降成"少了规范提示"，而不是整个任务挂掉。
+  const unknownSkill = (value) => /unknown_skill|unknown skill/i
+    .test(`${value && value.text ? value.text : ''}\n${value && value.stderr ? value.stderr : ''}`);
+  if (unknownSkill(res) && ctx.skills) {
+    const degraded = { ...ctx, skills: '' };
+    res = await runHermesStreamAttempt(degraded, desiredSession);
+    if (desiredSession && !res.sawResult && res.code !== 0) {
+      res = await runHermesStreamAttempt(degraded, '');
+    }
   }
   const text = String(res.text || '').trim() || String(res.stderr || '').trim();
   // 有 result 事件时以事件里的 exit_code 为准（CLI 进程本身可能始终返回 0）。
@@ -1180,7 +1197,7 @@ async function runTask(options) {
   if (!instruction) throw new Error('缺少 --instruction 任务指令');
   const workdir = nonEmptyString(options.workdir) || process.cwd();
   const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-    ? Math.min(Math.max(options.timeoutMs, 5000), 60 * 60 * 1000)
+    ? Math.min(Math.max(options.timeoutMs, 5000), 8 * 60 * 60 * 1000)
     : DEFAULTS.timeoutMs;
   const hermesHome = nonEmptyString(options.hermesHome) || defaultHermesHome();
   // 项目归属：把任务会话记到 Hermes 的对应项目里（项目名或绝对路径）。

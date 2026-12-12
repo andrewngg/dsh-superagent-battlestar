@@ -153,6 +153,21 @@ test('apply 规则：只改写 requirements 与优先级，不建流水线', asy
   );
 });
 
+test('POST /api/tasks 带 pipeline:false 时不被规则展开（运维任务逃生门）', async (t) => {
+  const env = await startTestHub(t, { routingRules: [PIPELINE_RULE] });
+  await registerDevice(env, DEVICE_MANIFEST);
+  const task = await createTask(env, {
+    instruction: '实现一个脚本并写代码说明',
+    pipeline: false,
+    requirements: { deviceId: DEVICE_MANIFEST.id },
+  });
+  assert.equal(task.isPlan, false);
+  assert.ok(
+    !task.events.some((event) => event.type === 'routing-rule'),
+    '跳过展开时不应写 routing-rule 事件',
+  );
+});
+
 test('流水线步骤不会被「本机」字样劫持：设备只认步骤 requirements', async (t) => {
   const env = await startTestHub(t, { routingRules: [PIPELINE_RULE] });
   // 一台名字+标签都是「本机」的设备（模拟母机），它没有 programmer 技能。

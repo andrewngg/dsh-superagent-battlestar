@@ -1032,7 +1032,9 @@ async function handleRequest(hub, req, res) {
     if (method === 'POST') {
       const body = await readJsonBody(req, TASK_BODY_BYTES);
       const input = { ...body, attachments: normalizeAttachments(body.attachments) };
-      const task = hub.shouldAutoSplit(input) ? await hub.createPlanTask(input) : hub.createTask(input);
+      // 运维/系统任务可显式传 pipeline:false 跳过路由规则展开（不写状态，只影响本次创建）。
+      const internal = body && body.pipeline === false ? { pipeline: false } : {};
+      const task = hub.shouldAutoSplit(input) ? await hub.createPlanTask(input) : hub.createTask(input, internal);
       return sendJson(res, 200, { task: hub.taskToJson(task) });
     }
     if (method === 'GET') {

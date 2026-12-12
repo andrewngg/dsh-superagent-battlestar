@@ -1108,6 +1108,8 @@ class Hub {
       id,
       instruction: util.str(raw.instruction, LIMITS.MAX_INSTRUCTION_LENGTH),
       requirements: protocol.normalizeRequirements(raw.requirements),
+      // 自动注入的技能包标记（软要求：没有设备支持时降级，不阻塞派发）。
+      autoSkills: util.arr(raw.autoSkills).map(String).filter(Boolean).slice(0, 10),
       priority: util.clampInt(raw.priority, 5, 0, 9),
       status,
       assignedDeviceId: util.str(raw.assignedDeviceId, 80) || null,
@@ -1125,6 +1127,14 @@ class Hub {
         LIMITS.DEFAULT_TASK_TIMEOUT_SEC,
         LIMITS.MIN_TASK_TIMEOUT_SEC,
         LIMITS.MAX_TASK_TIMEOUT_SEC,
+      ),
+      // 时长档位：旧数据没有该字段时按 quick、maxRunSec 走旧的 30min–60min 公式。
+      durationClass: protocol.DURATION_CLASSES[raw.durationClass] ? raw.durationClass : 'quick',
+      maxRunSec: util.clampInt(
+        raw.maxRunSec,
+        protocol.DURATION_CLASSES.quick.maxRunSec,
+        LIMITS.MIN_TASK_TIMEOUT_SEC,
+        LIMITS.MAX_TASK_RUN_SEC,
       ),
       output: raw.output === undefined ? null : raw.output,
       error: typeof raw.error === 'string' ? raw.error : null,
@@ -1265,6 +1275,7 @@ class Hub {
       id: task.id,
       instruction: task.instruction,
       requirements: { ...task.requirements, skills: [...task.requirements.skills], tags: [...task.requirements.tags] },
+      autoSkills: [...(task.autoSkills || [])],
       priority: task.priority,
       status: task.status,
       assignedDeviceId: task.assignedDeviceId,
@@ -1277,6 +1288,8 @@ class Hub {
       attempts: task.attempts,
       maxAttempts: task.maxAttempts,
       timeoutSec: task.timeoutSec,
+      durationClass: task.durationClass || 'quick',
+      maxRunSec: task.maxRunSec || Math.max(30 * 60, this._timeoutMsFor(task) * 6 / 1000),
       output: task.output,
       error: task.error,
       autoRetry: task.autoRetry !== false,
@@ -5770,6 +5783,7 @@ class Hub {
         source: this._routingSource(input, internal),
       });
     let ruleNote = '';
+    let skillNote = '';
     if (ruleHit && ruleHit.rule.pipeline && !input.parentTaskId) {
       return this.createPipelineTask(input, ruleHit, internal);
     }
@@ -5780,6 +5794,19 @@ class Hub {
       value.timeoutSec = applied.timeoutSec;
       ruleNote = applied.note ? `${ruleHit.why}：${applied.note}` : ruleHit.why;
     }
+    // 技能包注入（2026-12-12）：页面/界面类任务带 uiux-design + coding-standards，
+    // 编码类任务带 coding-standards；用户显式给了 skills 时只在后面追加，不去重覆盖。
+    const detectedSkills = routingRules.detectSkills(value.instruction);
+    const autoSkillInput = util.arr(input.skillsAuto).map(String).filter(Boolean);
+    if (detectedSkills.length) {
+      const explicit = util.arr(value.requirements.skills).map(String).filter(Boolean);
+      const merged = [...new Set([...explicit, ...detectedSkills])].slice(0, 10);
+      if (merged.length !== explicit.length) {
+        value.requirements = { ...value.requirements, skills: merged };
+        skillNote = `按任务内容注入技能包：${detectedSkills.join('、')}`;
+      }
+    }
+    const autoSkills = [...new Set([...autoSkillInput, ...detectedSkills])].slice(0, 10);
     const now = protocol.nowIso();
     const taskId = protocol.randomId('task');
     const task = {
@@ -5798,6 +5825,9 @@ class Hub {
       attempts: 0,
       maxAttempts: value.maxAttempts,
       timeoutSec: value.timeoutSec,
+      // 时长档位（docs/LONG-TASK-PROPOSAL.md §A）：quick/long/batch；maxRunSec 是单次执行墙钟上限。
+      durationClass: value.durationClass || 'quick',
+      maxRunSec: Math.max(value.maxRunSec || value.timeoutSec, value.timeoutSec),
       output: null,
       error: null,
       autoRetry: input.autoRetry !== false,
@@ -5837,6 +5867,10 @@ class Hub {
     if (ruleNote) {
       task.events.push({ at: now, type: 'routing-rule', message: ruleNote });
     }
+    if (skillNote) {
+      task.events.push({ at: now, type: 'skills', message: skillNote });
+    }
+    if (autoSkills.length) task.autoSkills = autoSkills;
     // 定时执行：指令里写了「请在 2026-12-03 09:30 执行 …」时，任务先排队到点再派发，
     // 避免像 task_ywgh3iza 那样凌晨把「明早 09:30 投递」直接丢给手机、手机只能反问。
     // 系统生成的任务（夜间总结、目标跟进）正文里会带历史时间，调用方用
@@ -6524,6 +6558,7 @@ class Hub {
         }
         : {}),
     };
+    const pipelineDetectedSkills = routingRules.detectSkills(String(parent.instruction || ''));
     for (let index = 0; index < steps.length; index += 1) {
       const step = steps[index];
       const expanded = routingRules.expandTemplate(step.instruction, vars);
@@ -6539,13 +6574,33 @@ class Hub {
         instruction += `\n\n【工作目录】${workdir}`;
       }
       const childRequirements = { ...value.requirements, ...step.requirements };
+      // 父任务上的 deviceId 只代表「这件事主要在哪台机器做」（例如用户点名编码机）。
+      // 后续步骤（本机审查/仓库验收）有自己的设备画像，继承编码机 id 会让它们永远匹配不到设备
+      // （2026-12-12 task_9n2p820e「deviceId mismatch」排队 16 分钟复盘）。
+      if (index > 0 && !(step.requirements && step.requirements.deviceId)) {
+        childRequirements.deviceId = null;
+      }
+      // 第 1 步（开发步骤）注入技能包：步骤自己的 skills 在前，检测到的追加在后面。
+      if (index === 0 && pipelineDetectedSkills.length) {
+        const stepSkills = util.arr(childRequirements.skills).map(String).filter(Boolean);
+        childRequirements.skills = [...new Set([...stepSkills, ...pipelineDetectedSkills])].slice(0, 10);
+      }
       const child = this.createTask(
         {
           instruction,
           requirements: childRequirements,
           priority: parent.priority,
-          // 每步预算不超过父任务预算；0 表示沿用父任务。
-          timeoutSec: step.timeoutSec ? Math.min(parent.timeoutSec, step.timeoutSec) : parent.timeoutSec,
+          // 每步预算以步骤自己声明的 timeoutSec 为准：父任务只是编排者、不占设备，
+          // 它的预算不应截短步骤（否则声明 2400s 的开发步骤会被父任务 600s 砍成 10 分钟，
+          // 反复「执行超时」卡住整条流水线，2026-12-12 task_3rq5mtao 复盘）。0/未声明沿用父任务。
+          timeoutSec: step.timeoutSec
+            ? util.clampInt(
+                Number(step.timeoutSec),
+                parent.timeoutSec,
+                LIMITS.MIN_TASK_TIMEOUT_SEC,
+                LIMITS.MAX_TASK_TIMEOUT_SEC,
+              )
+            : parent.timeoutSec,
           maxAttempts: parent.maxAttempts,
           parentTaskId: parent.id,
           threadId: parent.threadId,
@@ -6572,6 +6627,7 @@ class Hub {
           // 同理，电脑侧指令守卫也不该把步骤钉到母机：步骤的设备由 skills/model/deviceId 决定。
           noHostGuard: true,
           deferRoute: true,
+          skillsAuto: index === 0 ? pipelineDetectedSkills : [],
           preserveDeviceId: Boolean(childRequirements.deviceId),
           mandate: this._buildMandate(parent.mandate ? parent.mandate.origin : 'owner', {
             action: parent.mandate ? parent.mandate.action : 'create_task',
@@ -6917,7 +6973,10 @@ class Hub {
     this.broadcast('task.created', { task: this.taskToJson(parent) });
     if (planGoalId) this._registerGoalTask(planGoalId, parent);
     this.log('info', `Agnes 拆分任务：${parent.id} → ${plan.subtasks.length} 个子任务`);
-    // 子任务超时不超过父任务预算；过短的值由 createTask 里的 _planSubtaskTimeoutFloor 兜底。
+    // 子任务超时以子任务自己声明的为准（流水线每一步都带 timeoutSec，例如开发 2400s/审查 900s）；
+    // 父任务只是编排者、不占设备，它的 timeoutSec 不应把子任务截短——否则长的开发步骤
+    // 会在父任务的 600s 处被判定超时，整条流水线反复失败（2026-12-12 task_3rq5mtao 复盘）。
+    // 未声明 timeoutSec 的（Agnes 规划子任务）仍沿用父任务预算。
     const planTimeoutSec = Math.max(LIMITS.MIN_TASK_TIMEOUT_SEC, value.timeoutSec);
     const allowedTags = new Set();
     for (const device of this.devices.values()) {
@@ -6990,12 +7049,21 @@ class Hub {
       if (plannerTags.length && !childRequirements.deviceId && !childRequirements.tags.length) {
         childRequirements.tags = [...new Set(plannerTags)];
       }
+      const subtaskTimeoutSec =
+        Number.isFinite(Number(subtask.timeoutSec)) && Number(subtask.timeoutSec) > 0
+          ? util.clampInt(
+              Number(subtask.timeoutSec),
+              planTimeoutSec,
+              LIMITS.MIN_TASK_TIMEOUT_SEC,
+              LIMITS.MAX_TASK_TIMEOUT_SEC,
+            )
+          : planTimeoutSec;
       const child = this.createTask(
         {
           instruction: subtask.instruction,
           requirements: childRequirements,
           priority: parent.priority,
-          timeoutSec: Math.min(planTimeoutSec, subtask.timeoutSec),
+          timeoutSec: subtaskTimeoutSec,
           maxAttempts: parent.maxAttempts,
           parentTaskId: parent.id,
           threadId: parent.threadId,
@@ -7467,21 +7535,55 @@ class Hub {
    */
   _softenRoutingRequirements(task) {
     const requirements = task.requirements;
-    const tags = util.arr(requirements && requirements.tags).map((tag) => util.str(tag, 40)).filter(Boolean);
-    if (!tags.length) return requirements;
+    let next = requirements;
+    // 自动注入的技能包（uiux-design / coding-standards）是软要求：没有任何在线设备声明时
+    // 降级为 hint，否则会像 requirements.tags 一样把任务饿死在队列里（2026-12-12 回归发现）。
+    const autoSkills = util.arr(task.autoSkills).map(String).filter(Boolean);
+    const skills = util.arr(next && next.skills).map(String).filter(Boolean);
+    if (autoSkills.length && skills.some((skill) => autoSkills.includes(skill))) {
+      const online = [...this.devices.values()].filter((device) => device.online && !device.disabled);
+      if (!online.length) return next;
+      const skillIds = (device) =>
+        util
+          .arr(device.capabilities && device.capabilities.skills)
+          .map((item) => (typeof item === 'string' ? item : item && item.id))
+          .filter(Boolean);
+      const supported = (skill) => online.some((device) => skillIds(device).includes(skill));
+      const keptSkills = skills.filter((skill) => !autoSkills.includes(skill) || supported(skill));
+      if (keptSkills.length !== skills.length) {
+        const droppedSkills = skills.filter((skill) => !keptSkills.includes(skill));
+        next = {
+          ...next,
+          skills: keptSkills,
+          hint: [...new Set([...util.arr(next.hint), ...droppedSkills])].slice(0, 8),
+        };
+        task.requirements = next;
+        task.updatedAt = protocol.nowIso();
+        this._pushTaskEvent(
+          task,
+          'warning',
+          `技能 ${droppedSkills.join('、')} 没有在线设备支持，已降级为提示（不阻塞派发）`,
+        );
+        this.log('warn', `${task.id} 技能 ${droppedSkills.join('、')} 无在线设备支持，已降级为提示`);
+        this.broadcast('task.updated', { task: this.taskToJson(task) });
+        this.schedulePersist();
+      }
+    }
+    const tags = util.arr(next && next.tags).map((tag) => util.str(tag, 40)).filter(Boolean);
+    if (!tags.length) return next;
     const known = this._knownDeviceTags();
     const kept = tags.filter((tag) => known.has(tag));
-    if (kept.length === tags.length) return requirements;
+    if (kept.length === tags.length) return next;
     const dropped = tags.filter((tag) => !known.has(tag));
-    const hint = [...new Set([...util.arr(requirements.hint), ...dropped])].slice(0, 8);
-    const next = { ...requirements, hint, tags: kept };
-    task.requirements = next;
+    const hint = [...new Set([...util.arr(next.hint), ...dropped])].slice(0, 8);
+    const softened = { ...next, hint, tags: kept };
+    task.requirements = softened;
     task.updatedAt = protocol.nowIso();
     this._pushTaskEvent(task, 'warning', `标签 ${dropped.join('、')} 没有设备支持，已降级为提示（不阻塞派发）`);
     this.log('warn', `${task.id} 标签 ${dropped.join('、')} 无设备支持，已降级为提示`);
     this.broadcast('task.updated', { task: this.taskToJson(task) });
     this.schedulePersist();
-    return next;
+    return softened;
   }
 
   _maxConcurrent(device) {
@@ -8041,6 +8143,30 @@ class Hub {
         changes.push(`超时 ${timeoutSec}s`);
       }
     }
+    // 时长档位（quick/long/batch）：改档位时同时套用该档位的默认 timeoutSec / maxRunSec，
+    // 显式传了 timeoutSec / maxRunSec 的字段优先（任务创建后也能升级成长任务）。
+    if (typeof body.durationClass === 'string' && protocol.DURATION_CLASSES[body.durationClass]) {
+      const preset = protocol.DURATION_CLASSES[body.durationClass];
+      task.durationClass = body.durationClass;
+      if (!Number.isFinite(body.timeoutSec)) task.timeoutSec = preset.timeoutSec;
+      if (!Number.isFinite(body.maxRunSec)) task.maxRunSec = preset.maxRunSec;
+      changes.push(`时长档 ${body.durationClass}`);
+    }
+    if (Number.isFinite(body.maxRunSec)) {
+      const maxRunSec = util.clampInt(
+        body.maxRunSec,
+        task.maxRunSec,
+        protocol.LIMITS.MIN_TASK_TIMEOUT_SEC,
+        protocol.LIMITS.MAX_TASK_RUN_SEC,
+      );
+      if (maxRunSec !== task.maxRunSec) {
+        task.maxRunSec = maxRunSec;
+        changes.push(`单次上限 ${maxRunSec}s`);
+      }
+    }
+    if (Number.isFinite(task.maxRunSec) && task.maxRunSec < task.timeoutSec) {
+      task.maxRunSec = task.timeoutSec;
+    }
     if (util.isPlainObject(body.requirements)) {
       task.requirements = protocol.normalizeRequirements({ ...task.requirements, ...body.requirements });
       const req = task.requirements;
@@ -8057,6 +8183,8 @@ class Hub {
     this.log('info', `${task.id} 需求已修改：${changes.join('；')}`);
     this.broadcast('task.updated', { task: this.taskToJson(task) });
     this.schedulePersist();
+    // 改完时长/超时后立即按新上限重排计时器，避免运行中的任务还挂着旧窗口。
+    if (ACTIVE_TASK_STATUSES.has(task.status)) this._refreshTaskTimeout(task);
     if (task.status === TASK_STATUS.QUEUED) this.routeTask(task);
     return task;
   }
@@ -8109,6 +8237,9 @@ class Hub {
         requirements: { ...task.requirements },
         priority: task.priority,
         timeoutSec: task.timeoutSec,
+        // 时长档位：设备侧用它决定单次执行的墙钟上限（maxRunSec），与 Hub 计时器保持一致。
+        durationClass: task.durationClass || 'quick',
+        maxRunSec: task.maxRunSec || null,
         threadId: task.threadId,
         // 结果归因：设备回传同一个 attempt，Hub 才分得清「上一次尝试的迟到结果」和本次尝试。
         attempt: task.attempts,
@@ -8209,7 +8340,10 @@ class Hub {
       type: 'cancel_task',
       taskId: task.id,
       createdAt: protocol.nowIso(),
-      payload: { taskId: task.id, reason },
+      // attempt 归因：超时重试会「先取消旧 attempt、再派发新 attempt」，两条命令同队到达时
+      // 设备必须能分辨取消的是哪一次；否则迟到的 cancel 会把刚启动的新 attempt 杀掉，
+      // 表现为「自动重试后 1 秒就失败」（2026-12-12 task_3rq5mtao 复盘）。
+      payload: { taskId: task.id, reason, attempt: Number.isFinite(task.attempts) ? task.attempts : null },
     };
   }
 
@@ -8244,9 +8378,13 @@ class Hub {
   _refreshTaskTimeout(task) {
     if (!task || !ACTIVE_TASK_STATUSES.has(task.status)) return;
     // 即使设备一直发 keepalive，任务也不能无限延长：到达总运行上限后按运行超时处理
-    // （_timeoutTask 会在 maxAttempts 内自动重试），避免设备侧 15 分钟硬上限与 Hub 计时器脱节。
+    // （_timeoutTask 会在 maxAttempts 内自动重试）。上限来自任务自己的 maxRunSec
+    // （时长档位 quick/long/batch，见 docs/LONG-TASK-PROPOSAL.md §A）；旧任务没有 maxRunSec
+    // 时沿用历史公式 min(60min, max(30min, timeoutSec*6))，行为不变。
     const startedAt = task.startedAt ? Date.parse(task.startedAt) : NaN;
-    const maxRunMs = Math.min(60 * 60 * 1000, Math.max(30 * 60 * 1000, this._timeoutMsFor(task) * 6));
+    const maxRunMs = Number.isFinite(task.maxRunSec) && task.maxRunSec > 0
+      ? task.maxRunSec * 1000
+      : Math.min(60 * 60 * 1000, Math.max(30 * 60 * 1000, this._timeoutMsFor(task) * 6));
     if (Number.isFinite(startedAt) && Date.now() - startedAt > maxRunMs) {
       this._timeoutTask(task);
       return;
@@ -8620,6 +8758,23 @@ class Hub {
       // 设备仍在执行：只续期超时计时器，不写进度/事件，避免刷屏和频繁持久化。
       task.updatedAt = protocol.nowIso();
       this._refreshTaskTimeout(task);
+      // 静默心跳（CLI 长时间无输出）可以带一行状态文案：只静默更新进度文案，
+      // 每 20 秒最多广播一次，既不刷事件，也能让控制台看到「执行中」。
+      const keepaliveMessage = util.str(input.message, 500);
+      if (keepaliveMessage) {
+        const percent = Number.isFinite(input.percent) ? util.clampInt(input.percent, 0, 0, 100) : null;
+        task.progress = {
+          ...(task.progress || {}),
+          message: keepaliveMessage,
+          percent: percent == null ? ((task.progress && task.progress.percent) ?? null) : percent,
+          at: task.updatedAt,
+        };
+        const lastBroadcast = Number(task._lastKeepaliveBroadcast) || 0;
+        if (Date.now() - lastBroadcast >= 20000) {
+          task._lastKeepaliveBroadcast = Date.now();
+          this.broadcast('task.updated', { task: this.taskToJson(task) });
+        }
+      }
       return task;
     }
     const message = util.str(input.message, 500);
@@ -8772,6 +8927,25 @@ class Hub {
     // 重试旧规划子任务时同样兜底，否则 60/90/180s 的旧值会立刻再次超时。
     const planFloor = this._planSubtaskTimeoutFloor(task);
     if (planFloor) task.timeoutSec = Math.max(task.timeoutSec, planFloor);
+    // 旧流水线子任务的 timeoutSec 可能被父任务预算截短过；重试时按父流水线里该步骤声明的预算修正，
+    // 否则修好代码后重试仍会在同一个短预算上再超时一次（2026-12-12 task_3rq5mtao 复盘）。
+    if (task.parentTaskId && task.context && Number.isFinite(Number(task.context.planStep))) {
+      const parentTask = this.tasks.get(task.parentTaskId);
+      const stepIndex = Number(task.context.planStep) - 1;
+      const declaredStep = parentTask
+        && parentTask.pipeline
+        && Array.isArray(parentTask.pipeline.steps)
+        && stepIndex >= 0
+        ? parentTask.pipeline.steps[stepIndex]
+        : null;
+      if (declaredStep && Number(declaredStep.timeoutSec) > 0) {
+        task.timeoutSec = Math.max(
+          task.timeoutSec,
+          util.clampInt(Number(declaredStep.timeoutSec), task.timeoutSec, LIMITS.MIN_TASK_TIMEOUT_SEC, LIMITS.MAX_TASK_TIMEOUT_SEC),
+        );
+        task.maxRunSec = Math.max(Number(task.maxRunSec) || 0, task.timeoutSec);
+      }
+    }
     task.updatedAt = protocol.nowIso();
     this._pushTaskEvent(task, 'retried', '任务重新提交');
     this.broadcast('task.updated', { task: this.taskToJson(task) });

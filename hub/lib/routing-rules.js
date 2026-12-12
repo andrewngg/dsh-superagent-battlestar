@@ -467,6 +467,22 @@ const DEFAULT_RULES = [
   },
 ];
 
+/**
+ * 按任务内容决定要注入的 Hermes 技能：页面/界面/视觉类 → 设计规范 + 编码规范；
+ * 编码类 → 编码规范；其它 → 不注入（设备默认技能照旧）。
+ * 返回的技能名必须与设备上安装的 Hermes 技能目录同名。
+ */
+const DESIGN_SKILL_PATTERN = /(?:UI|UX|界面|页面|布局|排版|样式|配色|字体|动效|交互设计|设计稿|响应式|登录页|注册页|落地页|首页|landing|dashboard|外壳|组件样式|美化|视觉)/i;
+const CODING_SKILL_PATTERN = /(?:实现|编写|新增|修复|重构|调试|排查|优化|代码|脚本|函数|接口|模块|bug|缺陷|测试|命令行|算法)/i;
+
+function detectSkills(instruction) {
+  const text = typeof instruction === 'string' ? instruction : '';
+  if (!text.trim()) return [];
+  if (DESIGN_SKILL_PATTERN.test(text)) return ['uiux-design', 'coding-standards'];
+  if (CODING_SKILL_PATTERN.test(text)) return ['coding-standards'];
+  return [];
+}
+
 module.exports = {
   MAX_RULES,
   MAX_STEPS,
@@ -480,6 +496,7 @@ module.exports = {
   matchRule,
   expandTemplate,
   applyToTask,
+  detectSkills,
   normalizeRule,
   normalizeGit,
 };
