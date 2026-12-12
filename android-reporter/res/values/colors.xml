@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_dark">#0B0818</color>
+    <color name="brand_bg">#141026</color>
+    <color name="brand_primary">#3A287A</color>
+    <color name="brand_accent">#7C5CFF</color>
+    <color name="card_bg">#1E2430</color>
+</resources>

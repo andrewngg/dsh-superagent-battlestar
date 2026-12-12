@@ -21,6 +21,8 @@ android/.build/
 android/keystore/
 dist/*.apk.idsig
 android/keystore/*.jks.tmp
+android-reporter/build/
+android-reporter/keystore/
 
 # Personal local-only files (never publish)
 docs/FIRST-MACHINE.md
