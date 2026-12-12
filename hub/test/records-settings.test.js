@@ -12,6 +12,7 @@ const {
   request,
   makeManifest,
   registerDevice,
+  heartbeat,
   createTask,
   ackTask,
   resultTask,
@@ -114,6 +115,64 @@ test('任务提示音设置：默认开启，可关闭并持久化，非法值 4
       headers: adminHeaders(second),
     });
     assert.equal(reloaded.json.settings.taskSoundEnabled, false);
+  } finally {
+    await second.hub.close();
+  }
+});
+
+test('设备心跳间隔设置：默认 30 秒，可在 5–300 秒间调整，非法值 400，重启后持久化', async (t) => {
+  const dataDir = await makeTempDir('butler-heartbeat-');
+  t.after(() => fs.promises.rm(dataDir, { recursive: true, force: true }));
+
+  const first = await startHubAt(dataDir);
+  const initial = await request(first.base, 'GET', '/api/settings', {
+    headers: adminHeaders(first),
+  });
+  assert.equal(initial.status, 200);
+  assert.equal(initial.json.settings.heartbeatIntervalMs, 30000);
+
+  const patched = await request(first.base, 'PATCH', '/api/settings', {
+    headers: adminHeaders(first),
+    body: { heartbeatIntervalMs: 60000 },
+  });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.json.settings.heartbeatIntervalMs, 60000);
+  // Hub 内部立即生效：离线上限同步放宽到「间隔 × 3」。
+  assert.equal(first.hub.heartbeatIntervalMs, 60000);
+  assert.equal(first.hub.deviceTtlMs, 180000);
+
+  const snap = await request(first.base, 'GET', '/api/snapshot', {
+    headers: adminHeaders(first),
+  });
+  assert.equal(snap.json.settings.heartbeatIntervalMs, 60000);
+
+  // 设备在注册/心跳响应里拿到同一个间隔（代理下一拍生效）。
+  const device = await registerDevice(first, makeManifest());
+  assert.equal(device.response.json.heartbeatIntervalMs, 60000);
+  assert.equal(device.response.json.ttlSec, 180);
+  const beat = await heartbeat(first, device);
+  assert.equal(beat.json.heartbeatIntervalMs, 60000);
+  assert.equal(first.hub.devices.get(device.deviceId).heartbeatIntervalMs, 60000);
+
+  for (const bad of [1000, 400000, 'abc']) {
+    const invalid = await request(first.base, 'PATCH', '/api/settings', {
+      headers: adminHeaders(first),
+      body: { heartbeatIntervalMs: bad },
+    });
+    assert.equal(invalid.status, 400, `非法值 ${bad} 应返回 400`);
+    assert.match(invalid.json.error.message, /heartbeatIntervalMs/);
+  }
+
+  await first.hub.close();
+
+  const second = await startHubAt(dataDir);
+  try {
+    const reloaded = await request(second.base, 'GET', '/api/settings', {
+      headers: adminHeaders(second),
+    });
+    assert.equal(reloaded.json.settings.heartbeatIntervalMs, 60000);
+    assert.equal(second.hub.heartbeatIntervalMs, 60000);
+    assert.equal(second.hub.deviceTtlMs, 180000);
   } finally {
     await second.hub.close();
   }

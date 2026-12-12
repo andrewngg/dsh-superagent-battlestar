@@ -57,6 +57,8 @@ test('注册后设备出现在快照中，能力与运行字段按协议规范�
   assert.deepEqual(snap.stats, {
     devicesTotal: 1,
     devicesOnline: 1,
+    devicesEncoding: 0,
+    devicesAttention: 0,
     tasksQueued: 0,
     tasksAssigned: 0,
     tasksRunning: 0,
@@ -82,8 +84,8 @@ test('心跳刷新 lastSeenAt/metrics/status，命令随心跳下发；上报 lo
   });
   assert.equal(beat.status, 200);
   assert.equal(beat.json.ok, true);
-  assert.equal(beat.json.heartbeatIntervalMs, 10000);
-  assert.equal(beat.json.ttlSec, 30);
+  assert.equal(beat.json.heartbeatIntervalMs, 30000);
+  assert.equal(beat.json.ttlSec, 90);
   assert.deepEqual(beat.json.commands, []);
 
   const after = await request(env.base, 'GET', `/api/devices/${device.deviceId}`, {

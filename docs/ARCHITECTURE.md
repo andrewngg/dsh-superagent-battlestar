@@ -1,4 +1,4 @@
-# BattleStar · 架构设计
+﻿# BattleStar · 架构设计
 
 > BattleStar 把「一个管家 + 多台家里的 AI 设备」组织成一个可观测、可指挥的私有集群。
 > 设计概念参考 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（目标—授权—执行—回报），
@@ -77,7 +77,7 @@ sequenceDiagram
 
 ### 3.2 在线 / 离线检测
 
-- 心跳间隔 10s，TTL 30s。
+- 心跳间隔默认 30s，可在控制台「设置 → 设备心跳」调 5–300s（`heartbeatIntervalMs`；启动参数 `--heartbeat-interval-ms <毫秒>` 或环境变量 `BUTLER_HEARTBEAT_INTERVAL_MS` 可覆盖）；离线判定 TTL = `max(ttlMs, 心跳间隔×3)`（默认 30s×3=90s），显式传 `--ttl-ms` 时按显式值。
 - Hub 为每个设备维护 `lastSeenAt`；超过 TTL 标记 `online:false` 并广播 `device.offline`，同时把该设备 `assigned/running` 的任务重新编排（`maxAttempts` 内）或标记失败。
 - 设备重启后凭本地 `deviceId + deviceToken` 恢复注册，不重复占号；Hub 立即广播 `device.online`。
 - “在线但忙碌”不会被误判离线：心跳里的 `status` 与 `load` 单独展示。
@@ -164,6 +164,8 @@ score = 100
 **队列治理**：排队任务不再无限堆积。① `queued` 超过 `queuedTtlMs`（默认 6h，`BUTLER_QUEUED_TTL_MS`，0=关闭）仍没有设备可派时，`_expireStaleQueuedTasks` 在每轮 `sweepOffline` 里把它标记 `failed`，`error` 与事件写明「排队超时（超过 Nh 没有可用设备）」和最后一次路由排除原因；被依赖闸门挡住（等前置子任务）的计划子任务不在此列。② `retryQueuedTasks` 带预算：非显式预算时每次最多派 `min(redispatchBudget, 空闲槽位)` 条（默认 2，`BUTLER_REDISPATCH_BUDGET`），避免某台设备上线/重启时把历史排队任务一次性灌满；自重启恢复只把 `running` 重新排队（`retryQueuedTasks('startup', 0)`），不在启动瞬间重派历史 `queued`。③ 自主大脑 `create_task` 增加同目标并发闸（该目标下已有在途任务 → 只允许 `retry_task`/`resume_thread` 推进）和去重升级（归一化空白/标点/大小写后前 60 字互相包含，或同目标字符二元组 Jaccard ≥ 0.6 即判 `duplicate`）。测试：`hub/test/queue-governance.test.js`。
 
 **路由软化与队列健康（P1–P5）**：① `routeTask` 前先跑 `_softenRoutingRequirements(task)`：把 `requirements.tags` 里没有任何设备声明的标签从硬匹配项降级为 `requirements.hint`（`tags` 保留为空数组，不删除字段），并写一条 `warning` 事件「标签 X 没有设备支持，已降级为提示（不阻塞派发）」；这样大脑写入自造标签（如「反腐AI」「验证」）时任务仍能派给有对应 `project` 上下文的设备，而不会被永久卡在 `queued`。② 排队超过 `queueStuckMs`（默认 2h，0=关闭）时，`_oldestStuckQueuedTask` 让自主大脑本轮跳过 `create_task`，`skippedReason` 提示先 `update_task` 补需求或 `retry_task` 重派。③ 任务需求可改：`hub.updateTask(task, patch)` 支持未结束任务的 `requirements`/`priority`/`timeoutSec`，`PATCH/PUT /api/tasks/:id` 暴露给控制台与外部；排队任务改完立即 `routeTask`。大脑对应新增 `update_task` 动作（`BRAIN_ACTIONS` 中排在 `create_task` 之后），控制台排队任务行有「改需求」按钮。④ 补派排序按 `_effectivePriority(task)`：声明优先级 + 排队小时数（每小时 +1，封顶 +3），避免低优先级任务永远饿死。⑤ 同目标串行：`_goalActiveBlocker` 只对 `context.brain === true` 且有 `goalId` 的顶层任务生效，同目标已有在途任务时新任务保持 `queued`，`route.reason` 写「同目标串行：…（per-goal 并发 1）」；计划子任务与人工创建的任务不受影响。⑥ 动作命中率：自主大脑提示词注入最近 12 轮决策的 executed/skipped 统计与主要跳过原因，帮助它换做法而不是重复被拒的动作。测试：`hub/test/queue-governance.test.js`（13 项）与 `hub/test/auto-tags.test.js`。
+
+**僵尸任务对账与长步骤看门狗（2026-12-12）**：① 设备在心跳里自报 `status=idle`、`load.running=0` 且 `taskIds` 不包含某任务时，Hub 的 `_reconcileLostDeviceTasks` 会把这个「已 ack 但设备已不在执行」的任务判为执行丢失：`startedAt` 超过 `taskLostGraceMs`（默认 90s，`BUTLER_TASK_LOST_GRACE_MS`）后按 `_retryStalledTask` 自动重排并释放槽位，而不是继续占着并发位直到 `maxRunSec` 超时（单并发设备会因此把新任务挤到别的主机）。老版本代理心跳不带 `taskIds` 时不做对账，避免误杀。② 本机 CLI 的无进度看门狗：任务预算 >10 分钟时阈值放大到 `max(配置值, 预算/4)`，上限 30 分钟，避免「安静下载 SDK / 构建 APK」被 5 分钟默认阈值误杀；短任务行为不变。③ 流水线步骤的时长档由步骤声明的 `timeoutSec` 推导：≥1800s 记 `long`（`maxRunSec` 7200），否则 `quick`，父任务的 600s 不再截短子步骤。④ 发版后用 `POST /api/devices/:id/restart-agent`（管理员）下发 `restart_agent`，设备代理重启加载 `device-agent/*` 新代码。测试：`hub/test/task-lost-reconcile.test.js`、`hub/test/device-restart-agent.test.js`、`device-agent/test/executors.test.js`。
 
 #### 3.3.2 派发亲和：母机 / 项目 / 线程（`routing-affinity`）
 
@@ -324,6 +326,30 @@ flowchart TD
 - **注意力收件箱**：`GET /api/attention` 聚合五类「需要你」：`approval`（旧版目标到点待确认，通常为空；目标已改为到点自主运行）、`question`（任务等待回答）、`owner_ask`（管家提问）、`blocked`（策略扣下的自主任务、计划依赖卡住超过 5 分钟、执行者显式报告 blocked）、`failed`（24h 内、重试用尽的顶层任务失败）。条目带稳定的 `id`、`kind`、`title/detail/at`、`taskId/goalId` 与可执行按钮；`POST /api/attention/dismiss {id}` 可暂时忽略，条件消失后自动失效。健康时收件箱为空并整块隐藏，不占首屏。
 - **控制台**：总览首屏顶部是收件箱（有内容才显示）；设置页新增「自主策略」分块（全局模式 + 每个动作的启用/模式，带风险标记与最近历史，保存后立即生效）；任务卡片显示「报告：可验收/失败/卡住了」与「自主执行待授权 / 自主推断授权」标记，并在卡上直接「允许执行」。
 - **与原型的关系**：本增量对齐了原型的 Policy 版本化、Mandate 强度与失效复核、Report 七态、面板只呈现需要人的事；尚未实现的是 Source/Trigger/Eval/Ticket/Assignment/Subscription 那条事件驱动准入链（多设备调度、Goal、soul/skill、提醒、回收站是 BattleStar 自己的增量，不打算抄掉）。
+
+### 3.14 编码机实时健康（device.health）
+
+编码机（打「程序员 / 编码 / 开发 / dev / code」标签的设备）最容易出现「派了任务但机器其实没在跑」：设备离线了、任务卡住了、或者设备自报空闲但 Hub 里任务还是 running。这一节把这些状态统一算成一个只读视图，随每次快照 / SSE 下发。
+
+- **计算位置**：`hub/lib/hub.js` 的 `_deviceHealth(device)` + `_deviceCodingRole(device)`，由 `deviceToJson()` 附加到 `device.health / device.codingRole`，所以 `GET /api/devices`、`/api/devices/:id`、`/api/snapshot` 都自带，不需要额外接口。
+- **判定口径**（全部基于 Hub 已有事实，不新增设备端上报）：
+  - `capacity = { reported: 设备自报在跑数, max: 并发上限, hubActive: Hub 记录的在跑任务数 }`；
+  - 当前任务取该设备最近开始的 `assigned/running` 任务，带 `elapsedSec`、`progressAgeSec`、`progressText`、`stallSec`、`stallInSec`；
+  - `stallSec` 与设备端 `device-agent/lib/executors.js` 的看门狗同一公式：预算 `max(timeoutSec, maxRunSec)` ≤10 分钟时为 300s，否则按预算 25% 放大、封顶 1800s；
+  - `risk`：`offline`（离线/停用）、`idle`（在线且无任务）、`ok`、`warn`（进度停滞 ≥60% 阈值）、`critical`（≥阈值，设备端即将终止重试）、`ghost`（Hub 里任务 running >90s，但设备自报 0 个在跑 —— 典型的僵尸占用，Hub 会按 `taskLostGraceMs` 对账回收）。
+- **告警**：`_syncDeviceHealthNotice()` 在每次心跳后检查，进入 `ghost/critical` 的编码机（或正在跑任务的机器）写一条 `source=hub-health`、`key=device-health:<id>`、`tab=devices`、1 小时过期的系统提醒；恢复后自动删除，且同一设备只保留一条（心跳只更新详情，不刷屏）。
+- **控制台**：设备卡片显示健康行（风险点 + 进度多久前 + 看门狗还剩多久），设备详情抽屉多一块「编码机实时健康」（任务状态 / 已运行 / 最近进度 / 看门狗 / 容量，ghost 与 critical 带解释）；「设备」页标题会显示「N 台需关注」。数据随心跳的 SSE 快照刷新。
+- **命令行监控**：`node scripts/watch-coding-machine.js`（默认 5s，`--interval` / `--all` / `--json` / `--hub` / `--token`），把编码机状态打成一行一台，异常高亮；令牌默认读 `hub/data/state.json` 的 `adminToken` 或 `BUTLER_ADMIN_TOKEN`。
+
+### 3.15 任务自主报备（self-report，2026-12-13 起）
+
+问题：任务执行中 Agent 只能通过 progress 告诉 Hub「最近一条步骤」，执行器一旦静默（长下载、大模型思考、工具卡住），母机侧就只能等超时，分不清「在跑 / 卡住 / 进程已经死了」。3.15 让每台设备代理自己维护任务状态，随心跳上报。
+
+- **设备侧**：`device-agent/lib/task-reporter.js` 的 `TaskReporter`（`createTaskReporter`）按任务记录 `phase`（accepted / working / waiting_input / completed / failed / cancelled）、最近真实活动时间（静默心跳不算）、本机 CLI 子进程 pid 与存活、软停滞标记；`snapshot()` 每个心跳返回最多 20 条 `taskReports`，终态保留 10 分钟（`finalTtlMs`）便于母机确认「设备侧已经结束」。
+- **接线**：`agent.js` 的 `_runCommand` 里 `begin()`，progress 包装器 / requestAnswer / 超时 / 取消 / 结果各路径调 `activity/phase/end`，`executors.js` 的 CLI 执行器通过 `ctx.onProcessSpawn(pid) / onProcessExit(code)` 上报子进程；心跳 payload 增加 `taskReports`（非空才带）。
+- **Hub 侧**：`hub/lib/hub.js` 的 `_applyTaskReports(device, reports)` 校验设备归属与 attempt（旧尝试忽略），写入 `task.selfReport`，阶段变化记一条 `self-report` 事件；`taskToJson` 带 `selfReport`（含中文 `label`），`_restoreTask` 持久化；`_deviceHealth()` 把 15 分钟内的自报挂到 `health.currentTask.selfReport`，并新增 `risk=lost`：设备自报「已完成/失败/取消」而 Hub 仍记 running，或自报 CLI 已退出，都会在设备卡片/抽屉里显示并写入 `device-health:<id>` 提醒。
+- **控制台**：任务卡进度条下多一行「自报：执行中 · 活动 12s 前 · CLI 运行中」；任务详情抽屉多一块「设备自报」（阶段 / 最近活动 / CLI 进程 / 停滞 / 报备时间 / 说明）；设备详情抽屉的健康 kv 里也带「设备自报」与「CLI 进程」。
+- **测试**：`hub/test/task-report.test.js`（落库 / 事件去重 / 旧 attempt 忽略 / lost 健康判定）与 `device-agent/test/task-reporter.test.js`（阶段流转 / 静默 / waiting_input / 子进程 / 终态 TTL / 上限）。
 
 ## 4. 数据模型
 

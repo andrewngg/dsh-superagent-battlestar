@@ -13,6 +13,8 @@ const STATUS_BY_CODE = Object.freeze({
   conflict: 409,
   rate_limited: 429,
   internal: 500,
+  // 上游（GitHub/GitLab、外部服务）抓取失败：对客户端是 502，消息透出可操作原因。
+  upstream: 502,
 });
 
 class HttpError extends Error {
@@ -45,6 +47,11 @@ function conflict(message = '状态冲突') {
   return new HttpError('conflict', message);
 }
 
+/** 上游依赖（GitHub / GitLab / 外部 CLI）失败；消息会透给前端，便于显示具体原因。 */
+function upstream(message = '上游服务请求失败') {
+  return new HttpError('upstream', message);
+}
+
 /** 将任意异常收敛为 HttpError；未知异常不把堆栈泄漏给客户端。 */
 function toHttpError(err) {
   if (err instanceof HttpError) return err;
@@ -60,5 +67,6 @@ module.exports = {
   notFound,
   badRequest,
   conflict,
+  upstream,
   toHttpError,
 };

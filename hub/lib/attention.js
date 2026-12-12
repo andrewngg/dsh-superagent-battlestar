@@ -47,6 +47,9 @@ const FAILED_WINDOW_MS = 24 * 60 * 60 * 1000;
 // 收件箱回退：ownerAsk 为空时取最近一次尚未回应的提问，避免提醒凭空消失。
 const OWNER_ASK_FALLBACK_MS = 24 * 60 * 60 * 1000;
 const BLOCKED_GRACE_MS = 5 * 60 * 1000;
+// 计划/流水线的子任务排队属于正常节奏：只要主任务还在进行中，收件箱就不逐条列子任务；
+// 只有子任务排队超过这个时长（主任务也一直没推进）才在主任务上提醒一次「计划卡住了」。
+const PLAN_STUCK_MS = 2 * 60 * 60 * 1000;
 const MAX_ITEMS = 10;
 
 const OPEN_STATUSES = new Set(['queued', 'assigned', 'running', 'waiting']);
@@ -130,6 +133,26 @@ function pendingDependencies(task, tasksById) {
   });
 }
 
+/** 子任务的主任务是否仍在进行中（排队/派发/执行/等待回答）。 */
+function isPlanParentActive(task, tasksById) {
+  if (!task || !task.parentTaskId) return null;
+  const parent = tasksById.get(task.parentTaskId);
+  if (!parent || !isLiveTask(parent)) return null;
+  return OPEN_STATUSES.has(parent.status) ? parent : null;
+}
+
+/** 任务最近一次有意义的活动时间（毫秒）；用来判断计划是否真的停摆了。 */
+function taskActivityMs(task) {
+  if (!util.isPlainObject(task)) return NaN;
+  const stamps = [
+    Date.parse(task.updatedAt || ''),
+    Date.parse(task.createdAt || ''),
+    Date.parse((task.progress && task.progress.at) || ''),
+  ];
+  const valid = stamps.filter((value) => Number.isFinite(value));
+  return valid.length ? Math.max(...valid) : NaN;
+}
+
 /**
  * 构建「需要你处理」列表。
  * @param {object} ctx
@@ -145,6 +168,8 @@ function buildAttention(ctx = {}) {
   const dismissed = new Set(ctx.dismissed ? [...ctx.dismissed] : []);
   const items = [];
   const tasksById = ctx.tasks instanceof Map ? ctx.tasks : new Map();
+  // 计划子任务本身不再逐条进收件箱：主任务进行中时只按父任务聚合成一条「计划卡住了」。
+  const planStuckParents = new Map();
 
   // 1) 长期目标到点跟进：已改为自主运行，正常情况下不会有待确认提案；
   //    这里只兼容旧版遗留的 pendingApproval（批准后才建任务）。
@@ -223,10 +248,35 @@ function buildAttention(ctx = {}) {
     }
 
     // 计划子任务卡在前置步骤（超过宽限期才提醒，避免刚创建就刷屏）。
+    // 主任务（计划/流水线父任务）还在进行中时，子任务排队是正常节奏：
+    // 收件箱只保留主任务这一个声音，不再逐条列子任务；只有排了很久才在主任务上提醒。
     if (status === 'queued' && Array.isArray(task.planDependsOnTaskIds) && task.planDependsOnTaskIds.length) {
       const createdAt = Date.parse(task.createdAt || '');
       const waited = Number.isFinite(createdAt) ? nowMs - createdAt : 0;
       const blockers = pendingDependencies(task, tasksById);
+      const parent = isPlanParentActive(task, tasksById);
+      if (parent) {
+        // 「卡住」以主任务最近活动为参照：刚重试/刚有步骤推进的计划不算卡住，
+        // 避免每次重试后用旧的子任务创建时间误报。
+        const parentActivity = taskActivityMs(parent);
+        const idleMs = Number.isFinite(parentActivity) ? nowMs - parentActivity : waited;
+        if (blockers.length && waited >= PLAN_STUCK_MS && idleMs >= PLAN_STUCK_MS) {
+          const entry = planStuckParents.get(parent.id) || {
+            parent,
+            blockedSteps: 0,
+            idleMs,
+            oldestAt: task.createdAt || null,
+          };
+          entry.blockedSteps += 1;
+          if (idleMs > entry.idleMs) {
+            entry.idleMs = idleMs;
+            entry.oldestAt = task.createdAt || entry.oldestAt;
+          }
+          planStuckParents.set(parent.id, entry);
+        }
+        // 主任务进行中：子任务不单独成条，继续看下一个任务。
+        continue;
+      }
       const failedBlockers = blockers.filter((id) => {
         const dependency = tasksById.get(id);
         return dependency && (FAILED_STATUSES.has(dependency.status) || dependency.status === 'cancelled');
@@ -290,6 +340,26 @@ function buildAttention(ctx = {}) {
         ],
       }));
     }
+  }
+
+  // 2.5) 计划整体卡住：主任务还在进行中、但很久没有推进，只在主任务上提醒一条。
+  for (const entry of planStuckParents.values()) {
+    const parent = entry.parent;
+    const minutes = Math.max(1, Math.round(entry.idleMs / 60000));
+    items.push(makeItem({
+      id: `task:${parent.id}:plan-stuck`,
+      kind: 'blocked',
+      title: `计划卡住了：${taskLabel(parent)}`,
+      detail: `主任务约 ${minutes} 分钟没有推进，${entry.blockedSteps} 个子任务在等前置步骤；`
+        + '打开主任务查看卡在哪一步（必要时重试失败子任务或取消整条计划）',
+      at: parent.updatedAt || parent.createdAt || null,
+      taskId: parent.id,
+      goalId: parent.goalId || null,
+      actions: [
+        { id: 'open', label: '查看主任务' },
+        { id: 'dismiss', label: '知道了', tone: 'ghost' },
+      ],
+    }));
   }
 
   // 3) 管家提问：唯一主动打扰通道，回答后进入下一轮思考。

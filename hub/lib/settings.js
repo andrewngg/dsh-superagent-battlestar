@@ -7,15 +7,24 @@
  * 语言值：'zh-CN'（默认）| 'en'。
  * 主设备（母机）：mainDeviceId；空字符串表示自动使用 Hub 所在的本机设备。
  * 手机提示音：taskSoundEnabled；false = 静音模式（任务开始/完成不在 APK 上响铃，免打扰模式始终静音）。
+ * 设备心跳间隔：heartbeatIntervalMs（5000–300000，默认 30000）；随心跳/注册响应下发给设备代理，
+ * 设备下一次心跳就按新间隔运行，Hub 的离线判定阈值同步放宽到「间隔 × 3」。
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
 
-const DEFAULT_SETTINGS = Object.freeze({ language: 'zh-CN', mainDeviceId: '', taskSoundEnabled: true });
+const DEFAULT_SETTINGS = Object.freeze({
+  language: 'zh-CN',
+  mainDeviceId: '',
+  taskSoundEnabled: true,
+  heartbeatIntervalMs: 30000,
+});
 const SUPPORTED_LANGUAGES = Object.freeze(['zh-CN', 'en']);
 const LANGUAGE_LABELS = Object.freeze({ 'zh-CN': '简体中文', en: 'English' });
 const MAX_MAIN_DEVICE_ID_LENGTH = 120;
+const HEARTBEAT_INTERVAL_MIN_MS = 5000;
+const HEARTBEAT_INTERVAL_MAX_MS = 300000;
 
 function normalizeLanguage(value, fallback = DEFAULT_SETTINGS.language) {
   const text = typeof value === 'string' ? value.trim() : '';
@@ -63,6 +72,31 @@ function assertTaskSoundEnabled(value) {
   return value;
 }
 
+function clampHeartbeatInterval(value) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return null;
+  return Math.min(HEARTBEAT_INTERVAL_MAX_MS, Math.max(HEARTBEAT_INTERVAL_MIN_MS, Math.trunc(parsed)));
+}
+
+/** 设备心跳间隔：5–300 秒（毫秒存储）；持久化损坏时静默回退默认值。 */
+function normalizeHeartbeatIntervalMs(value, fallback = DEFAULT_SETTINGS.heartbeatIntervalMs) {
+  return clampHeartbeatInterval(value) || fallback;
+}
+
+/** 严格校验心跳间隔：非数字或越界抛错（用于管理端 PATCH）。 */
+function assertHeartbeatIntervalMs(value) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`heartbeatIntervalMs 必须是数字（毫秒），收到：${String(value)}`);
+  }
+  if (parsed < HEARTBEAT_INTERVAL_MIN_MS || parsed > HEARTBEAT_INTERVAL_MAX_MS) {
+    throw new Error(
+      `heartbeatIntervalMs 需在 ${HEARTBEAT_INTERVAL_MIN_MS}–${HEARTBEAT_INTERVAL_MAX_MS} 毫秒之间（5–300 秒），收到：${parsed}`,
+    );
+  }
+  return Math.trunc(parsed);
+}
+
 function mergeSettings(base, patch) {
   const next = { ...DEFAULT_SETTINGS, ...(base && typeof base === 'object' ? base : {}) };
   if (patch && typeof patch === 'object' && patch.language !== undefined) {
@@ -73,6 +107,9 @@ function mergeSettings(base, patch) {
   }
   if (patch && typeof patch === 'object' && patch.taskSoundEnabled !== undefined) {
     next.taskSoundEnabled = normalizeTaskSoundEnabled(patch.taskSoundEnabled, next.taskSoundEnabled);
+  }
+  if (patch && typeof patch === 'object' && patch.heartbeatIntervalMs !== undefined) {
+    next.heartbeatIntervalMs = normalizeHeartbeatIntervalMs(patch.heartbeatIntervalMs, next.heartbeatIntervalMs);
   }
   return next;
 }
@@ -112,12 +149,16 @@ module.exports = {
   SUPPORTED_LANGUAGES,
   LANGUAGE_LABELS,
   MAX_MAIN_DEVICE_ID_LENGTH,
+  HEARTBEAT_INTERVAL_MIN_MS,
+  HEARTBEAT_INTERVAL_MAX_MS,
   normalizeLanguage,
   assertLanguage,
   normalizeMainDeviceId,
   assertMainDeviceId,
   normalizeTaskSoundEnabled,
   assertTaskSoundEnabled,
+  normalizeHeartbeatIntervalMs,
+  assertHeartbeatIntervalMs,
   mergeSettings,
   settingsFile,
   readSettings,

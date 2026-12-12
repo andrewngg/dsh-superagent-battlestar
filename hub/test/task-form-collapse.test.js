@@ -31,7 +31,7 @@ test('发指令表单默认收起、按钮初始为展开，继续或修改任�
   assert.match(app, /function setTaskFormCollapsed\(collapsed, options = \{\}\)/, '应有统一折叠函数');
   assert.match(app, /form\.hidden = state\.taskFormCollapsed/, '折叠应隐藏表单');
   assert.match(app, /label\.textContent = state\.taskFormCollapsed \? '展开' : '收起'/, '按钮文案应切换');
-  assert.match(app, /setTaskFormCollapsed\(true\);/, '启动时应默认收起');
+  assert.match(app, /setTaskFormCollapsed\(state\.taskView !== 'command'\);/, '启动时默认收起（深链直达指令分页除外）');
   assert.match(app, /taskFormToggle\.addEventListener\('click'/, '按钮应绑定点击事件');
   assert.doesNotMatch(app, /butler\.taskFormCollapsed/, '不应持久化展开状态，每次打开都默认收起');
 

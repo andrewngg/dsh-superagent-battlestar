@@ -88,6 +88,9 @@ function parseArgs(argv) {
       case '--ttl-ms':
         options.ttlMs = Number(takeValue());
         break;
+      case '--heartbeat-interval-ms':
+        options.heartbeatIntervalMs = Number(takeValue());
+        break;
       case '--help':
       case '-h':
         options.help = true;
@@ -117,6 +120,7 @@ function printHelp(version) {
     '  --admin-token <值>   固定管理员令牌（也可用 BUTLER_ADMIN_TOKEN）',
     '  --join-code <值>     固定设备加入码（也可用 BUTLER_JOIN_CODE）',
     '  --ttl-ms <毫秒>      设备离线判定 TTL，默认 30000（也可用 BUTLER_TTL_MS）',
+    '  --heartbeat-interval-ms <毫秒>  设备心跳间隔，默认取系统设置（30 秒），可强制覆盖',
     '  -h, --help           显示帮助',
     '  -v, --version        显示版本',
   ];
@@ -249,12 +253,16 @@ async function main() {
     adminToken: options.adminToken || process.env.BUTLER_ADMIN_TOKEN,
     joinCode: options.joinCode || process.env.BUTLER_JOIN_CODE,
     ttlMs: options.ttlMs || Number(process.env.BUTLER_TTL_MS) || undefined,
+    // 设备心跳间隔：默认跟随系统设置（settings.json 的 heartbeatIntervalMs，默认 30000）。
+    heartbeatIntervalMs: options.heartbeatIntervalMs || envInt('BUTLER_HEARTBEAT_INTERVAL_MS'),
     restartDelayMs: Number(process.env.BUTLER_RESTART_DELAY_MS) || undefined,
     // 长期目标调度扫描间隔（默认 30s；测试/调试可用 BUTLER_GOAL_TICK_MS 覆盖）。
     goalTickMs: Number(process.env.BUTLER_GOAL_TICK_MS) || undefined,
     // 队列治理：排队超过 queuedTtlMs 仍无设备可派 → 自动 failed（0=关闭）；设备上线/腾槽时每次最多补派 redispatchBudget 条。
     queuedTtlMs: envInt('BUTLER_QUEUED_TTL_MS'),
     redispatchBudget: envInt('BUTLER_REDISPATCH_BUDGET'),
+    // 僵尸任务对账：设备自报空闲超过该宽限期仍无进度 → 判定执行丢失并重排（默认 90s）。
+    taskLostGraceMs: envInt('BUTLER_TASK_LOST_GRACE_MS'),
     gracefulRestart: isSelfRestart,
     restartHandler: (reason) => relaunchHub(hub, reason),
     recordDir: process.env.BUTLER_RECORD_DIR || path.join(__dirname, '..', 'task-records'),

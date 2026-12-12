@@ -4,7 +4,8 @@
  * 账号卡片 → 项目一览：
  * 1. normalizeRepo 归一化 GitHub / GitLab 两种仓库对象；
  * 2. listRepos 通过注入的 gh exec / fetch 读取仓库，按最近推送排序、只读；
- * 3. Hub.gitAccountRepos 按账号 id 取服务、60s 缓存、未知账号 404。
+ * 3. Hub.gitAccountRepos 按账号 id 取服务：抓取一次落盘到 <dataDir>/git-repos.json，
+ *    之后打开只读缓存（无 TTL），只有 refresh=1 才重新抓取；失败但有缓存时返回 stale。
  */
 
 const test = require('node:test');
@@ -142,7 +143,7 @@ test('listRepos：GitLab 走 REST API，带 PRIVATE-TOKEN', async () => {
   assert.ok(seen.some((item) => item.url.includes('/api/v4/users/grp/projects') && item.token === 'glpat-demo'));
 });
 
-test('hub.gitAccountRepos：按账号取仓库、缓存 60s、未知账号 404', async (t) => {
+test('hub.gitAccountRepos：抓取一次写入母机缓存，重启后打开只读缓存', async (t) => {
   const dataDir = await makeTempDir();
   const accountsFile = path.join(dataDir, 'git-accounts.json');
   fs.writeFileSync(accountsFile, JSON.stringify({
@@ -152,9 +153,11 @@ test('hub.gitAccountRepos：按账号取仓库、缓存 60s、未知账号 404',
     ],
   }));
   const listCalls = [];
+  let failMode = false;
   const fakeGit = {
     listRepos: async ({ limit }) => {
       listCalls.push(limit);
+      if (failMode) throw new Error('gh: command not found（模拟失败）');
       return { repos: [{ fullName: 'andrewngg/alpha', name: 'alpha' }], owner: 'andrewngg', provider: 'github', host: 'github.com', fetchedAt: new Date().toISOString(), note: '' };
     },
   };
@@ -163,19 +166,61 @@ test('hub.gitAccountRepos：按账号取仓库、缓存 60s、未知账号 404',
   env.hub._gitServiceForAccount = () => fakeGit;
   env.hub._gitServices.clear();
 
+  // 1. 第一次打开：没有缓存，抓取一次并落盘到 <dataDir>/git-repos.json。
   const first = await env.hub.gitAccountRepos('work-gh');
   assert.equal(first.cached, false);
+  assert.equal(first.stale, false);
   assert.equal(first.account.name, '工作 GitHub');
   assert.equal(first.repos[0].fullName, 'andrewngg/alpha');
+  assert.equal(first.total, 1);
   assert.equal(listCalls.length, 1);
+  const cacheFile = path.join(dataDir, 'git-repos.json');
+  const saved = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  assert.equal(saved.accounts['work-gh'].data.repos.length, 1);
+  assert.equal(env.hub.gitAccountsInfo().accounts[0].repos.count, 1);
 
+  // 2. 再次打开：直接读缓存，不再调用 gh/API（没有 TTL，多久都算命中）。
   const second = await env.hub.gitAccountRepos('work-gh');
   assert.equal(second.cached, true);
-  assert.equal(listCalls.length, 1, '60s 内应命中缓存');
+  assert.equal(second.at, first.at);
+  assert.equal(listCalls.length, 1, '打开项目一览不应重复抓取');
 
+  // 3. 点「刷新 GitHub 资料」：refresh=1 才重新抓取并覆盖缓存。
   const refreshed = await env.hub.gitAccountRepos('work-gh', { refresh: true });
   assert.equal(refreshed.cached, false);
   assert.equal(listCalls.length, 2);
 
+  // 4. 模拟 Hub 重启：换一个 store 实例（重新读盘），服务不可用也能打开列表。
+  const { createRepoStore } = require('../lib/git-repos-store.js');
+  env.hub._gitRepoStore = createRepoStore({ file: cacheFile });
+  env.hub._gitServiceForAccount = () => fakeGit;
+  failMode = true;
+  const afterRestart = await env.hub.gitAccountRepos('work-gh');
+  assert.equal(afterRestart.cached, true);
+  assert.equal(afterRestart.repos[0].fullName, 'andrewngg/alpha');
+  assert.equal(afterRestart.error, undefined);
+  assert.equal(listCalls.length, 2, '重启后打开应只读盘');
+
+  // 5. 刷新失败但已有缓存：返回旧数据 + stale + 真实原因，界面可继续用。
+  const stale = await env.hub.gitAccountRepos('work-gh', { refresh: true });
+  assert.equal(stale.cached, true);
+  assert.equal(stale.stale, true);
+  assert.equal(stale.repos[0].fullName, 'andrewngg/alpha');
+  assert.match(stale.error, /抓取账号「工作 GitHub」/);
+  assert.equal(listCalls.length, 3);
+
+  // 6. 账号配置变化（owner 改了）→ 旧缓存作废；失败且无缓存时报 502 + 可读原因。
+  env.hub.setGitAccounts({
+    accounts: [
+      { id: 'work-gh', name: '工作 GitHub', provider: 'github', host: 'github.com', owner: 'other-org', auth: 'gh-cli', default: true },
+    ],
+  });
+  assert.equal(fs.existsSync(cacheFile) ? Object.keys(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).accounts).length : 0, 0);
+  await assert.rejects(
+    () => env.hub.gitAccountRepos('work-gh'),
+    (err) => err.status === 502 && err.code === 'upstream' && /抓取账号「工作 GitHub」/.test(err.message),
+  );
+
+  // 7. 未知账号 404。
   await assert.rejects(() => env.hub.gitAccountRepos('nope'), (err) => err.status === 404);
 });

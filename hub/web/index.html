@@ -11,7 +11,7 @@
   <title>BattleStar · 控制台</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="assets/vendor/select2.min.css">
-  <link rel="stylesheet" href="assets/style.css?v=20261212h">
+  <link rel="stylesheet" href="assets/style.css?v=20261213e">
 </head>
 <body>
   <!-- 静态图标库（仅常量路径，不承载用户数据） -->
@@ -212,6 +212,11 @@
                   <span class="quick-nav-body"><strong>提醒</strong><small>定时提醒与重复规则</small></span>
                   <span class="quick-nav-meta" id="quick-reminders-meta">—</span>
                 </button>
+                <a class="quick-nav-card quick-nav-ext" href="location.html">
+                  <span class="quick-nav-icon"><svg class="icon" aria-hidden="true"><use href="#i-target"></use></svg></span>
+                  <span class="quick-nav-body"><strong>家人位置</strong><small>定位上报 · 轨迹 · 电量 / Wi-Fi</small></span>
+                  <span class="quick-nav-meta" title="在页面内查看上报设备">查看</span>
+                </a>
               </div>
             </section>
           </div>
@@ -229,7 +234,14 @@
 
       <!-- ===== 任务：发指令 + 任务列表 ===== -->
       <section class="cat-view" data-cat-view="tasks" hidden>
-        <div class="layout">
+        <div class="brain-subnav task-subnav" role="tablist" aria-label="任务分区">
+          <button type="button" class="brain-subtab task-subtab is-active" role="tab" data-task-view="list" aria-selected="true">任务</button>
+          <button type="button" class="brain-subtab task-subtab" role="tab" data-task-view="command" aria-selected="false" title="发指令 / 继续任务">指令</button>
+          <button type="button" class="brain-subtab task-subtab" role="tab" data-task-view="decisions" aria-selected="false" title="等待你决定/回答/处理的事">
+            待裁决<span id="task-decision-count" class="subtab-count" hidden style="display:none"></span>
+          </button>
+        </div>
+        <div class="layout single" data-task-panel="list">
           <div class="col-main">
             <section class="panel section-tasks" id="section-tasks">
               <div class="panel-head">
@@ -258,8 +270,10 @@
               <div id="task-list" class="task-list" aria-live="polite"></div>
             </section>
           </div>
+        </div>
 
-          <aside class="col-rail">
+        <div class="layout single" data-task-panel="command" hidden>
+          <div class="col-main">
             <section class="panel section-command" id="section-command">
               <div class="panel-head">
                 <div>
@@ -368,7 +382,37 @@
                 <div id="route-result" class="route-result" hidden aria-live="polite"></div>
               </form>
             </section>
-          </aside>
+          </div>
+        </div>
+
+        <div class="layout single" data-task-panel="decisions" hidden>
+          <div class="col-main">
+            <section class="panel section-decisions" id="section-decisions">
+              <div class="panel-head">
+                <div>
+                  <h2>待裁决</h2>
+                  <p class="panel-sub" id="decisions-sub">正在加载…</p>
+                </div>
+                <div class="panel-head-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" id="decisions-refresh" title="重新拉取待裁决列表">刷新</button>
+                </div>
+              </div>
+              <div class="filter-row decisions-filter" id="decisions-filter" role="group" aria-label="待裁决筛选">
+                <button type="button" class="filter-chip is-active" data-decision-filter="all">全部</button>
+                <button type="button" class="filter-chip" data-decision-filter="owner_ask">等你决定</button>
+                <button type="button" class="filter-chip" data-decision-filter="question">待回答</button>
+                <button type="button" class="filter-chip" data-decision-filter="blocked">被挡住</button>
+                <button type="button" class="filter-chip" data-decision-filter="failed">失败待处理</button>
+                <button type="button" class="filter-chip" data-decision-filter="approval">待批准</button>
+              </div>
+              <div id="decisions-summary" class="decisions-summary" hidden></div>
+              <ul id="decisions-list" class="attention-list decisions-list" aria-live="polite"></ul>
+              <div id="decisions-empty" class="decisions-empty" hidden>
+                <strong>现在没有需要你决定的事</strong>
+                <span>任务在等你回答、失败待重试、管家提问时会出现在这里，处理完会自动消失。</span>
+              </div>
+            </section>
+          </div>
         </div>
       </section>
 
@@ -638,7 +682,7 @@
                 </div>
                 <span id="pipeline-source" class="pipeline-source">加载中…</span>
               </div>
-              <p class="panel-sub pipeline-accounts-hint">点账号卡片查看该账号下的项目：仓库、语言、星标、最近更新。</p>
+              <p class="panel-sub pipeline-accounts-hint">点账号卡片查看该账号下的项目：仓库、语言、星标、最近更新。项目列表只抓取一次并保存在母机，要最新列表时点抽屉里的「刷新 GitHub 资料」。</p>
               <div id="git-account-cards" class="git-account-cards" aria-live="polite"></div>
               <div id="pipeline-runs" class="pipeline-runs" aria-live="polite">
                 <div class="pipeline-empty">还没有开发流水线。发出「写代码实现…」这类任务就会自动创建仓库并展开流水线。</div>
@@ -812,8 +856,8 @@
 
   <script src="assets/vendor/jquery.min.js" defer></script>
   <script src="assets/vendor/select2.min.js" defer></script>
-  <script src="assets/i18n.js?v=20261212h" defer></script>
-  <script src="assets/review-pages.js?v=20261212h" defer></script>
-  <script src="assets/app.js?v=20261212h" defer></script>
+  <script src="assets/i18n.js?v=20261213e" defer></script>
+  <script src="assets/review-pages.js?v=20261213e" defer></script>
+  <script src="assets/app.js?v=20261213e" defer></script>
 </body>
 </html>

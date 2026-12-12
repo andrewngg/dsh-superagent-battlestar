@@ -258,3 +258,35 @@ test('父任务失败后子任务全部成功会重新判定为 completed 并清
   assert.equal(updated.error, null);
   assert.equal(updated.progress.percent, 100);
 });
+
+test('重启把计划打成失败后，重试子任务会让父任务恢复推进', async (t) => {
+  const env = await startTestHub(t, {
+    planner: async () => ({
+      title: '恢复测试',
+      subtasks: [{ instruction: '子任务一', timeoutSec: 60 }, { instruction: '子任务二', timeoutSec: 60 }],
+    }),
+  });
+  await registerDevice(env, makeManifest({ skills: [{ id: 'office-docx' }] }));
+  const parent = await env.hub.createPlanTask({
+    instruction: '父任务',
+    requirements: { skills: ['office-docx'] },
+    timeoutSec: 120,
+    split: true,
+  });
+  const first = env.hub.getTask(parent.childTaskIds[0]);
+  const second = env.hub.getTask(parent.childTaskIds[1]);
+  // 模拟 Hub 重启：子任务被取消、父任务收尾为 failed（「全部子任务结束」）。
+  env.hub._finishTask(first, 'cancelled', { error: null, eventMessage: 'restart' });
+  env.hub._finishTask(second, 'cancelled', { error: null, eventMessage: 'restart' });
+  assert.equal(env.hub.getTask(first.id).status, 'cancelled');
+  assert.equal(env.hub.getTask(second.id).status, 'cancelled');
+  assert.equal(env.hub.getTask(parent.id).status, 'failed');
+
+  // 主人重试第一个子任务：父任务应回到 running，而不是继续以 failed 拦住后续步骤。
+  env.hub.retryTask(env.hub.getTask(first.id));
+  const revived = env.hub.getTask(parent.id);
+  assert.equal(revived.status, 'running');
+  assert.equal(revived.error, null);
+  assert.equal(revived.finishedAt, null);
+  assert.ok(['queued', 'assigned', 'running'].includes(env.hub.getTask(first.id).status), '重试的子任务应重新进入派发');
+});

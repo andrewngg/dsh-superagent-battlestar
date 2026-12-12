@@ -208,7 +208,7 @@ node device-agent/agent.js `
 
 ```
 设备已注册：<设备名>（deviceId=dev_...，令牌保存至 ...）
-已连接 Hub <HUB_URL>｜心跳 10000ms｜长轮询 25000ms｜并发上限 ...
+已连接 Hub <HUB_URL>｜心跳 30000ms｜长轮询 25000ms｜并发上限 ...
 ```
 
 首次注册后，设备令牌保存在 `device-agent/.state/worker/`；重启会复用，不会重复占号。
@@ -325,6 +325,7 @@ Invoke-RestMethod "<HUB_URL>/api/tasks" -Method POST -Headers $headers -ContentT
 - [ ] `HUB_URL` 的 `/api/health` 返回 ok；
 - [ ] `worker.json` 通过 `normalizeManifest` 校验（errors 为空）；
 - [ ] 代理日志显示注册成功并保持心跳；
+- 设备心跳默认 30s（intervalMs，可用 --interval 或配置文件覆盖；Hub 在注册/心跳响应里下发的 heartbeatIntervalMs 会覆盖本地默认，控制台「设置 → 设备心跳」调 5–300s）；离线判定 TTL 默认=心跳间隔×3，所以 30s 心跳下设备约 90s 无心跳才判离线。
 - [ ] 母机 `/api/devices` 显示设备在线且能力正确；
 - [ ] 至少一条测试任务完成；
 - [ ] 需要时已设置开机自启；
@@ -342,7 +343,27 @@ Invoke-RestMethod "<HUB_URL>/api/tasks" -Method POST -Headers $headers -ContentT
 
 ---
 
-## 10. 复制给 AI 的启动提示
+## 10. 工作机直推 GitHub（由主电脑发放凭据）
+
+工作机（如 Peasant / G.Designer）不需要手工配置 GitHub 凭据：
+
+1. 主电脑（Hub 所在机器）在 `super-butler/.env` 里配置 `BUTLER_GITHUB_TOKEN=<GitHub token>`（`BUTLER_GITHUB_LOGIN` 可选，默认 `x-access-token`）。`.env` 已被 `.gitignore` 忽略，token 不会进仓库。
+2. 设备代理启动并连上 Hub 后，会自动 `GET /api/devices/:id/github-credential`（只允许该设备自己的设备令牌或管理员令牌读取），把凭据注入本进程派生的 git 子进程环境（`GIT_CONFIG_COUNT` + `http.extraheader`），因此该机上任何 `git clone/push` 都能直接认证。
+3. 凭据只在内存环境变量里，不落盘、不进任务文本、不进日志；主电脑未配置时设备代理会记一条「本机暂不能直推仓库」，不影响其它任务。
+
+可用管理员令牌自查：`GET /api/devices/<设备id>/github-credential` 返回 `login/token` 即配置成功（不要把返回内容贴到任何地方）。
+
+---
+
+## 11. 新项目仓库策略
+
+- 每个新项目开一个独立仓库，不要混进 `dsh-superagent-battlestar` 等现有仓库；
+- 用户没有明确说「公开」时，新建仓库一律用私有（GitHub 新建仓库默认 private），需要公开再单独确认；
+- 仓库迁移时先在新仓库提交可追溯的版本，再从旧仓库移除相关内容，避免两边同时改动。
+
+---
+
+## 12. 复制给 AI 的启动提示
 
 ```text
 读取本仓库的 docs/WORKER-SETUP.md，把本机配置成BattleStar的「工作机」并自动注册到母机。

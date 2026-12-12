@@ -142,6 +142,18 @@
     const value = String(view == null ? '' : view).trim().toLowerCase();
     return DEV_VIEWS.includes(value) ? value : 'chat';
   }
+  /** 任务分类的二级视图：list=任务列表（默认）、command=发指令、decisions=待裁决页。 */
+  const TASK_VIEWS = ['list', 'command', 'decisions'];
+  function taskViewOrDefault(view) {
+    const value = String(view == null ? '' : view).trim().toLowerCase();
+    return TASK_VIEWS.includes(value) ? value : 'list';
+  }
+  /** 待裁决页的筛选：all / owner_ask / question / blocked / failed / approval。 */
+  const DECISION_FILTERS = ['all', 'owner_ask', 'question', 'blocked', 'failed', 'approval'];
+  function decisionFilterOrDefault(filter) {
+    const value = String(filter == null ? '' : filter).trim().toLowerCase();
+    return DECISION_FILTERS.includes(value) ? value : 'all';
+  }
   // 心智（Soul / Skill）编辑已迁移到 DSH 插件面板，Web 控制台不再展示。
 
   /* 多语言：ButlerI18n 由 assets/i18n.js 提供（默认中文时不做任何处理） */
@@ -442,6 +454,8 @@
     tab: 'overview',
     brainView: 'card',
     devView: 'chat',
+    taskView: 'list',
+    decisionFilter: 'all',
     autoOpenDone: false,
     sendBusy: false,
     taskFormCollapsed: true,
@@ -450,7 +464,7 @@
     poll: { timer: 0, inFlight: false },
     snapshotTimer: 0,
     relTimer: 0,
-    sigs: { stats: '', devices: '', tasks: '', composer: '', activity: '', settings: '', goals: '', reminders: '', attention: '', tasksAttention: '', policy: '', nightly: '', review: '', reviewNotes: '' },
+    sigs: { stats: '', devices: '', tasks: '', composer: '', activity: '', settings: '', goals: '', reminders: '', attention: '', tasksAttention: '', decisions: '', policy: '', nightly: '', review: '', reviewNotes: '' },
     records: { items: [], total: 0, recordDir: '', q: '', status: '', loading: false, error: '', detail: null },
   };
   const taskNotifyState = new Map();
@@ -873,7 +887,7 @@
     showAppView();
     startSse();
     const initialTab = currentTabFromHash();
-    setTab(initialTab.cat, { scroll: false, brainView: initialTab.brainView, devView: initialTab.devView });
+    setTab(initialTab.cat, { scroll: false, brainView: initialTab.brainView, devView: initialTab.devView, taskView: initialTab.taskView });
     if (initialTab.review) openReviewPage();
     void refreshBrain();
     scrubUrlToken();
@@ -1504,6 +1518,35 @@
     if (device.disabled) return 'disabled';
     return DEVICE_STATUS[device.status] ? device.status : 'idle';
   }
+  /** 设备实时健康度（Hub 侧计算，随快照/SSE 下发；旧版 Hub 没有该字段）。 */
+  function healthOf(device) {
+    const health = device && device.health;
+    return health && typeof health === 'object' ? health : null;
+  }
+  const HEALTH_LABEL = {
+    offline: '离线',
+    idle: '空闲',
+    ok: '正常',
+    warn: '进度停滞',
+    ghost: '幽灵占用',
+    critical: '卡死风险',
+    lost: '执行已结束',
+  };
+  const HEALTH_TONE = {
+    offline: 'offline',
+    idle: 'idle',
+    ok: 'ok',
+    warn: 'warn',
+    ghost: 'warn',
+    critical: 'critical',
+    lost: 'critical',
+  };
+  function fmtShortSec(sec) {
+    const value = Math.max(0, Math.round(Number(sec) || 0));
+    if (value < 60) return `${value}s`;
+    if (value < 3600) return `${Math.floor(value / 60)}m`;
+    return `${Math.floor(value / 3600)}h${Math.floor((value % 3600) / 60)}m`;
+  }
   function deviceDisplayName(device) {
     if (!device) return '';
     return device.nickname || device.name || device.id || '未知设备';
@@ -1909,25 +1952,90 @@
     if (!panel || !list) return;
     const items = arr(state.attentionItems);
     const sig = JSON.stringify(items);
-    if (sig === state.sigs.attention) return;
-    state.sigs.attention = sig;
-    list.replaceChildren();
-    if (!items.length) {
-      panel.hidden = true;
-      if (sub) sub.textContent = '—';
-      return;
+    if (sig !== state.sigs.attention) {
+      state.sigs.attention = sig;
+      list.replaceChildren();
+      if (!items.length) {
+        panel.hidden = true;
+        if (sub) sub.textContent = '—';
+      } else {
+        panel.hidden = false;
+        if (sub) sub.textContent = `${items.length} 件事在等你处理，处理完会自动消失`;
+        for (const item of items) list.appendChild(attentionItemNode(item));
+      }
     }
-    panel.hidden = false;
-    if (sub) sub.textContent = `${items.length} 件事在等你处理，处理完会自动消失`;
-    for (const item of items) list.appendChild(attentionItemNode(item));
+    // 任务页的入口横幅与「待裁决」列表页都基于同一份 items。
     renderTasksAttention();
+    renderDecisionsPage();
   }
 
-  /** 任务页也常驻展示需要人处理的事（待裁决/待回答/失败），不必切回概览。 */
+  /** 拉一次 /api/attention（待裁决页刷新用；正常刷新走 SSE attention 事件）。 */
+  async function refreshAttentionInbox() {
+    try {
+      const data = await api('/api/attention');
+      if (data && data.attention) onAttentionUpdated({ attention: data.attention });
+      else if (data && Array.isArray(data.items)) onAttentionUpdated({ attention: data });
+    } catch (err) {
+      toast('读取待裁决列表失败：' + (err && err.message ? err.message : err), 'warn');
+    }
+  }
+
+  /** 任务分类「待裁决」页：按类型筛选，一览所有等待你决定/回答/处理的事。 */
+  function renderDecisionsPage() {
+    const list = $('#decisions-list');
+    if (!list) return;
+    const items = arr(state.attentionItems);
+    const filter = decisionFilterOrDefault(state.decisionFilter);
+    const shown = filter === 'all' ? items : items.filter((item) => item.kind === filter);
+    const meta = (kind) => ATTENTION_META[kind] || ATTENTION_META.blocked;
+    const kinds = {};
+    for (const item of items) kinds[item.kind] = (kinds[item.kind] || 0) + 1;
+    $$('#decisions-filter .filter-chip').forEach((chip) => {
+      const on = chip.dataset.decisionFilter === filter;
+      chip.classList.toggle('is-active', on);
+      chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    const count = $('#task-decision-count');
+    if (count) {
+      count.textContent = String(items.length);
+      count.hidden = !items.length;
+      count.style.display = items.length ? '' : 'none';
+    }
+    const sub = $('#decisions-sub');
+    if (sub) {
+      sub.textContent = tx(items.length
+        ? `共 ${items.length} 项等待你决定`
+        : '现在没有需要你决定的事');
+    }
+    const summary = $('#decisions-summary');
+    if (summary) {
+      const entries = Object.entries(kinds);
+      summary.replaceChildren(...entries.map(([kind, n]) => el('span', { className: `decisions-chip tone-${meta(kind).tone}` },
+        el('b', { text: String(n) }),
+        el('span', { text: meta(kind).label }),
+      )));
+      summary.hidden = !entries.length;
+    }
+    const sig = JSON.stringify([filter, items]);
+    if (sig !== state.sigs.decisions || !list.childElementCount) {
+      state.sigs.decisions = sig;
+      list.replaceChildren();
+      for (const item of shown) list.appendChild(attentionItemNode(item));
+      // 英文模式：新节点（含静态空态文案）立即翻译一次，不依赖 MutationObserver 的异步刷新。
+      if (I18N && I18N.getLang() !== 'zh-CN') {
+        const panel = $('#section-decisions');
+        if (panel) I18N.apply(panel);
+      }
+    }
+    const empty = $('#decisions-empty');
+    if (empty) empty.hidden = Boolean(shown.length);
+  }
+
+  /** 任务页常驻的入口横幅：只显示数量，点开进入「待裁决」页。 */
   function renderTasksAttention() {
     const host = $('#tasks-attention');
     if (!host) return;
-    const items = arr(state.attentionItems).slice(0, 3);
+    const items = arr(state.attentionItems);
     const sig = JSON.stringify(items);
     if (sig === state.sigs.tasksAttention && host.childElementCount) return;
     state.sigs.tasksAttention = sig;
@@ -1936,14 +2044,24 @@
       host.hidden = true;
       return;
     }
+    const kinds = {};
+    for (const item of items) kinds[item.kind] = (kinds[item.kind] || 0) + 1;
+    const parts = Object.entries(kinds).map(([kind, n]) => `${tx((ATTENTION_META[kind] || ATTENTION_META.blocked).label)} ${n}`);
     const head = el('div', { className: 'tasks-attention-head' },
       icon('alert'),
-      el('strong', { text: `${state.attentionItems.length} 项需要你处理` }),
-      el('span', { className: 'tasks-attention-hint', text: '完整内容可直接在这里查看并处理' }),
+      el('strong', { text: `${items.length} 项待裁决` }),
+      el('span', { className: 'tasks-attention-hint', text: parts.join(' · ') }),
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        text: '打开待裁决',
+        onClick: () => {
+          setTab('tasks', { scroll: false, taskView: 'decisions' });
+          syncTabHash();
+        },
+      }),
     );
-    const list = el('ul', { className: 'attention-list' });
-    for (const item of items) list.appendChild(attentionItemNode(item));
-    host.replaceChildren(head, list);
+    host.replaceChildren(head);
     host.hidden = false;
   }
 
@@ -2267,6 +2385,7 @@
     const platform = PLATFORM_LABEL[device.platform] || device.platform || '未知平台';
     const stateLabel = DEVICE_STATUS[status] || status;
     const displayName = deviceDisplayName(device);
+    const health = healthOf(device);
 
     const card = el('article', {
       className: 'device-card' + (device.online ? '' : ' is-offline') + (device.disabled ? ' is-disabled' : ''),
@@ -2277,7 +2396,7 @@
     });
 
     card.appendChild(el('span', { className: 'device-icon' }, icon(deviceIconName(device))));
-    card.appendChild(el('div', { className: 'device-main' },
+    const main = el('div', { className: 'device-main' },
       el('div', { className: 'device-line' },
         el('i', {
           className: 'status-dot',
@@ -2295,7 +2414,9 @@
         active ? el('span', { text: `${active} 个任务` }) : el('span', { text: '负载' }),
         active ? null : ` ${load.running}/${load.max}`,
       ),
-    ));
+    );
+    if (health) main.appendChild(deviceHealthLine(health));
+    card.appendChild(main);
     card.appendChild(el('span', { className: 'device-chevron' }, icon('chevron')));
 
     card.addEventListener('click', () => openDeviceDrawer(device.id));
@@ -2306,6 +2427,36 @@
       }
     });
     return card;
+  }
+
+  /** 设备卡片上的实时健康行：编码机在跑什么、进度多久没更新、看门狗还剩多久。 */
+  function deviceHealthLine(health) {
+    const tone = HEALTH_TONE[health.risk] || 'idle';
+    const task = health.currentTask;
+    const report = task && task.selfReport;
+    const children = [
+      el('i', { className: 'health-dot', dataset: { tone } }),
+      el('span', { className: 'health-label', dataset: { tone }, text: HEALTH_LABEL[health.risk] || health.risk }),
+    ];
+    if (task) {
+      let detail = '';
+      if (health.risk === 'ghost') {
+        detail = '已派发但设备未执行';
+      } else if (report && (report.stalled || report.cliAlive === false || ['completed', 'failed', 'cancelled'].includes(report.phase))) {
+        // 设备自报优先：能看到「执行中 12s 前」「CLI 已退出」「设备侧已完成」这类 Hub 自己算不出来的事实。
+        detail = report.detail
+          ? `${report.phaseLabel || report.phase} · ${shorten(report.detail, 30)}`
+          : `${report.phaseLabel || report.phase} · ${fmtShortSec(report.progressAgeSec)} 前`;
+      } else if (report) {
+        detail = `${report.phaseLabel || report.phase} · 活动 ${fmtShortSec(report.progressAgeSec)} 前 · 看门狗 ${fmtShortSec(task.stallInSec)} 后`;
+      } else {
+        detail = `进度 ${fmtShortSec(task.progressAgeSec)} 前 · 看门狗 ${fmtShortSec(task.stallInSec)} 后`;
+      }
+      children.push(el('span', { className: 'health-detail', text: detail }));
+    } else if (health.risk === 'warn' || health.risk === 'offline') {
+      children.push(el('span', { className: 'health-detail', text: shorten(health.reason || '', 40) }));
+    }
+    return el('div', { className: 'device-health', dataset: { risk: health.risk }, title: health.reason || '' }, children);
   }
 
   function sortDevices(a, b) {
@@ -2328,10 +2479,16 @@
   function renderDevices() {
     const grid = $('#device-grid');
     const list = Array.from(state.devices.values()).sort(sortDevices);
-    const sig = JSON.stringify(list.map((d) => [
-      d.id, d.name, d.nickname, d.platform, d.kind, d.online, d.status, d.disabled, d.load,
-      d.registeredAt, activeTasksOfDevice(d.id).length,
-    ]));
+    const sig = JSON.stringify(list.map((d) => {
+      const health = healthOf(d);
+      const task = health && health.currentTask;
+      return [
+        d.id, d.name, d.nickname, d.platform, d.kind, d.online, d.status, d.disabled, d.load,
+        d.registeredAt, activeTasksOfDevice(d.id).length,
+        health ? health.risk : null,
+        task ? task.progressAgeSec : null,
+      ];
+    }));
     if (sig === state.sigs.devices && grid.childElementCount) return;
     state.sigs.devices = sig;
 
@@ -2346,7 +2503,11 @@
       for (const device of list) grid.appendChild(deviceCard(device));
     }
     const online = list.filter((d) => d.online).length;
-    setText('#devices-sub', `${online} 台在线 · 共 ${list.length} 台注册`);
+    const attention = list.filter((d) => {
+      const health = healthOf(d);
+      return health && ['ghost', 'critical', 'warn'].includes(health.risk);
+    }).length;
+    setText('#devices-sub', `${online} 台在线 · 共 ${list.length} 台注册${attention ? ` · ${attention} 台需关注` : ''}`);
   }
 
   /* ==================================================================
@@ -3302,7 +3463,23 @@
     return el('div', { className: 'task-progress', title: message || '' },
       bar,
       el('span', { className: 'task-progress-text', text: label }),
+      selfReportLine(task),
     );
+  }
+
+  /** 任务卡下方一行设备自报：让母机不打开详情也能看到设备侧到底在干什么。 */
+  function selfReportLine(task) {
+    const report = task && task.selfReport && typeof task.selfReport === 'object' ? task.selfReport : null;
+    if (!report) return null;
+    const tone = report.stalled === true || report.cliAlive === false
+      ? 'critical'
+      : ['completed', 'failed', 'cancelled'].includes(report.phase) ? 'warn' : 'ok';
+    const parts = [report.label || report.phaseLabel || report.phase || '设备自报'];
+    if (Number.isFinite(report.progressAgeSec)) parts.push(`活动 ${fmtShortSec(report.progressAgeSec)} 前`);
+    if (report.cliAlive === false) parts.push('CLI 已退出');
+    else if (report.cliAlive === true && ['working', 'accepted'].includes(report.phase)) parts.push('CLI 运行中');
+    if (report.detail) parts.push(shorten(report.detail, 30));
+    return el('div', { className: 'task-self-report', dataset: { tone }, title: report.detail || '', text: `自报：${parts.join(' · ')}` });
   }
 
   /** 任务列表上方的「可恢复失败任务」提示，避免手机端停在「进行中」时找不到失败任务。 */
@@ -9210,6 +9387,46 @@
     );
     wrap.appendChild(soundSection);
 
+    // 设备心跳间隔：守护进程默认 30 秒上报一次，可在 5–300 秒之间调整；在线设备下一拍生效。
+    const heartbeatSec = Math.max(5, Math.round(((state.settings && state.settings.heartbeatIntervalMs) || 30000) / 1000));
+    const heartbeatInput = el('input', {
+      type: 'number',
+      id: 'heartbeat-interval',
+      className: 'settings-select',
+      attrs: { min: '5', max: '300', step: '5', inputmode: 'numeric', 'aria-label': tr('settings.heartbeatLabel') },
+    });
+    heartbeatInput.value = String(heartbeatSec);
+    const heartbeatStatus = el('p', { className: 'settings-note', text: tr('settings.heartbeatHint', { sec: heartbeatSec }) });
+    const heartbeatSave = el('button', { type: 'button', className: 'btn btn-sm', text: tr('settings.heartbeatSave') });
+    heartbeatSave.addEventListener('click', async () => {
+      const sec = Math.round(Number(heartbeatInput.value));
+      if (!Number.isFinite(sec) || sec < 5 || sec > 300) {
+        toast(tr('settings.heartbeatRange'), 'error');
+        return;
+      }
+      heartbeatSave.disabled = true;
+      try {
+        const res = await api('/api/settings', { method: 'PATCH', body: { heartbeatIntervalMs: sec * 1000 } });
+        if (res && res.settings && typeof res.settings === 'object') state.settings = res.settings;
+        const applied = Math.round(((state.settings && state.settings.heartbeatIntervalMs) || sec * 1000) / 1000);
+        heartbeatInput.value = String(applied);
+        heartbeatStatus.textContent = tr('settings.heartbeatHint', { sec: applied });
+        toast(tr('settings.heartbeatSaved', { sec: applied }), 'success');
+      } catch (err) {
+        toast(err.message || tr('settings.heartbeatFailed'), 'error');
+      } finally {
+        heartbeatSave.disabled = false;
+      }
+    });
+    const heartbeatSection = el('section', { className: 'settings-section' },
+      el('h3', { text: tr('settings.heartbeatSection') }),
+      el('p', { className: 'settings-note', text: tr('settings.heartbeatIntro') }),
+      el('div', { className: 'settings-actions' }, heartbeatInput, heartbeatSave),
+      heartbeatStatus,
+      el('p', { className: 'settings-note', text: tr('settings.heartbeatNote') }),
+    );
+    wrap.appendChild(heartbeatSection);
+
     const languageSection = el('section', { className: 'settings-section' },
       el('h3', { text: tr('settings.languageSection') }),
       el('p', { className: 'settings-note', text: tr('settings.languageHint') }),
@@ -10048,6 +10265,43 @@
     );
     statusSection.appendChild(metricsGrid);
     body.appendChild(statusSection);
+
+    /* 实时健康：编码机现在在跑什么、进度是不是停滞、看门狗还剩多久。
+       数据由 Hub 按心跳计算（device.health），SSE 每次心跳会刷新这里。 */
+    const health = healthOf(device);
+    if (health) {
+      const healthSection = el('section', { className: 'detail-section' },
+        el('div', { className: 'detail-section-head' },
+          el('h3', { text: health.codingRole ? '编码机实时健康' : '实时健康' }),
+          el('span', { className: 'detail-live-hint', text: '随心跳自动刷新' }),
+        ),
+      );
+      healthSection.appendChild(deviceHealthLine(health));
+      const task = health.currentTask;
+      if (task) {
+        const grid = el('div', { className: 'detail-kv-grid' },
+          kv('任务状态', `${task.status} · 第 ${task.attempt || 1} 次`),
+          kv('已运行', fmtShortSec(task.elapsedSec)),
+          kv('最近进度', task.progressAgeSec <= 1 ? '刚刚' : `${fmtShortSec(task.progressAgeSec)} 前`),
+          kv('进度内容', task.progressText ? shorten(task.progressText, 60) : '—'),
+          task.selfReport ? kv('设备自报', `${task.selfReport.phaseLabel || task.selfReport.phase}${Number.isFinite(task.selfReport.progressAgeSec) ? ` · 活动 ${fmtShortSec(task.selfReport.progressAgeSec)} 前` : ''}`) : null,
+          task.selfReport && task.selfReport.cliAlive === false ? kv('CLI 进程', `已退出${Number.isFinite(task.selfReport.exitCode) ? `（退出码 ${task.selfReport.exitCode}）` : ''}`) : null,
+          kv('看门狗', `${fmtShortSec(task.stallInSec)} 后触发（阈值 ${fmtShortSec(task.stallSec)}）`),
+          kv('容量', `${health.capacity.hubActive} / ${health.capacity.max}（设备自报 ${health.capacity.reported}）`),
+        );
+        healthSection.appendChild(grid);
+        if (health.risk === 'ghost') {
+          healthSection.appendChild(el('div', { className: 'detail-empty',
+            text: '设备已确认收到任务但自报空闲：Hub 会在宽限期后自动回收并重排；如果持续出现，检查该机器上的设备代理是否卡死。' }));
+        } else if (health.risk === 'critical') {
+          healthSection.appendChild(el('div', { className: 'detail-empty',
+            text: '进度超过看门狗阈值：设备端会终止任务并按策略重试，无需手动处理。' }));
+        }
+      } else {
+        healthSection.appendChild(el('div', { className: 'detail-empty', text: health.reason }));
+      }
+      body.appendChild(healthSection);
+    }
 
     /* 正在执行：手机端打开设备详情就能看到这台主机上有什么任务在跑，以及最新进度，
        不用再为「主机现在在忙什么」专门发一条检查任务。 */
@@ -10936,6 +11190,27 @@
       ),
     );
     body.appendChild(metaSection);
+    // 设备自报（device-agent TaskReporter）：设备侧亲眼看到的阶段/最近活动/CLI 是否活着。
+    const selfReport = task.selfReport && typeof task.selfReport === 'object' ? task.selfReport : null;
+    if (selfReport) {
+      const reportAge = Number.isFinite(selfReport.progressAgeSec) ? selfReport.progressAgeSec : null;
+      const phaseLabel = selfReport.label || selfReport.phaseLabel || selfReport.phase || '—';
+      body.appendChild(el('section', { className: 'detail-section' },
+        el('div', { className: 'detail-section-head' }, el('h3', { text: '设备自报' })),
+        el('div', { className: 'detail-kv-grid' },
+          kv('阶段', phaseLabel),
+          kv('最近活动', reportAge === null ? '—' : `${fmtShortSec(reportAge)} 前`),
+          kv('CLI 进程', selfReport.cliAlive === true
+            ? '运行中'
+            : selfReport.cliAlive === false
+              ? `已退出${Number.isFinite(selfReport.exitCode) ? `（${selfReport.exitCode}）` : ''}`
+              : '—'),
+          kv('停滞', selfReport.stalled === true ? `已超过 ${fmtShortSec(selfReport.stallSec || 300)}` : '否'),
+          kv('报备时间', selfReport.at ? fmtDateTime(selfReport.at) : '—'),
+        ),
+        selfReport.detail ? el('p', { className: 'detail-note', text: selfReport.detail }) : null,
+      ));
+    }
     body.appendChild(taskGoalSectionNode(task));
 
     const subtasksSectionNode = childTasksSection(task);
@@ -11421,6 +11696,8 @@
 
   function editTaskInstruction(id) {    const task = state.tasks.find((item) => item.id === id);
     if (!task) return;
+    // 发指令表单在「指令」分页里：先把用户带到那一页，再展开并回填。
+    if (state.taskView !== 'command') setTab('tasks', { scroll: false, taskView: 'command' });
     setTaskFormCollapsed(false);
     cancelFollowUp();
     const requirements = task.requirements || {};
@@ -11473,6 +11750,8 @@
 
   function startFollowUp(id) {    const task = state.tasks.find((item) => item.id === id);
     if (!task) return;
+    // 继续任务的输入框在「指令」分页里：先切页，避免用户以为没反应。
+    if (state.taskView !== 'command') setTab('tasks', { scroll: false, taskView: 'command' });
     setTaskFormCollapsed(false);
     state.followUpTaskId = id;
     const step = Number.isFinite(task.threadStep) ? task.threadStep + 1 : 2;
@@ -11540,31 +11819,36 @@
    */
   function currentTabFromHash() {
     const raw = String(window.location.hash || '').replace(/^#/, '').trim().toLowerCase();
-    if (!raw) return { cat: DEFAULT_CAT, brainView: 'card', devView: 'chat' };
+    if (!raw) return { cat: DEFAULT_CAT, brainView: 'card', devView: 'chat', taskView: 'list' };
     // 深链接：#review 直接打开「每日复盘」分页阅读页
-    if (raw === 'review') return { cat: 'goals', brainView: 'card', devView: 'chat', review: true };
+    if (raw === 'review') return { cat: 'goals', brainView: 'card', devView: 'chat', taskView: 'list', review: true };
     const idx = raw.indexOf(':');
     const head = idx >= 0 ? raw.slice(0, idx) : raw;
     const sub = idx >= 0 ? raw.slice(idx + 1) : '';
     const cat = normalizeTab(head);
     if (cat === 'brain') {
-      if (sub === 'journal' || sub === 'brainstorm' || sub === 'card') return { cat, brainView: sub, devView: 'chat' };
-      if (head === 'journal') return { cat, brainView: 'journal', devView: 'chat' };
-      if (head === 'brainstorm') return { cat, brainView: 'brainstorm', devView: 'chat' };
-      return { cat, brainView: 'card', devView: 'chat' };
+      if (sub === 'journal' || sub === 'brainstorm' || sub === 'card') return { cat, brainView: sub, devView: 'chat', taskView: 'list' };
+      if (head === 'journal') return { cat, brainView: 'journal', devView: 'chat', taskView: 'list' };
+      if (head === 'brainstorm') return { cat, brainView: 'brainstorm', devView: 'chat', taskView: 'list' };
+      return { cat, brainView: 'card', devView: 'chat', taskView: 'list' };
     }
     if (cat === 'developer') {
-      return { cat, brainView: 'card', devView: sub === 'pipeline' ? 'pipeline' : 'chat' };
+      return { cat, brainView: 'card', devView: sub === 'pipeline' ? 'pipeline' : 'chat', taskView: 'list' };
     }
-    if (cat) return { cat, brainView: 'card', devView: 'chat' };
-    return { cat: DEFAULT_CAT, brainView: 'card', devView: 'chat' };
+    if (cat === 'tasks') {
+      const taskView = sub === 'decisions' ? 'decisions' : sub === 'command' ? 'command' : 'list';
+      return { cat, brainView: 'card', devView: 'chat', taskView };
+    }
+    if (cat) return { cat, brainView: 'card', devView: 'chat', taskView: 'list' };
+    return { cat: DEFAULT_CAT, brainView: 'card', devView: 'chat', taskView: 'list' };
   }
 
   /** 把当前分类写回地址栏 hash（不产生历史记录）。 */
-  function syncTabHash(cat = state.tab, brainView = state.brainView, devView = state.devView) {
+  function syncTabHash(cat = state.tab, brainView = state.brainView, devView = state.devView, taskView = state.taskView) {
     let next = cat;
     if (cat === 'brain' && brainView && brainView !== 'card') next = `${cat}:${brainView}`;
     if (cat === 'developer' && devView === 'pipeline') next = `${cat}:pipeline`;
+    if (cat === 'tasks' && taskView && taskView !== 'list') next = `${cat}:${taskView}`;
     try {
       history.replaceState(null, '', '#' + next);
     } catch {
@@ -11997,6 +12281,7 @@
     accountName: '',
     account: null,
     loading: false,
+    forcing: false,
     error: '',
     data: null,
     refreshAt: '',
@@ -12020,7 +12305,11 @@
       return;
     }
     box.innerHTML = accounts
-      .map((account) => `
+      .map((account) => {
+        const cached = account.repos && account.repos.count
+          ? `已缓存 ${account.repos.count} 个仓库 · 查看 →`
+          : '查看项目一览 →';
+        return `
         <button type="button" class="git-account-card" data-account="${escapeHtml(account.id)}" title="查看 ${escapeHtml(account.name || account.id)} 的项目一览">
           <span class="git-account-card-top">
             <span class="git-account-card-name">${escapeHtml(account.name || account.id)}</span>
@@ -12028,8 +12317,9 @@
             ${account.default ? '<span class="repo-badge is-default">默认</span>' : ''}
           </span>
           <span class="git-account-card-meta">${escapeHtml(account.owner || '未填归属')} · ${escapeHtml(account.host || '')}</span>
-          <span class="git-account-card-hint">查看项目一览 →</span>
-        </button>`)
+          <span class="git-account-card-hint">${escapeHtml(cached)}</span>
+        </button>`;
+      })
       .join('');
     box.querySelectorAll('.git-account-card').forEach((card) => {
       card.addEventListener('click', () => void openAccountRepos(card.dataset.account));
@@ -12106,7 +12396,7 @@
     if (!list) return;
     const summary = $('#repo-summary');
     if (repoView.loading) {
-      list.innerHTML = '<div class="repo-empty">正在读取账号下的项目…</div>';
+      list.innerHTML = `<div class="repo-empty">${repoView.forcing ? '正在从 GitHub 抓取最新仓库…' : '正在读取账号下的项目…'}</div>`;
       if (summary) summary.textContent = '';
       return;
     }
@@ -12118,27 +12408,40 @@
     const all = reposOfData();
     const items = visibleRepos();
     const data = repoView.data || {};
+    const fetchedLabel = repoView.refreshAt ? fmtDateTime(repoView.refreshAt) : '';
     if (summary) {
       const parts = [
         `共 ${all.length} 个仓库`,
         `显示 ${items.length} 个`,
         `${data.provider || ''}${data.owner ? ` / ${data.owner}` : ''}`,
-        `同步于 ${fmtDateTime(repoView.refreshAt || data.fetchedAt || '')}`,
       ].filter(Boolean);
-      if (data.cached) parts.push('缓存');
+      if (fetchedLabel) parts.push(`上次抓取 ${fetchedLabel}`);
+      if (data.cached) parts.push('母机缓存');
       summary.textContent = parts.join(' · ');
     }
+    // 刷新失败但有旧数据：继续显示上次抓取结果，并在列表上方说明原因。
+    const warn = data.stale && data.error
+      ? `<div class="repo-warn"><span class="repo-warn-label">刷新失败，显示上次缓存：</span>${escapeHtml(fetchedLabel)}<div class="repo-warn-error">${escapeHtml(data.error)}</div></div>`
+      : '';
     if (!items.length) {
-      list.innerHTML = `<div class="repo-empty">${all.length ? '没有符合筛选条件的仓库。' : escapeHtml(data.note || '该账号下没有可见仓库。')}</div>`;
+      list.innerHTML = `${warn}<div class="repo-empty">${all.length ? '没有符合筛选条件的仓库。' : escapeHtml(data.note || '该账号下没有可见仓库。')}</div>`;
       return;
     }
-    list.innerHTML = items.map(repoCardHtml).join('');
+    list.innerHTML = warn + items.map(repoCardHtml).join('');
     list.querySelectorAll('[data-open]').forEach((button) => {
       button.addEventListener('click', () => openServiceUrl(button.dataset.open));
     });
     list.querySelectorAll('[data-copy]').forEach((button) => {
       button.addEventListener('click', () => copyText(button.dataset.copy, '仓库地址已复制'));
     });
+  }
+
+  /** 刷新按钮随加载状态切换文案/禁用，避免重复点击。 */
+  function syncRepoRefreshButton() {
+    const button = $('#repo-refresh');
+    if (!button) return;
+    button.disabled = repoView.loading;
+    button.textContent = repoView.loading ? '抓取中…' : '刷新 GitHub 资料';
   }
 
   function renderRepoShell() {
@@ -12159,10 +12462,11 @@
           <option value="name">名称 A→Z</option>
           <option value="stars">星标最多</option>
         </select>
-        <button type="button" class="btn btn-ghost btn-sm" id="repo-refresh">刷新</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="repo-refresh" title="重新抓取最新仓库列表并更新母机缓存">刷新 GitHub 资料</button>
       </div>
       <div id="repo-summary" class="repo-summary"></div>
       <div id="repo-list" class="repo-list"></div>`;
+    syncRepoRefreshButton();
     const languageSelect = root.querySelector('#repo-language');
     const visibilitySelect = root.querySelector('#repo-visibility');
     const sortSelect = root.querySelector('#repo-sort');
@@ -12201,28 +12505,31 @@
   function renderReposBody() {
     const root = $('#repo-drawer');
     if (!root) return;
+    if (!root.querySelector('.repo-toolbar')) renderRepoShell();
+    syncRepoRefreshButton();
     if (!repoView.data && !repoView.loading && !repoView.error) {
-      root.innerHTML = '<div class="repo-empty">还没有读取项目，点「刷新」重新拉取。</div>';
+      root.innerHTML = '<div class="repo-empty">打开项目一览会先读母机缓存，点「刷新 GitHub 资料」重新抓取。</div>';
       return;
     }
-    if (!root.querySelector('.repo-toolbar')) renderRepoShell();
     renderRepoList();
   }
 
   async function fetchAccountRepos({ force = false } = {}) {
     if (!repoView.accountId) return;
     repoView.loading = true;
+    repoView.forcing = force;
     repoView.error = '';
-    renderRepoList();
+    renderReposBody();
     try {
       const suffix = force ? '?refresh=1' : '';
-      const res = await api(`/api/git/accounts/${encodeURIComponent(repoView.accountId)}/repos${suffix}`, { timeout: 30000 });
+      const res = await api(`/api/git/accounts/${encodeURIComponent(repoView.accountId)}/repos${suffix}`, { timeout: 60000 });
       repoView.data = res || null;
-      repoView.refreshAt = (res && res.fetchedAt) || new Date().toISOString();
+      repoView.refreshAt = (res && res.at) || new Date().toISOString();
     } catch (err) {
       repoView.error = err && err.message ? err.message : String(err);
     } finally {
       repoView.loading = false;
+      repoView.forcing = false;
       renderReposBody();
     }
   }
@@ -12421,7 +12728,7 @@
   }
 
   /** 按分类刷新桌面/手机导航与各分类视图的显隐；大脑/开发分类额外切换二级视图。 */
-  function applyCategoryView(cat, brainView, devView = 'chat') {
+  function applyCategoryView(cat, brainView, devView = 'chat', taskView = 'list') {
     $$('.cat-tab').forEach((btn) => {
       const on = btn.dataset.tab === cat;
       btn.classList.toggle('is-active', on);
@@ -12464,6 +12771,14 @@
     $$('[data-dev-panel]').forEach((panel) => {
       panel.hidden = cat !== 'developer' || panel.dataset.devPanel !== devView;
     });
+    $$('.task-subtab').forEach((btn) => {
+      const on = cat === 'tasks' && btn.dataset.taskView === taskView;
+      btn.classList.toggle('is-active', on);
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    $$('[data-task-panel]').forEach((panel) => {
+      panel.hidden = cat !== 'tasks' || panel.dataset.taskPanel !== taskView;
+    });
     const page = $('#page');
     if (page) page.dataset.cat = cat;
     if (cat === 'settings') {
@@ -12487,7 +12802,7 @@
     setText('#quick-reminders-meta', state.remindersLoaded ? (activeReminders > 0 ? `${activeReminders} 个启用` : '暂无提醒') : '—');
   }
 
-  function setTab(tab, { scroll = true, brainView = null, devView = null } = {}) {
+  function setTab(tab, { scroll = true, brainView = null, devView = null, taskView = null } = {}) {
     let next = normalizeTab(tab);
     if (!next) next = DEFAULT_CAT;
     // 桌面端没有「设置」分类页：改为打开右上角设置抽屉（手机端仍保留分类页）。
@@ -12498,7 +12813,8 @@
     state.tab = next;
     if (next === 'brain') state.brainView = brainViewOrDefault(brainView || state.brainView);
     if (next === 'developer') state.devView = devViewOrDefault(devView || state.devView);
-    applyCategoryView(next, state.brainView, state.devView);
+    if (next === 'tasks') state.taskView = taskViewOrDefault(taskView || state.taskView);
+    applyCategoryView(next, state.brainView, state.devView, state.taskView);
     closeMobileMore();
     if (next === 'settings' && isMobile()) {
       const body = $('#settings-inline-body');
@@ -12515,6 +12831,13 @@
     }
     if (next === 'reminders') ensureRemindersLoaded();
     if (next === 'goals') ensureGoalsLoaded();
+    if (next === 'tasks') {
+      // 「指令」是独立分页：进入时自动展开表单；任务列表页保持默认收起，把空间留给列表。
+      if (state.taskView === 'command' && state.taskFormCollapsed) setTaskFormCollapsed(false);
+      // 待裁决页只渲染本地快照里的条目；进入页面时顺手刷新一次，避免看到过期列表。
+      renderDecisionsPage();
+      if (state.taskView === 'decisions') void refreshAttentionInbox();
+    }
     if (next === 'brain') {
       if (state.brainView === 'card' || !state.brain) void refreshBrain();
       if (state.brainView === 'journal') void ensureJournalLoaded();
@@ -13157,6 +13480,32 @@
       });
     }
 
+    /* 任务二级视图（任务列表 / 待裁决） */
+    $$('.task-subtab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        setTab('tasks', { scroll: false, taskView: btn.dataset.taskView });
+        syncTabHash();
+      });
+    });
+    /* 待裁决页：类型筛选 + 手动刷新 */
+    $$('#decisions-filter .filter-chip').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        state.decisionFilter = decisionFilterOrDefault(chip.dataset.decisionFilter);
+        state.sigs.decisions = '';
+        renderDecisionsPage();
+      });
+    });
+    const decisionsRefresh = $('#decisions-refresh');
+    if (decisionsRefresh) {
+      decisionsRefresh.addEventListener('click', () => {
+        if (decisionsRefresh.disabled) return;
+        decisionsRefresh.disabled = true;
+        refreshAttentionInbox().finally(() => {
+          decisionsRefresh.disabled = false;
+        });
+      });
+    }
+
     /* 概览：快速入口 */
     $$('.quick-nav-card').forEach((card) => {
       card.addEventListener('click', () => {
@@ -13179,12 +13528,12 @@
     }
     window.addEventListener('hashchange', () => {
       const parsed = currentTabFromHash();
-      setTab(parsed.cat, { scroll: false, brainView: parsed.brainView, devView: parsed.devView });
+      setTab(parsed.cat, { scroll: false, brainView: parsed.brainView, devView: parsed.devView, taskView: parsed.taskView });
       if (parsed.review) openReviewPage();
     });
     MOBILE_MQ.addEventListener('change', () => {
       setMobileNav(false);
-      setTab(state.tab, { scroll: false, brainView: state.brainView, devView: state.devView });
+      setTab(state.tab, { scroll: false, brainView: state.brainView, devView: state.devView, taskView: state.taskView });
     });
 
     /* 键盘 */
@@ -13294,7 +13643,8 @@
       }
     }
     bindStaticEvents();
-    setTaskFormCollapsed(true);
+    // 任务列表页默认收起发指令表单；若是深链直达「指令」分页（#tasks:command），保持展开。
+    setTaskFormCollapsed(state.taskView !== 'command');
     scheduleRelativeRefresh();
 
     let session = { base: '', token: '' };

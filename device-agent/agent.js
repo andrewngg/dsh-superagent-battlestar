@@ -31,15 +31,17 @@ const { normalizeBaseUrl } = require('./lib/http');
 const { discoverHub, hubPortFromUrl } = require('./lib/hub-discovery');
 const { resolveStateDir, resolveStateFile, loadState, saveState } = require('./lib/state');
 const { createMetricsSampler } = require('./lib/metrics');
+const { createTaskReporter, PHASES } = require('./lib/task-reporter');
 const { discoverWebServices } = require('./lib/web-services');
 const { normalizeManifest } = require('../shared/protocol.js');
 
 const DEFAULTS = Object.freeze({
   hub: 'http://127.0.0.1:7317',
-  intervalMs: 10000,
+  // 心跳默认 30s：设备多、任务重时降低轮询压力；Hub 设置页可调（5–300s），随心跳响应下发。
+  intervalMs: 30000,
   pollWaitMs: 25000,
-  minHeartbeatMs: 1000,
-  maxHeartbeatMs: 60000,
+  minHeartbeatMs: 5000,
+  maxHeartbeatMs: 300000,
   stopTimeoutMs: 6000,
   idleBackoffMs: 200,
   maxSeenCommandIds: 500,
@@ -147,12 +149,10 @@ class Agent {
     if (this.env.BUTLER_DISCOVER_HUB === '0') this.autoDiscover = false;
     this.needsDiscovery = false;
     this.lastDiscoveryAt = 0;
-    this.intervalMs = clampInt(
-      options.intervalMs !== undefined ? options.intervalMs : this.config.intervalMs,
-      DEFAULTS.minHeartbeatMs,
-      DEFAULTS.maxHeartbeatMs,
-      DEFAULTS.intervalMs,
-    );
+    // 心跳间隔：显式 options（测试/嵌入调用）允许低于下限；配置文件/CLI 与 Hub 下发值统一夹在 5–300 秒。
+    this.intervalMs = options.intervalMs !== undefined
+      ? clampInt(options.intervalMs, 50, DEFAULTS.maxHeartbeatMs, DEFAULTS.intervalMs)
+      : clampInt(this.config.intervalMs, DEFAULTS.minHeartbeatMs, DEFAULTS.maxHeartbeatMs, DEFAULTS.intervalMs);
     this.pollWaitMs = clampInt(
       options.pollWaitMs !== undefined ? options.pollWaitMs : this.config.pollWaitMs,
       0,
@@ -168,12 +168,26 @@ class Agent {
       60000,
       15000,
     );
+    // GitHub 推送凭据：连上主电脑（Hub/Mainframe）后自动领取，只注入本进程派生的 git 子进程环境。
+    // 拿到一次就不再重复请求；主电脑没配置时记一次提示，不阻塞任务执行。
+    this.githubCredentialApplied = false;
+    this.githubCredentialMissingLogged = false;
     this.maxQueueSize = clampInt(
       options.maxQueueSize !== undefined ? options.maxQueueSize : this.config.maxQueueSize,
       1,
       100,
       DEFAULTS.maxQueueSize,
     );
+    // 任务自主报备：每个任务随心跳上报阶段/最近活动/CLI 存活/停滞秒数，
+    // 让母机在「没有进度文案」时也能看到任务还在不在跑。可用 BUTLER_TASK_REPORT_STALL_MS 调整软停滞阈值。
+    this.taskReporter = createTaskReporter({
+      stallMs: clampInt(
+        this.env.BUTLER_TASK_REPORT_STALL_MS,
+        300000,
+        30000,
+        1800000,
+      ),
+    });
 
     const explicitName = options.name || this.config.name;
     this.stateName = explicitName || os.hostname();
@@ -519,7 +533,11 @@ class Agent {
     this.client = regClient;
     this.device = this._deviceFromManifest(null, body.deviceId);
     if (Number.isFinite(body.heartbeatIntervalMs)) {
-      this.intervalMs = clampInt(body.heartbeatIntervalMs, DEFAULTS.minHeartbeatMs, DEFAULTS.maxHeartbeatMs, this.intervalMs);
+      const next = clampInt(body.heartbeatIntervalMs, 100, DEFAULTS.maxHeartbeatMs, this.intervalMs);
+      if (next !== this.intervalMs) {
+        this.log.info(`心跳间隔按 Hub 设置调整为 ${next}ms（原 ${this.intervalMs}ms）`);
+        this.intervalMs = next;
+      }
     }
     this.state = {
       version: 1,
@@ -586,6 +604,47 @@ class Agent {
   _onConnected() {
     if (this.failures > 0) this.log.info('与 Hub 的连接已恢复');
     this.failures = 0;
+    // 连上后异步领取 GitHub 推送凭据（失败不影响心跳/任务）。
+    this._syncGithubCredential().catch(() => {});
+  }
+
+  /**
+   * 向主电脑领取 GitHub 推送凭据并注入进程环境。
+   * 凭据以 git 的 GIT_CONFIG_COUNT/GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n 机制写入，
+   * 这样该进程派生的所有 git 子进程（含 CLI 执行器里的 git push）都能直接认证；
+   * 凭据只存在于内存环境变量，不落盘、不写日志。
+   */
+  async _syncGithubCredential() {
+    if (this.githubCredentialApplied || !this.device || !this.client) return;
+    let res;
+    try {
+      res = await this.client.request(`/api/devices/${this.device.id}/github-credential`, {
+        method: 'GET',
+        auth: 'device',
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        if (!this.githubCredentialMissingLogged) {
+          this.githubCredentialMissingLogged = true;
+          this.log.info('主电脑未配置 GitHub token（.env 的 BUTLER_GITHUB_TOKEN），本机暂不能直推仓库');
+        }
+        return;
+      }
+      // 网络/临时错误：忽略，下次连接成功后再试。
+      return;
+    }
+    const body = (res.json && typeof res.json === 'object' && res.json) || {};
+    if (!nonEmptyString(body.token)) return;
+    const header = `AUTHORIZATION: basic ${Buffer.from(
+      `${nonEmptyString(body.login) ? body.login : 'x-access-token'}:${body.token}`,
+    ).toString('base64')}`;
+    const count = Number.parseInt(process.env.GIT_CONFIG_COUNT || '0', 10) || 0;
+    process.env[`GIT_CONFIG_KEY_${count}`] = 'http.extraheader';
+    process.env[`GIT_CONFIG_VALUE_${count}`] = header;
+    process.env.GIT_CONFIG_COUNT = String(count + 1);
+    process.env.GIT_TERMINAL_PROMPT = '0';
+    this.githubCredentialApplied = true;
+    this.log.info('已从主电脑领取 GitHub 推送凭据（仅注入本机 git 子进程，可直推仓库）');
   }
 
   _onLoopSuccess() {
@@ -644,6 +703,9 @@ class Agent {
       metrics: this._sampleMetrics(),
       taskIds: [...this.running.keys()],
     };
+    // 任务自主报备：即使执行器完全静默，也每个心跳把任务阶段/活动/CLI 存活报给 Hub。
+    const reports = this.taskReporter ? this.taskReporter.snapshot() : [];
+    if (reports.length) payload.taskReports = reports;
     // 只在至少完成过一次发现后上报，避免刚启动时用空清单把 Hub 已有的自动项清掉。
     if (Array.isArray(this.webServices)) payload.webServices = this.webServices;
     const res = await this.client.heartbeat(payload);
@@ -652,7 +714,11 @@ class Agent {
     // 加入码下发通道：母机轮换后这里自动同步，令牌失效时用新码重注册。
     await this._syncJoinCode(body.joinCode);
     if (Number.isFinite(body.heartbeatIntervalMs)) {
-      this.intervalMs = clampInt(body.heartbeatIntervalMs, DEFAULTS.minHeartbeatMs, DEFAULTS.maxHeartbeatMs, this.intervalMs);
+      const next = clampInt(body.heartbeatIntervalMs, 100, DEFAULTS.maxHeartbeatMs, this.intervalMs);
+      if (next !== this.intervalMs) {
+        this.log.info(`心跳间隔按 Hub 设置调整为 ${next}ms（原 ${this.intervalMs}ms）`);
+        this.intervalMs = next;
+      }
     }
     return body;
   }
@@ -1393,6 +1459,7 @@ class Agent {
         record.answerReject = null;
         record.pendingAnswer = null;
         if (record.timeoutTimer) record.timeoutTimer.refresh();
+        if (this.taskReporter) this.taskReporter.phase(taskId, PHASES.WORKING, '收到回答，继续执行');
         this.client.progress(taskId, { message: '收到回答，继续执行…', waiting: false }).catch(() => {});
         resolve(String(text || ''));
       };
@@ -1408,6 +1475,7 @@ class Agent {
         record.waiting = false;
         reject(err instanceof Error ? err : new Error(String(err)));
       };
+      if (this.taskReporter) this.taskReporter.phase(taskId, PHASES.WAITING_INPUT, '等待主人回答');
       const onAbort = () => {
         if (record.answerReject) record.answerReject(new Error('任务已中止'));
       };
@@ -1423,10 +1491,15 @@ class Agent {
     });
     this.running.set(taskId, record);
     this.stats.commands += 1;
+    if (this.taskReporter) {
+      this.taskReporter.begin({ id: taskId, attempt: record.attempt, instruction: task.instruction });
+    }
     this.log.info(`开始执行任务 ${taskId}：${shorten(task.instruction, 40)}`);
 
     const progress = makeProgressThrottle(async (message, percent, opts) => {
       if (record.finished) return;
+      // 真实进度才算「活动」；静默心跳（CLI 长时间无输出）不计入，避免自报永远显示"刚刚有活动"。
+      if (this.taskReporter) this.taskReporter.activity(taskId, message, opts);
       const body = { message: String(message).slice(0, 200) };
       if (Number.isFinite(percent)) body.percent = Math.max(0, Math.min(100, Math.round(percent)));
       // 静默心跳（CLI 长时间无输出）带 keepalive 标记：Hub 只静默刷新进度文案并续期计时器，
@@ -1472,10 +1545,19 @@ class Agent {
         signal: controller.signal,
         progress,
         requestAnswer,
+        onProcessSpawn: (pid) => {
+          if (this.taskReporter) this.taskReporter.childPid(taskId, pid);
+        },
+        onProcessExit: (code) => {
+          if (this.taskReporter) this.taskReporter.childExit(taskId, code);
+        },
         log: this.log,
       });
       if (record.finished) return;
       const ok = !(outcome && outcome.error);
+      if (this.taskReporter) {
+        this.taskReporter.end(taskId, ok ? PHASES.COMPLETED : PHASES.FAILED, ok ? '任务完成' : (outcome && outcome.error));
+      }
       await this._reportResult(record, {
         ok,
         output: outcome && outcome.output,
@@ -1492,16 +1574,19 @@ class Agent {
         if (record.timedOut) {
           this.stats.tasksFailed += 1;
           this.log.warn(`任务 ${taskId} 执行超时（${Math.round(durationMs / 1000)}s），已中止`);
+          if (this.taskReporter) this.taskReporter.end(taskId, PHASES.FAILED, '执行超时，已中止');
           await this._reportResult(record, { ok: false, error: 'timeout', durationMs });
         } else {
           this.stats.tasksCancelled += 1;
           this.log.warn(`任务 ${taskId} 已取消，用时 ${durationMs}ms`);
+          if (this.taskReporter) this.taskReporter.end(taskId, PHASES.CANCELLED, '任务已取消');
           await this._reportResult(record, { ok: false, error: 'cancelled', durationMs });
         }
       } else {
         this.stats.tasksFailed += 1;
         const message = String(err && err.message ? err.message : err).slice(0, 500);
         this.log.error(`任务 ${taskId} 执行失败：${message}`);
+        if (this.taskReporter) this.taskReporter.end(taskId, PHASES.FAILED, message);
         await this._reportResult(record, { ok: false, error: message, durationMs });
       }
     } finally {

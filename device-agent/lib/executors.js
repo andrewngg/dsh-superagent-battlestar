@@ -865,6 +865,23 @@ function createCliExecutor(options = {}) {
         await removeDirSafe(dir);
         return { output: { text: '' }, error: `启动${label}失败：${err.message}` };
       }
+      // 任务自主报备：把 CLI 子进程 pid / 退出码告诉代理，Hub 据此能看到「进程已死但任务还挂着」。
+      if (typeof ctx.onProcessSpawn === 'function' && child && Number.isFinite(child.pid)) {
+        try {
+          ctx.onProcessSpawn(child.pid);
+        } catch {
+          /* 报备钩子不应影响执行 */
+        }
+      }
+      if (typeof ctx.onProcessExit === 'function') {
+        child.once('exit', (code) => {
+          try {
+            ctx.onProcessExit(Number.isFinite(code) ? code : null);
+          } catch {
+            /* ignore */
+          }
+        });
+      }
 
       const tailer = streamProgress
         ? createProgressFileTailer(progressFile, (message, percent, opts) => progress(message, percent, opts))
@@ -883,13 +900,24 @@ function createCliExecutor(options = {}) {
         if (heartbeatTimer.unref) heartbeatTimer.unref();
       }
       // 无进度 watchdog：连续 stallTimeoutMs 没有任何真实进度才终止，避免误杀慢但健康的任务。
-      if (stallTimeoutMs > 0) {
-        const checkMs = Math.min(15000, Math.max(5000, Math.floor(stallTimeoutMs / 3)));
+      // 长步骤（如安装 SDK、构建 APK）的预算远大于 5 分钟时按预算的 25% 放大阈值（上限 30 分钟），
+      // 否则「安静下载 5 分钟」会被当成卡死杀掉（task_3rq5mtao 复盘，2026-12-12）。
+      // 只有长任务（预算 >10 分钟）才放大阈值：短任务保持配置的 stallTimeoutMs，
+      // 避免「安静下载 5 分钟」的长步骤被当成卡死杀掉，同时不改变短任务的既有行为。
+      const longTaskBudget = taskBudgetMs > 10 * 60 * 1000;
+      const effectiveStallMs =
+        stallTimeoutMs > 0
+          ? longTaskBudget
+            ? Math.max(stallTimeoutMs, Math.min(Math.round(taskBudgetMs / 4), 30 * 60 * 1000))
+            : stallTimeoutMs
+          : 0;
+      if (effectiveStallMs > 0) {
+        const checkMs = Math.min(15000, Math.max(5000, Math.floor(effectiveStallMs / 3)));
         stallTimer = setInterval(() => {
           if (stalled) return;
-          if (Date.now() - lastProgressAt < stallTimeoutMs) return;
+          if (Date.now() - lastProgressAt < effectiveStallMs) return;
           stalled = true;
-          const sec = Math.round(stallTimeoutMs / 1000);
+          const sec = Math.round(effectiveStallMs / 1000);
           void progress(`${label}无进度已 ${sec}s，准备终止…`, undefined, { silent: true });
           void killProcessTree(child);
         }, checkMs);
@@ -903,8 +931,8 @@ function createCliExecutor(options = {}) {
         } catch (err) {
           if (stalled) {
             return {
-              output: { text: '', data: { executor: 'cli', backend: mode, stalled: true, stallTimeoutMs, durationMs: Date.now() - startedAt } },
-              error: `${label}无进度已 ${Math.round(stallTimeoutMs / 1000)}s（stalled），已终止`,
+              output: { text: '', data: { executor: 'cli', backend: mode, stalled: true, stallTimeoutMs: effectiveStallMs, durationMs: Date.now() - startedAt } },
+              error: `${label}无进度已 ${Math.round(effectiveStallMs / 1000)}s（stalled），已终止`,
             };
           }
           const timedOut = err && (err.name === 'ExecutorTimeoutError' || err.code === 'timeout');
@@ -917,8 +945,8 @@ function createCliExecutor(options = {}) {
         }
         if (stalled) {
           return {
-            output: { text: '', data: { executor: 'cli', backend: mode, stalled: true, stallTimeoutMs, durationMs: Date.now() - startedAt } },
-            error: `${label}无进度已 ${Math.round(stallTimeoutMs / 1000)}s（stalled），已终止`,
+            output: { text: '', data: { executor: 'cli', backend: mode, stalled: true, stallTimeoutMs: effectiveStallMs, durationMs: Date.now() - startedAt } },
+            error: `${label}无进度已 ${Math.round(effectiveStallMs / 1000)}s（stalled），已终止`,
           };
         }
         closeFds();

@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const protocol = require('../../shared/protocol.js');
 const { createHttpServer } = require('./http');
 const { StateStore } = require('./store');
-const { badRequest, notFound, conflict } = require('./errors');
+const { badRequest, notFound, conflict, upstream } = require('./errors');
 const { createPlan } = require('./planner');
 const { writeTaskRecord, writeTaskIndex } = require('./task-record');
 const preflight = require('./preflight');
@@ -31,6 +31,9 @@ const {
 const {
   DEFAULT_SETTINGS,
   SUPPORTED_LANGUAGES,
+  HEARTBEAT_INTERVAL_MIN_MS,
+  HEARTBEAT_INTERVAL_MAX_MS,
+  assertHeartbeatIntervalMs,
   assertLanguage,
   assertMainDeviceId,
   assertTaskSoundEnabled,
@@ -57,6 +60,7 @@ const {
 const goalTarget = require('./goal-target');
 const routingRules = require('./routing-rules');
 const gitAccountsRegistry = require('./git-accounts');
+const { createRepoStore, configKeyFor } = require('./git-repos-store');
 const systemMap = require('./system-map');
 const {
   BRAIN_ACTIONS,
@@ -301,6 +305,44 @@ function deviceDisplayName(device) {
   if (!device) return '';
   return device.nickname || device.name || device.id || '';
 }
+
+// 任务自主报备（device-agent/lib/task-reporter.js → 心跳 taskReports → task.selfReport）。
+const SELF_REPORT_PHASES = new Set(['accepted', 'working', 'waiting_input', 'completed', 'failed', 'cancelled']);
+const SELF_REPORT_LABELS = Object.freeze({
+  accepted: '设备已接收',
+  working: '设备执行中',
+  waiting_input: '设备等待主人回答',
+  completed: '设备侧已完成',
+  failed: '设备侧已失败',
+  cancelled: '设备侧已取消',
+});
+const SELF_REPORT_TTL_MS = 15 * 60 * 1000;
+
+/** 容错解析设备自报条目：字段非法就丢弃该条，不抛错（心跳不能因报备数据坏掉而失败）。 */
+function normalizeSelfReport(raw) {
+  if (!util.isPlainObject(raw)) return null;
+  const phase = SELF_REPORT_PHASES.has(raw.phase) ? raw.phase : null;
+  if (!phase) return null;
+  return {
+    at: util.str(raw.at, 40) || null,
+    phase,
+    phaseLabel: SELF_REPORT_LABELS[phase],
+    detail: util.str(raw.detail, 200),
+    attempt: Number.isFinite(Number(raw.attempt)) ? Math.trunc(Number(raw.attempt)) : null,
+    startedAt: util.str(raw.startedAt, 40) || null,
+    elapsedSec: Number.isFinite(Number(raw.elapsedSec)) ? Math.max(0, Math.trunc(Number(raw.elapsedSec))) : null,
+    progressAgeSec: Number.isFinite(Number(raw.progressAgeSec))
+      ? Math.max(0, Math.trunc(Number(raw.progressAgeSec)))
+      : null,
+    stalled: raw.stalled === true,
+    stallSec: Number.isFinite(Number(raw.stallSec)) ? Math.max(0, Math.trunc(Number(raw.stallSec))) : null,
+    cliPid: Number.isFinite(Number(raw.cliPid)) ? Math.trunc(Number(raw.cliPid)) : null,
+    cliAlive: raw.cliAlive === true ? true : raw.cliAlive === false ? false : null,
+    exitCode: Number.isFinite(Number(raw.exitCode)) ? Math.trunc(Number(raw.exitCode)) : null,
+    deviceId: util.str(raw.deviceId, 80) || null,
+  };
+}
+
 const TASK_MESSAGES = {
   completed: '任务完成',
   failed: '任务失败',
@@ -469,21 +511,39 @@ class Hub {
       : path.join(this.dataDir, 'git-accounts.json');
     this._gitAccountsCache = null;
     this._gitServices = new Map();
-    this._gitRepoCache = new Map();
+    // 账号「项目一览」持久化缓存：抓取一次存进母机 data 目录，之后打开只读缓存，
+    // 只有显式刷新（用户在界面上点「刷新 GitHub 资料」）才重新抓取。
+    this.gitReposFile = typeof options.gitReposFile === 'string' && options.gitReposFile
+      ? path.resolve(options.gitReposFile)
+      : path.join(this.dataDir, 'git-repos.json');
+    this._gitRepoStore = createRepoStore({
+      file: this.gitReposFile,
+      log: (level, msg) => this.log(level, msg),
+    });
 
     this.ttlMs = util.clampInt(options.ttlMs, LIMITS.HEARTBEAT_TTL_MS, 50, 24 * 3600 * 1000);
-    this.heartbeatIntervalMs = util.clampInt(
-      options.heartbeatIntervalMs,
-      LIMITS.HEARTBEAT_INTERVAL_MS,
-      100,
-      3600 * 1000,
-    );
+    // ttlMs 显式覆盖（测试/特殊部署）时按它判定离线；否则离线阈值随心跳间隔放宽到「间隔 × 3」。
+    this.ttlOverrideMs = Number.isFinite(Number(options.ttlMs)) ? this.ttlMs : null;
+    // 心跳间隔默认取系统设置（settings.heartbeatIntervalMs，默认 30s）；启动参数/环境变量可强制覆盖。
+    this.heartbeatIntervalOverrideMs = Number.isFinite(Number(options.heartbeatIntervalMs))
+      ? util.clampInt(options.heartbeatIntervalMs, DEFAULT_SETTINGS.heartbeatIntervalMs, HEARTBEAT_INTERVAL_MIN_MS, HEARTBEAT_INTERVAL_MAX_MS)
+      : null;
+    this.heartbeatIntervalMs = this.heartbeatIntervalOverrideMs || DEFAULT_SETTINGS.heartbeatIntervalMs;
+    // GitHub 推送凭据：设备代理启动后向 Hub 领取（仅用于该机 git 子进程环境，不写仓库、不进日志）。
+    // 让工作机（Peasant/G.Designer 等）不用手工配置凭据也能直接 git push；凭据缺失时设备侧只提示不可直推。
+    this.githubLogin = String(options.githubLogin || process.env.BUTLER_GITHUB_LOGIN || 'x-access-token').trim() || 'x-access-token';
+    this.githubToken = String(options.githubToken || process.env.BUTLER_GITHUB_TOKEN || '').trim();
     this.ackTimeoutMs = util.clampInt(options.ackTimeoutMs, LIMITS.ASSIGN_ACK_TIMEOUT_MS, 20, 3600 * 1000);
     // 任务运行超时后，在 maxAttempts 内自动重新排队（无需人工点「重试」）。
     this.autoRetryOnTimeout = options.autoRetryOnTimeout !== false;
     // 设备在线但忙碌（正在跑别的任务）时，ack 可能长时间不到。此时不按 ack timeout 重派，
     // 而是重投同一个 command 并按指数退避等待，最多累计等待该上限（避免排队中的任务被无限重派）。
     this.ackWaitMaxMs = Math.max(this.ackTimeoutMs * 4, 10 * 60 * 1000);
+    // 僵尸任务对账（2026-12-12 task_3rq5mtao 复盘）：设备心跳自报 idle、taskIds 不包含该任务，
+    // 但 Hub 仍记着「已 ack 的 running 任务」且超过此宽限期没有任何进度 → 判定执行丢失并自动重试。
+    // 不做对账时只能等 maxRunSec 超时（最长 40 分钟），期间单并发设备的槽位被占满，
+    // 新任务会被路由报 at capacity 挤到别的机器。
+    this.taskLostGraceMs = util.clampInt(options.taskLostGraceMs, 90 * 1000, 30 * 1000, 30 * 60 * 1000);
     // 排队寿命：queued 超过该时长仍等不到设备就主动失败（0=永不失效），
     // 避免历史任务排一整天后和设备重启时的「假满载」互相放大。
     this.queuedTtlMs = util.clampInt(options.queuedTtlMs, 6 * 3600 * 1000, 0, 30 * 24 * 3600 * 1000);
@@ -517,6 +577,8 @@ class Hub {
     this.taskEventLimit = util.clampInt(options.taskEventLimit, 100, 10, 500);
     this.silent = options.silent === true;
     this.maxCommandsPerDevice = 200;
+    // 位置上报：每个设备保留最近 N 条位置记录（环形裁剪）。默认 200 条，够回看一天轨迹。
+    this.locationHistoryCap = util.clampInt(options.locationHistoryCap, 200, 1, 5000);
     // 任务执行记录（Markdown）：默认写到 <dataDir>/task-records，便于 backtrace；
     // 真实入口 hub/server.js 会覆盖为仓库根目录的 task-records/（已 gitignore）。
     this.recordDir = path.resolve(
@@ -621,6 +683,8 @@ class Hub {
     this.devices = new Map();
     this.tasks = new Map();
     this.events = [];
+    // 位置上报：deviceId -> { latest: {...}|null, history: [{...}, ...] }（随 state.json 持久化）。
+    this.locationReports = new Map();
     this.sseClients = new Set();
     this._timers = new Map(); // taskId -> { ack?: Timeout, timeout?: Timeout }
     this._sockets = new Set();
@@ -734,6 +798,8 @@ class Hub {
       }
     }
     this.events = util.arr(savedObj.events).slice(-this.eventLimit);
+    // 位置上报：容错恢复（损坏/缺失视为空），只保留仍存在的设备，并按上限裁剪。
+    this.locationReports = this._restoreLocationReports(savedObj.locations);
 
     // 管家心路：恢复日志；首次运行时用已有任务/大脑决策回填当天记录（只回填一次）。
     if (savedObj.journal) this.journal = restoreJournal(savedObj.journal);
@@ -760,6 +826,16 @@ class Hub {
         /* 设置写入失败不阻塞启动 */
       }
     }
+    // 设备心跳间隔跟随设置（启动参数/环境变量覆盖优先），并给离线判定留出 3 个心跳的余量。
+    if (!this.heartbeatIntervalOverrideMs) {
+      this.heartbeatIntervalMs = util.clampInt(
+        this.settings.heartbeatIntervalMs,
+        DEFAULT_SETTINGS.heartbeatIntervalMs,
+        HEARTBEAT_INTERVAL_MIN_MS,
+        HEARTBEAT_INTERVAL_MAX_MS,
+      );
+    }
+    this.deviceTtlMs = this.ttlOverrideMs ? this.ttlMs : Math.max(this.ttlMs, this.heartbeatIntervalMs * 3);
 
     // 重启语义：设备一律离线；assigned 重排（attempts 未超限），running 记 failed。
     // 例外：自重启（gracefulRestart）时运行中的任务自动重新排队，不占用重试次数，
@@ -1016,6 +1092,11 @@ class Hub {
       reviewNotes: this.reviewNotes.map((note) => reviewNoteToJson(note)),
       nightlyReview: { ...this.nightlyReview },
       events: this.events.slice(-this.eventLimit),
+      locations: [...this.locationReports.values()].map((entry) => ({
+        deviceId: entry.deviceId,
+        latest: entry.latest || null,
+        history: entry.history,
+      })),
     };
   }
 
@@ -1237,6 +1318,8 @@ class Hub {
           : null,
       _avoidDeviceIds: [],
       report: normalizeReport(raw.report),
+      // 设备自报：持久化后重启仍能看到「设备侧最后一次报备的阶段/活动」。
+      selfReport: normalizeSelfReport(raw.selfReport),
       mandate: normalizeMandate(raw.mandate),
       // 任务完成后的主人提问（P0-5）：旧数据没有该字段时为 null。
       pendingQuestion: normalizeQuestion(raw.pendingQuestion),
@@ -1266,8 +1349,211 @@ class Hub {
       disabled: device.disabled,
       load: { running: device.load.running, max: device.load.max },
       metrics: { ...device.metrics },
+      // 设备当前采用的心跳间隔（毫秒）；控制台据此解释离线判定与健康度。
+      heartbeatIntervalMs: device.heartbeatIntervalMs || this.heartbeatIntervalMs,
       capabilities: device.capabilities,
+      // 实时健康度：控制台设备卡片/抽屉与 scripts/watch-coding-machine.js 都读这份。
+      health: this._deviceHealth(device),
+      // 编码机（带「程序员/编码/开发」标签或项目自动标签）在 UI 上单独提示。
+      codingRole: this._deviceCodingRole(device),
     };
+  }
+
+  /** 设备是否承担编码/开发工作（用于「编码机」看板与告警筛选用）。 */
+  _deviceCodingRole(device) {
+    if (!device) return false;
+    const tags = [...(device.tags || []), ...this._autoTagsForDevice(device.id)];
+    return tags.some((tag) => /程序员|编码|开发|dev|code/i.test(String(tag || '')));
+  }
+
+  /**
+   * 计算设备的实时健康度（不落盘，只在视图里出现）。
+   * 判定依据全部是 Hub 侧已有的可观测事实：在线状态、设备自报 load、Hub 记录的任务状态、
+   * 最近一次进度时间。用于回答「编码机现在到底在干什么、进度是不是卡住了」。
+   * @param {object} device
+   * @returns {object}
+   */
+  _deviceHealth(device) {
+    const now = Date.now();
+    const max = Math.max(1, Number(device.load && device.load.max) || this._maxConcurrent(device));
+    const reported = Math.max(0, Number(device.reportedRunning || 0));
+    const active = [];
+    for (const task of this.tasks.values()) {
+      if (task.assignedDeviceId !== device.id) continue;
+      if (task.status !== TASK_STATUS.ASSIGNED && task.status !== TASK_STATUS.RUNNING) continue;
+      active.push(task);
+    }
+    active.sort((a, b) => {
+      const at = Date.parse(a.startedAt || a.updatedAt || '') || 0;
+      const bt = Date.parse(b.startedAt || b.updatedAt || '') || 0;
+      return at - bt;
+    });
+    const current = active.length ? active[active.length - 1] : null;
+    const base = {
+      codingRole: this._deviceCodingRole(device),
+      capacity: { reported, max, hubActive: active.length },
+      at: new Date(now).toISOString(),
+    };
+    if (!device.online || device.disabled) {
+      return {
+        ...base,
+        risk: 'offline',
+        label: device.disabled ? '已停用' : '离线',
+        reason: device.disabled ? '设备已被停用' : `设备离线（最近心跳 ${device.lastSeenAt || '未知'}）`,
+        currentTask: null,
+      };
+    }
+    if (!current) {
+      if (reported > 0) {
+        return {
+          ...base,
+          risk: 'warn',
+          label: '状态不一致',
+          reason: `设备自报 ${reported} 个任务在跑，但 Hub 没有对应任务记录`,
+          currentTask: null,
+        };
+      }
+      return { ...base, risk: 'idle', label: '空闲', reason: '设备在线，没有执行中的任务', currentTask: null };
+    }
+    const startedMs = Date.parse(current.startedAt || current.updatedAt || '') || now;
+    const progressAtIso = current.progress && current.progress.at ? current.progress.at : null;
+    const progressMs = Date.parse(progressAtIso || '') || startedMs;
+    const elapsedSec = Math.max(0, Math.round((now - startedMs) / 1000));
+    const idleSec = Math.max(0, Math.round((now - progressMs) / 1000));
+    const timeoutSec = Math.max(1, Number(current.timeoutSec) || LIMITS.DEFAULT_TASK_TIMEOUT_SEC);
+    const maxRunSec = Math.max(timeoutSec, Number(current.maxRunSec) || 0);
+    // 与 device-agent/lib/executors.js 的看门狗同一公式（基准 5 分钟）：
+    // 预算 >10 分钟时按预算的 25% 放大（上限 30 分钟），否则沿用 5 分钟。
+    const budgetMs = Math.max(timeoutSec, maxRunSec) * 1000;
+    const stallSec = budgetMs > 10 * 60 * 1000
+      ? Math.max(300, Math.min(Math.round(budgetMs / 4000), 1800))
+      : 300;
+    const stallInSec = Math.max(0, stallSec - idleSec);
+    // 设备自报（task.selfReport）：阶段/最近活动/CLI 进程存活，是判断「在跑 vs 卡住 vs 进程已死」的关键补充。
+    const reportAgeMs = current.selfReport && current.selfReport.at ? now - Date.parse(current.selfReport.at) : Infinity;
+    const selfReport = current.selfReport && reportAgeMs <= SELF_REPORT_TTL_MS && reportAgeMs >= -60000
+      ? current.selfReport
+      : null;
+    const currentTask = {
+      id: current.id,
+      instruction: util.str(current.instruction, 160),
+      status: current.status,
+      attempt: Number.isFinite(current.attempts) ? current.attempts : null,
+      startedAt: current.startedAt || null,
+      progressAt: progressAtIso,
+      progressText: current.progress && current.progress.text ? util.str(current.progress.text, 200) : (current.progress && current.progress.message ? util.str(current.progress.message, 200) : ''),
+      elapsedSec,
+      progressAgeSec: idleSec,
+      stallSec,
+      stallInSec,
+      timeoutSec,
+      maxRunSec,
+      durationClass: current.durationClass || 'quick',
+      selfReport: selfReport
+        ? {
+            phase: selfReport.phase,
+            phaseLabel: SELF_REPORT_LABELS[selfReport.phase] || selfReport.phase,
+            detail: selfReport.detail,
+            at: selfReport.at,
+            progressAgeSec: selfReport.progressAgeSec,
+            stalled: selfReport.stalled,
+            cliAlive: selfReport.cliAlive,
+            exitCode: selfReport.exitCode,
+          }
+        : null,
+    };
+    // 派发后设备迟迟不执行：ack 已经写入但设备自报空闲 → 典型的「僵尸占用」。
+    if (reported === 0 && current.status === TASK_STATUS.RUNNING && elapsedSec > 90) {
+      return {
+        ...base,
+        risk: 'ghost',
+        label: '幽灵占用',
+        reason: `任务已派发 ${elapsedSec}s，但设备自报空闲、没有执行（可能是僵尸占用）`,
+        currentTask,
+      };
+    }
+    // 设备自报「已完成/已失败/已取消」但 Hub 仍记 running：结果可能没送达，或任务在设备侧已结束。
+    if (selfReport && ['completed', 'failed', 'cancelled'].includes(selfReport.phase) && current.status === TASK_STATUS.RUNNING && elapsedSec > 120) {
+      return {
+        ...base,
+        risk: 'lost',
+        label: '执行已结束',
+        reason: `设备侧已${SELF_REPORT_LABELS[selfReport.phase]}（${selfReport.detail || '无说明'}），但 Hub 仍记为执行中（结果可能未送达）`,
+        currentTask,
+      };
+    }
+    // 设备自报 CLI 进程已退出，但任务还挂在 running：任务很可能已经丢了。
+    if (selfReport && selfReport.cliAlive === false && current.status === TASK_STATUS.RUNNING && elapsedSec > 120) {
+      return {
+        ...base,
+        risk: 'lost',
+        label: '执行进程已退出',
+        reason: `设备自报 CLI 进程已退出${Number.isFinite(selfReport.exitCode) ? `（退出码 ${selfReport.exitCode}）` : ''}，但任务仍在等待结果`,
+        currentTask,
+      };
+    }
+    if (idleSec >= stallSec) {
+      return {
+        ...base,
+        risk: 'critical',
+        label: '卡死风险',
+        reason: `进度已 ${idleSec}s 未更新，超过看门狗阈值 ${stallSec}s`,
+        currentTask,
+      };
+    }
+    if (idleSec >= Math.round(stallSec * 0.6)) {
+      return {
+        ...base,
+        risk: 'warn',
+        label: '进度停滞',
+        reason: `进度已 ${idleSec}s 未更新（阈值 ${stallSec}s）`,
+        currentTask,
+      };
+    }
+    return {
+      ...base,
+      risk: 'ok',
+      label: '正常',
+      reason: `正在执行，最近进度 ${idleSec}s 前`,
+      currentTask,
+    };
+  }
+
+  /**
+   * 编码机/设备健康告警：进入 ghost/critical 时写一条系统提醒（去重、1 小时过期），
+   * 恢复后自动删除。只在主机上有编码标签或正在跑任务时提示，避免打扰。
+   */
+  _syncDeviceHealthNotice(device, health) {
+    if (!device || !health) return;
+    const key = `device-health:${device.id}`;
+    const existing = this.notices.find((item) => item && item.key === key) || null;
+    const bad = health.risk === 'ghost' || health.risk === 'critical' || health.risk === 'lost';
+    if (!bad) {
+      if (existing) this.removeNotice(existing.id);
+      return;
+    }
+    if (!health.codingRole && !health.currentTask) return;
+    const detailParts = [health.reason];
+    if (health.currentTask) {
+      detailParts.push(`任务：${util.str(health.currentTask.instruction, 120)}`);
+      if (health.currentTask.progressText) detailParts.push(`最近进度：${util.str(health.currentTask.progressText, 120)}`);
+      detailParts.push(`已运行 ${health.currentTask.elapsedSec}s，看门狗阈值 ${health.currentTask.stallSec}s`);
+    }
+    if (existing) {
+      // 已有提醒就只更新细节，避免每次心跳都刷屏。
+      existing.detail = util.str(detailParts.join('；'), 2000);
+      existing.expiresAt = new Date(Date.now() + 3600 * 1000).toISOString();
+      return;
+    }
+    this.pushNotice({
+      source: 'hub-health',
+      key,
+      title: `编码机异常：${device.nickname || device.name || device.id}`,
+      detail: detailParts.join('；'),
+      tab: 'devices',
+      ttlSec: 3600,
+    });
+    this.log('warn', `编码机健康告警：${device.id} ${health.label}（${health.reason}）`);
   }
 
   taskToJson(task) {
@@ -1327,6 +1613,8 @@ class Hub {
       consult: task.consult ? { ...task.consult } : null,
       // 执行报告七态（progress/waiting/ready/blocked/failed/dropped）：工作结果如何的声明。
       report: task.report ? { ...task.report, label: reportLabel(task.report.status) } : null,
+      // 设备自报（device-agent/lib/task-reporter.js）：阶段/最近活动/CLI 存活/停滞秒数。
+      selfReport: task.selfReport ? { ...task.selfReport, label: SELF_REPORT_LABELS[task.selfReport.phase] || task.selfReport.phase } : null,
       // 任务完成后的主人提问（P0-5）：是/否/其它 一键回答；已回答的保留回答记录。
       pendingQuestion: task.pendingQuestion
         ? { ...task.pendingQuestion, options: [...(task.pendingQuestion.options || [])] }
@@ -1360,9 +1648,20 @@ class Hub {
       else if (task.status === TASK_STATUS.COMPLETED) tasksCompleted += 1;
       else if (task.status === TASK_STATUS.FAILED || task.status === TASK_STATUS.TIMEOUT) tasksFailed += 1;
     }
+    let devicesAttention = 0;
+    let devicesEncoding = 0;
+    for (const device of this.devices.values()) {
+      const health = this._deviceHealth(device);
+      if (health.codingRole) devicesEncoding += 1;
+      if (health.risk === 'ghost' || health.risk === 'critical' || health.risk === 'warn') {
+        devicesAttention += 1;
+      }
+    }
     return {
       devicesTotal: this.devices.size,
       devicesOnline,
+      devicesAttention,
+      devicesEncoding,
       tasksQueued,
       tasksAssigned,
       tasksRunning,
@@ -1457,9 +1756,9 @@ class Hub {
   }
 
   /**
-   * 更新系统设置（language / mainDeviceId / taskSoundEnabled）。
-   * @param {{language?: string, mainDeviceId?: string, taskSoundEnabled?: boolean}} patch
-   * @returns {{language:string, mainDeviceId:string, taskSoundEnabled:boolean}}
+   * 更新系统设置（language / mainDeviceId / taskSoundEnabled / heartbeatIntervalMs）。
+   * @param {{language?: string, mainDeviceId?: string, taskSoundEnabled?: boolean, heartbeatIntervalMs?: number}} patch
+   * @returns {{language:string, mainDeviceId:string, taskSoundEnabled:boolean, heartbeatIntervalMs:number}}
    */
   updateSettings(patch = {}) {
     const input = util.isPlainObject(patch) ? patch : {};
@@ -1489,16 +1788,33 @@ class Hub {
         throw badRequest(err.message);
       }
     }
+    if (input.heartbeatIntervalMs !== undefined) {
+      try {
+        next.heartbeatIntervalMs = assertHeartbeatIntervalMs(input.heartbeatIntervalMs);
+      } catch (err) {
+        throw badRequest(err.message);
+      }
+    }
     const changed = JSON.stringify(next) !== JSON.stringify(this.settings);
     if (!changed) return this.getSettings();
     this.settings = next;
+    // 心跳间隔改动即时生效：在线设备在下一拍心跳响应里拿到新间隔，离线判定阈值同步放宽。
+    if (!this.heartbeatIntervalOverrideMs) {
+      this.heartbeatIntervalMs = util.clampInt(
+        this.settings.heartbeatIntervalMs,
+        DEFAULT_SETTINGS.heartbeatIntervalMs,
+        HEARTBEAT_INTERVAL_MIN_MS,
+        HEARTBEAT_INTERVAL_MAX_MS,
+      );
+    }
+    this.deviceTtlMs = this.ttlOverrideMs ? this.ttlMs : Math.max(this.ttlMs, this.heartbeatIntervalMs * 3);
     try {
       writeSettings(this.dataDir, this.settings);
     } catch (err) {
       this.log('warn', `系统设置写入失败：${err && err.message ? err.message : err}`);
     }
     this.broadcast('settings.updated', { settings: this.getSettings(), at: protocol.nowIso() });
-    this.log('info', `系统设置更新：language=${this.settings.language} mainDeviceId=${this.settings.mainDeviceId || '(本机)'} taskSoundEnabled=${this.settings.taskSoundEnabled !== false}`);
+    this.log('info', `系统设置更新：language=${this.settings.language} mainDeviceId=${this.settings.mainDeviceId || '(本机)'} taskSoundEnabled=${this.settings.taskSoundEnabled !== false} heartbeatIntervalMs=${this.heartbeatIntervalMs}`);
     this.schedulePersist();
     return this.getSettings();
   }
@@ -5220,6 +5536,8 @@ class Hub {
     const input = util.isPlainObject(body) ? body : {};
     this.touch(device);
     if (remoteAddress) device.remoteAddress = normalizeRemoteAddress(remoteAddress);
+    // 离线判定按设备实际心跳间隔放宽：记录 Hub 当前下发的间隔（设备下一拍生效）。
+    device.heartbeatIntervalMs = this.heartbeatIntervalMs;
     if (typeof input.status === 'string' && DEVICE_STATUSES.has(input.status) && input.status !== 'offline') {
       device.status = input.status;
     }
@@ -5253,6 +5571,13 @@ class Hub {
           .map((id) => id.trim())
           .slice(0, 50)
       : [];
+    // 对账：设备明确上报 taskIds 且自报空闲时，把 Hub 侧仍记 running 但设备已不在执行的
+    // 僵尸任务判为丢失并重排（见 _reconcileLostDeviceTasks）。
+    if (Array.isArray(input.taskIds)) this._reconcileLostDeviceTasks(device);
+    // 任务自主报备：先把设备侧阶段落库，健康判定与 UI 才能看到「任务到底在跑/卡住/进程已退出」。
+    if (Array.isArray(input.taskReports)) this._applyTaskReports(device, input.taskReports);
+    // 编码机实时健康：心跳里顺带评估一次，异常时写系统提醒（去重），恢复后自动清除。
+    this._syncDeviceHealthNotice(device, this._deviceHealth(device));
     // 母机自动申报的网页服务（发现脚本每秒级扫描本机端口）：只更新自动清单，
     // 用户手动登记的服务不受影响；设备不支持该字段时保持原值。
     // 手机 / 其它平台设备不接受自动申报：桥接代理进程在电脑上，不能把母机服务算到手机头上。
@@ -5276,6 +5601,91 @@ class Hub {
   }
 
   /**
+   * 僵尸任务对账（2026-12-12 task_3rq5mtao 复盘）：
+   * 设备在心跳里自报 idle、taskIds 里没有某任务，但 Hub 侧该任务已 ack（startedAt 已写）且超过
+   * taskLostGraceMs 没有任何进度 → 判定「执行丢失」，按 _retryStalledTask 自动重排；
+   * 重排不了（非活动态）就判失败。对账前只能等 maxRunSec 超时（最长 40 分钟），
+   * 期间单并发设备的槽位被僵尸任务占满，新任务会被路由报 at capacity 挤到别的设备。
+   * 只在设备明确上报 taskIds 时调用：老版本代理不带该字段，避免误杀正常任务。
+   * @param {object} device
+   * @returns {number} 回收的任务数
+   */
+  _reconcileLostDeviceTasks(device) {
+    if (!device || !device.online) return 0;
+    if (device.status !== 'idle' || (device.reportedRunning || 0) > 0) return 0;
+    const reported = new Set(Array.isArray(device.runningTaskIds) ? device.runningTaskIds : []);
+    const now = Date.now();
+    const lost = [];
+    for (const task of this.tasks.values()) {
+      // waiting 是「等主人回答」的正常状态（Mika），设备本来就空闲，不能判丢失。
+      if (task.status !== TASK_STATUS.RUNNING && task.status !== TASK_STATUS.ASSIGNED) continue;
+      if (task.assignedDeviceId !== device.id) continue;
+      if (reported.has(task.id)) continue;
+      const since = task.startedAt ? Date.parse(task.startedAt) : NaN;
+      if (!Number.isFinite(since) || now - since < this.taskLostGraceMs) continue;
+      lost.push(task);
+    }
+    for (const task of lost) {
+      if (!this._retryStalledTask(task, device, '设备自报空闲但任务未在执行（执行丢失）')) {
+        this._finishTask(task, TASK_STATUS.FAILED, {
+          error: '设备自报空闲但任务未在执行（执行丢失）',
+          eventMessage: '设备自报空闲，任务丢失',
+        });
+      }
+    }
+    if (lost.length) {
+      this.log('warn', `僵尸任务对账：${device.id} 自报空闲，回收 ${lost.length} 个丢失任务`);
+    }
+    return lost.length;
+  }
+
+  /**
+   * 任务自主报备落库（心跳 taskReports → task.selfReport）。
+   * 只接受已派发到该设备、且 attempt 不比当前旧的任务；阶段变化写一条事件并广播，
+   * 同一阶段内的重复心跳只静默刷新，不刷事件流。
+   * @param {object} device
+   * @param {Array<object>} reports
+   * @returns {number} 落库条数
+   */
+  _applyTaskReports(device, reports) {
+    if (!Array.isArray(reports) || !reports.length) return 0;
+    let applied = 0;
+    for (const raw of reports.slice(0, 50)) {
+      if (!util.isPlainObject(raw)) continue;
+      const taskId = util.str(raw.id, 80);
+      const task = taskId ? this.tasks.get(taskId) : null;
+      if (!task || task.assignedDeviceId !== device.id) continue;
+      const report = normalizeSelfReport({ ...raw, at: protocol.nowIso() });
+      if (!report) continue;
+      if (report.attempt != null && Number.isFinite(task.attempts) && report.attempt < task.attempts) continue;
+      const prev = task.selfReport;
+      task.selfReport = report;
+      applied += 1;
+      if (!prev || prev.phase !== report.phase) {
+        const label = SELF_REPORT_LABELS[report.phase] || report.phase;
+        this._pushTaskEvent(
+          task,
+          'self-report',
+          `${label}${report.detail ? `：${util.str(report.detail, 120)}` : ''}`,
+        );
+        this.broadcast('task.updated', { task: this.taskToJson(task) });
+      }
+    }
+    if (applied) this.schedulePersist();
+    return applied;
+  }
+
+  /**
+   * 返回给设备代理的 GitHub 推送凭据（未配置时为 null）。
+   * 凭据只在设备请求时下发一次，Hub 不写日志、不广播、不持久化。
+   * @returns {{login: string, token: string} | null}
+   */
+  githubCredential() {
+    if (!this.githubToken) return null;
+    return { login: this.githubLogin, token: this.githubToken };
+  }
+
+  /**
    * 在设备上用「可见浏览器」打开一个网址：扫码/登录授权（如 WhatsApp Web）时用。
    * 只接受 http/https；设备必须在线且是桌面平台（Windows/macOS/Linux），手机不支持。
    * @param {object} device
@@ -5295,6 +5705,162 @@ class Hub {
       id: util.generateToken('cmd'),
       type: 'open_url',
       payload: { url: target },
+      at: protocol.nowIso(),
+    };
+    this.enqueueCommand(device, command);
+    this.touch(device);
+    this.schedulePersist();
+    return { ok: true, commandId: command.id };
+  }
+
+  /**
+   * 让在线设备代理重启并重新加载本地代码（发版后用）。
+   * 下发 restart_agent 命令，设备侧收到后自己拉起新进程（device-agent/agent.js:1265）。
+   * @param {object} device
+   * @returns {{ok: true, commandId: string}}
+   */
+  restartDeviceAgent(device) {
+    if (!device) throw notFound('设备不存在');
+    if (!device.online) throw conflict('设备不在线，无法重启代理');
+    const command = {
+      id: util.generateToken('cmd'),
+      type: 'restart_agent',
+      payload: {},
+      at: protocol.nowIso(),
+    };
+    this.enqueueCommand(device, command);
+    this.touch(device);
+    this.schedulePersist();
+    this.log('info', `已通知设备重启代理：${device.id}`);
+    return { ok: true, commandId: command.id };
+  }
+  // ---------------------------------------------------------------- 位置上报（老年定位）
+  // 设备（定位上报 APK）以普通 BattleStar 设备身份注册，周期性 POST /api/devices/:id/location，
+  // 控制台/家属读取最新位置与轨迹。控制台也可下发 request_location 命令让设备立即报一次。
+
+  /** 从持久化结构恢复位置上报：容错 + 只保留仍存在的设备 + 按上限裁剪。 */
+  _restoreLocationReports(raw) {
+    const cap = this.locationHistoryCap;
+    const map = new Map();
+    for (const item of util.arr(raw)) {
+      if (!util.isPlainObject(item)) continue;
+      const deviceId = util.str(item.deviceId, 120);
+      if (!deviceId || !this.devices.has(deviceId)) continue;
+      const latest = util.isPlainObject(item.latest) ? this._normalizeLocationRecord(item.latest, deviceId) : null;
+      let history = util.arr(item.history)
+        .filter((rec) => util.isPlainObject(rec))
+        .map((rec) => this._normalizeLocationRecord(rec, deviceId))
+        .filter(Boolean);
+      if (latest) {
+        // latest 不在 history 里就补进去（保持「最新一定在轨迹里」）。
+        if (!history.some((rec) => rec && rec.id === latest.id)) history.push(latest);
+      }
+      if (history.length > cap) history = history.slice(history.length - cap);
+      map.set(deviceId, { deviceId, latest, history });
+    }
+    return map;
+  }
+
+  /** 归一化一条位置记录（丢弃非法字段，限定大小）。 */
+  _normalizeLocationRecord(rec, deviceId) {
+    if (!rec || rec.lat === undefined || rec.lng === undefined) return null;
+    const lat = Number(rec.lat);
+    const lng = Number(rec.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+    const out = {
+      id: util.str(rec.id, 64) || util.generateToken('loc'),
+      deviceId,
+      lat: Math.max(-90, Math.min(90, lat)),
+      lng: Math.max(-180, Math.min(180, lng)),
+      accuracy: Number.isFinite(Number(rec.accuracy)) ? Math.max(0, Number(rec.accuracy)) : null,
+      battery: Number.isFinite(Number(rec.battery)) ? Number(rec.battery) : null,
+      wifi: util.arr(rec.wifi)
+        .filter((w) => util.isPlainObject(w))
+        .map((w) => ({
+          ssid: util.str(w.ssid, 64) || '',
+          rssi: Number.isFinite(Number(w.rssi)) ? Number(w.rssi) : null,
+          bssid: util.str(w.bssid, 32) || '',
+        }))
+        .slice(0, 20),
+      at: util.str(rec.at, 40) || protocol.nowIso(),
+    };
+    return out;
+  }
+
+  /** 记录一条位置上报（来自设备或管理端），广播 SSE 并排定持久化。 */
+  recordLocation(deviceId, body, remoteAddress) {
+    const device = this.getDevice(deviceId);
+    if (!device) throw notFound('设备不存在');
+    const record = this._normalizeLocationRecord(
+      util.isPlainObject(body) ? body : {},
+      deviceId,
+    );
+    if (!record) throw badRequest('位置上报缺少有效经纬度（lat/lng）');
+    record.accuracy = record.accuracy !== null ? record.accuracy : Number.isFinite(Number(body && body.accuracy)) ? Number(body.accuracy) : null;
+    record.battery = Number.isFinite(Number(body && body.battery)) ? Number(body.battery) : record.battery;
+    record.remoteAddress = remoteAddress || '';
+    const entry = this.locationReports.get(deviceId) || { deviceId, latest: null, history: [] };
+    entry.latest = record;
+    entry.history.push(record);
+    if (entry.history.length > this.locationHistoryCap) {
+      entry.history.splice(0, entry.history.length - this.locationHistoryCap);
+    }
+    this.locationReports.set(deviceId, entry);
+    this.touch(device);
+    this.schedulePersist();
+    this.broadcast('location', {
+      deviceId,
+      location: record,
+      historyCount: entry.history.length,
+      hubTime: protocol.nowIso(),
+    });
+    return { ok: true, id: record.id, location: record };
+  }
+
+  /** 读取某设备的位置上报视图（控制台 / API）。 */
+  getLocation(deviceId) {
+    const device = this.getDevice(deviceId);
+    if (!device) throw notFound('设备不存在');
+    const entry = this.locationReports.get(deviceId);
+    return {
+      deviceId,
+      name: device.name || '',
+      nickname: device.nickname || '',
+      online: device.online,
+      lastSeenAt: device.lastSeenAt || null,
+      latest: entry ? entry.latest : null,
+      history: entry ? entry.history.slice() : [],
+    };
+  }
+
+  /** 所有有位置上报的设备（控制台「位置」页用）。 */
+  getLatestLocations() {
+    const out = [];
+    for (const [deviceId] of this.locationReports) {
+      if (!this.devices.has(deviceId)) continue;
+      const view = this.getLocation(deviceId);
+      out.push({
+        deviceId,
+        name: view.name,
+        nickname: view.nickname,
+        online: view.online,
+        lastSeenAt: view.lastSeenAt,
+        latest: view.latest,
+        historyCount: view.history.length,
+      });
+    }
+    out.sort((a, b) => String(b.lastSeenAt || '').localeCompare(String(a.lastSeenAt || '')));
+    return out;
+  }
+
+  /** 下发「立即报一次位置」命令（设备长轮询 commands 收到后即时上报）。 */
+  requestLocationNow(device) {
+    if (!device) throw notFound('设备不存在');
+    if (!device.online) throw conflict('设备不在线，无法请求立即上报');
+    const command = {
+      id: util.generateToken('cmd'),
+      type: 'request_location',
+      payload: { at: protocol.nowIso() },
       at: protocol.nowIso(),
     };
     this.enqueueCommand(device, command);
@@ -5376,7 +5942,8 @@ class Hub {
       if (!device.online) continue;
       const lastSeen = device.lastSeenAt ? Date.parse(device.lastSeenAt) : 0;
       if (!Number.isFinite(lastSeen)) continue;
-      if (now - lastSeen > this.ttlMs) this.markDeviceOffline(device, 'heartbeat timeout');
+      // 离线阈值：显式 ttlMs 覆盖优先；否则跟随心跳间隔（至少保留 3 个心跳余量）。
+      if (now - lastSeen > this.deviceTtlMs) this.markDeviceOffline(device, 'heartbeat timeout');
     }
     // 顺带清理「排队太久、根本没设备能接」的幽灵任务。
     this._expireStaleQueuedTasks(now);
@@ -6303,12 +6870,17 @@ class Hub {
     return this._gitAccountsCache;
   }
 
-  /** API 读接口：隐藏 token，只告诉前端有没有存过。 */
+  /** API 读接口：隐藏 token，只告诉前端有没有存过；顺带给出项目一览的缓存摘要。 */
   gitAccountsInfo() {
     const current = this.gitAccounts();
+    const cached = this._gitRepoStore.summaries();
     return {
       file: this.gitAccountsFile,
-      accounts: gitAccountsRegistry.mask(current.accounts),
+      accounts: gitAccountsRegistry.mask(current.accounts).map((account) => ({
+        ...account,
+        // { count, fetchedAt } 或 null：前端可显示「已缓存 N 个仓库」。
+        repos: cached[account.id] || null,
+      })),
       errors: current.errors,
       at: protocol.nowIso(),
     };
@@ -6328,6 +6900,10 @@ class Hub {
     fs.renameSync(tmp, this.gitAccountsFile);
     this._gitAccountsCache = null;
     this._gitServices.clear();
+    // 账号删除或配置变化（host/owner/认证方式/token）后，旧的项目缓存一并作废。
+    this._gitRepoStore.retain(
+      new Map(checked.accounts.map((account) => [account.id, configKeyFor(account)]))
+    );
     const info = this.gitAccountsInfo();
     this.broadcast('git-accounts.updated', { accounts: info.accounts, at: protocol.nowIso() });
     this.log('info', `Git 账号已更新：${checked.accounts.length} 个（${this.gitAccountsFile}）`);
@@ -6335,7 +6911,15 @@ class Hub {
   }
 
   /**
-   * 账号卡片「项目一览」：读该账号名下的仓库列表（只读，60s 内存缓存）。
+   * 账号卡片「项目一览」：读该账号名下的仓库列表。
+   *
+   * 缓存约定（2026-12-13 用户要求）：抓取成功一次就把结果写进母机
+   * <dataDir>/git-repos.json；之后打开抽屉只读缓存，不访问 GitHub/GitLab。
+   * 只有带 refresh=1（界面上的「刷新 GitHub 资料」）才重新抓取并覆盖缓存。
+   *
+   * 失败策略：已有缓存时返回旧数据 + stale=true + 真实错误信息；没有缓存才报 502，
+   * 让前端能看到「抓取失败」的具体原因（而不是笼统的「服务器内部错误」）。
+   *
    * @param {string} accountId
    * @param {{refresh?:boolean, limit?:number}} options
    */
@@ -6343,19 +6927,60 @@ class Hub {
     const id = String(accountId || '').trim();
     const account = this.gitAccounts().accounts.find((item) => item.id === id) || null;
     if (!account) throw notFound('Git 账号不存在：' + id);
-    const cacheKey = [account.id, account.host, account.owner, account.auth].join('|');
-    const ttlMs = 60 * 1000;
-    const cached = this._gitRepoCache.get(cacheKey);
-    const wantRefresh = options.refresh === true || options.refresh === '1';
     const masked = gitAccountsRegistry.mask([account])[0];
-    if (!wantRefresh && cached && Date.now() - cached.at < ttlMs) {
-      return { account: masked, ...cached.data, cached: true, at: new Date(cached.at).toISOString() };
-    }
-    const service = this._gitServiceForAccount(account);
+    const configKey = configKeyFor(account);
+    const wantRefresh = options.refresh === true || options.refresh === '1';
     const limit = Math.min(200, Math.max(1, Number(options.limit) || 100));
-    const data = await service.listRepos({ limit });
-    this._gitRepoCache.set(cacheKey, { at: Date.now(), data });
-    return { account: masked, ...data, cached: false, at: new Date().toISOString() };
+    const snapshot = this._gitRepoStore.get(account.id, configKey);
+    const serveCached = (stale, error) => {
+      const repos = snapshot.data.repos.slice(0, limit);
+      return {
+        account: masked,
+        provider: snapshot.data.provider,
+        host: snapshot.data.host,
+        owner: snapshot.data.owner,
+        note: snapshot.data.note,
+        repos,
+        total: snapshot.data.repos.length,
+        cached: true,
+        stale: Boolean(stale),
+        ...(error ? { error } : {}),
+        at: snapshot.fetchedAt,
+      };
+    };
+    if (!wantRefresh && snapshot) return serveCached(false);
+    const service = this._gitServiceForAccount(account);
+    try {
+      const data = await service.listRepos({ limit });
+      const saved = this._gitRepoStore.set(account.id, configKey, data);
+      return {
+        account: masked,
+        provider: data.provider,
+        host: data.host,
+        owner: data.owner,
+        note: data.note,
+        repos: data.repos.slice(0, limit),
+        total: saved.data.repos.length,
+        cached: false,
+        stale: false,
+        at: saved.fetchedAt,
+      };
+    } catch (err) {
+      const message = this._gitFetchErrorMessage(account, err);
+      this.log('warn', `抓取账号 ${account.name} 的仓库失败：${message}`);
+      if (snapshot) return serveCached(true, message);
+      throw upstream(message);
+    }
+  }
+
+  /** 把 gh/网络错误翻译成前端能看懂、能照做的信息。 */
+  _gitFetchErrorMessage(account, err) {
+    const raw = String((err && err.message) || err || '未知错误').trim();
+    const who = account && account.name ? `账号「${account.name}」` : '账号';
+    const hint = /EPERM|EACCES|Access is denied|spawn .*ENOENT|named pipe|\\\\.\\pipe|only core types/i.test(raw)
+      ? '（Hub 无法调用本机 gh CLI：进程可能运行在受限沙箱里，请用 scripts/deploy-hub.ps1 以正常权限重启 Hub）'
+      : '';
+    return `抓取${who}的 GitHub/GitLab 仓库失败：${raw.slice(0, 500)}${hint}`;
   }
 
   /** 按账号配置创建 git 服务（同一账号复用实例）。 */
@@ -6585,6 +7210,19 @@ class Hub {
         const stepSkills = util.arr(childRequirements.skills).map(String).filter(Boolean);
         childRequirements.skills = [...new Set([...stepSkills, ...pipelineDetectedSkills])].slice(0, 10);
       }
+      // 步骤时长档：声明 ≥ long 档（1800s）的步骤升到 long，让设备侧 stall 阈值与 Hub 的
+      // maxRunSec 一起放大，避免「装 SDK / 构建 APK」这类长步骤在 7.5 分钟静默期被误杀
+      // （task_3rq5mtao 复盘，2026-12-12）。
+      const stepTimeoutSec = step.timeoutSec
+        ? util.clampInt(
+            Number(step.timeoutSec),
+            parent.timeoutSec,
+            LIMITS.MIN_TASK_TIMEOUT_SEC,
+            LIMITS.MAX_TASK_TIMEOUT_SEC,
+          )
+        : parent.timeoutSec;
+      const stepDurationClass =
+        stepTimeoutSec >= protocol.DURATION_CLASSES.long.timeoutSec ? 'long' : 'quick';
       const child = this.createTask(
         {
           instruction,
@@ -6593,14 +7231,8 @@ class Hub {
           // 每步预算以步骤自己声明的 timeoutSec 为准：父任务只是编排者、不占设备，
           // 它的预算不应截短步骤（否则声明 2400s 的开发步骤会被父任务 600s 砍成 10 分钟，
           // 反复「执行超时」卡住整条流水线，2026-12-12 task_3rq5mtao 复盘）。0/未声明沿用父任务。
-          timeoutSec: step.timeoutSec
-            ? util.clampInt(
-                Number(step.timeoutSec),
-                parent.timeoutSec,
-                LIMITS.MIN_TASK_TIMEOUT_SEC,
-                LIMITS.MAX_TASK_TIMEOUT_SEC,
-              )
-            : parent.timeoutSec,
+          timeoutSec: stepTimeoutSec,
+          durationClass: stepDurationClass,
           maxAttempts: parent.maxAttempts,
           parentTaskId: parent.id,
           threadId: parent.threadId,
@@ -7183,6 +7815,16 @@ class Hub {
       message += `；等待回答：${waiting.map((task) => `第 ${task.planStep || '?'} 步`).join('、')}`;
     }
     if (blocker) message += `；${blocker.text}`;
+    // 计划父任务可能因为外部原因先失败（例如重启把子任务取消、随后子任务被重试），
+    // 只要还有子任务在跑/排队，父任务就恢复推进，否则 _advancePlan 会一直不派发后续步骤。
+    if (parent.status !== TASK_STATUS.RUNNING) {
+      parent.status = TASK_STATUS.RUNNING;
+      parent.finishedAt = null;
+      parent.error = null;
+      parent.output = null;
+      parent.progress = null;
+      parent.events.push({ at, type: 'progress', message: '子任务重新开始，计划恢复推进' });
+    }
     if (
       parent.progress &&
       parent.progress.percent === percent &&

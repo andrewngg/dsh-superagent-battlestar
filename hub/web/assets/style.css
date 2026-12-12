@@ -541,6 +541,37 @@ button { cursor: pointer; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 实时健康行：设备卡片与详情抽屉共用（数据来自 Hub 的 device.health） */
+.device-health {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin-top: 2px;
+  font-size: 10px;
+  color: var(--text-mute);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.health-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #46506e;
+}
+.health-label { flex: none; font-weight: 600; color: var(--text-mute); }
+.health-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.health-dot[data-tone="ok"] { background: var(--green); }
+.health-label[data-tone="ok"] { color: var(--green); }
+.health-dot[data-tone="warn"], .health-label[data-tone="warn"] { color: var(--amber); }
+.health-dot[data-tone="warn"] { background: var(--amber); }
+.health-dot[data-tone="critical"], .health-label[data-tone="critical"] { color: var(--red); }
+.health-dot[data-tone="critical"] { background: var(--red); box-shadow: 0 0 0 3px rgba(255, 110, 110, 0.14); }
+.health-dot[data-tone="offline"] { background: var(--tone-offline); }
+.health-label[data-tone="offline"] { color: var(--tone-offline); }
+.detail-live-hint { font-size: 10.5px; color: var(--text-mute); font-weight: 500; }
 /* 离线状态文字标红（设备卡片与详情抽屉） */
 .device-state[data-status="offline"],
 .metric-value[data-status="offline"] {
@@ -742,6 +773,20 @@ button { cursor: pointer; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 设备自报行：任务卡上多一行「自报：执行中 · 活动 12s 前 · CLI 运行中」 */
+.task-self-report {
+  flex: 1 0 100%;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--text-mute);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.task-self-report[data-tone="ok"] { color: var(--green); }
+.task-self-report[data-tone="warn"] { color: var(--amber); }
+.task-self-report[data-tone="critical"] { color: var(--red); }
 
 .task-output {
   position: relative;
@@ -4185,6 +4230,13 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
   background: linear-gradient(180deg, rgba(28, 36, 66, 0.76), rgba(13, 18, 36, 0.9));
   transform: translateY(-1px);
 }
+/* 外部跳转卡片（如「家人位置」页）：外观与 quick-nav-card 一致，但去掉链接下划线。 */
+a.quick-nav-ext {
+  text-decoration: none;
+}
+a.quick-nav-ext:hover {
+  text-decoration: none;
+}
 .quick-nav-icon {
   display: inline-flex;
   align-items: center;
@@ -4555,6 +4607,25 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
 .tasks-attention-head strong { font-size: 12.5px; }
 .tasks-attention-hint { font-size: 11px; color: var(--text-mute); }
 .tasks-attention .attention-item { background: rgba(15, 19, 33, 0.35); }
+
+/* 任务分类二级视图「待裁决」：一览所有等待决定/回答/处理的事。 */
+[data-task-panel][hidden] { display: none !important; }
+.subtab-count { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; margin-left: 6px; padding: 0 4px; border-radius: 999px; background: rgba(255, 167, 38, 0.2); color: var(--amber, #f0b429); font-size: 10px; font-weight: 700; line-height: 1; }
+.decisions-summary { display: flex; flex-wrap: wrap; gap: 8px; margin: 2px 0 12px; }
+.decisions-summary[hidden] { display: none; }
+.decisions-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid rgba(124, 140, 255, 0.18); background: rgba(124, 140, 255, 0.06); font-size: 11.5px; color: var(--text-mute); }
+.decisions-chip b { font-size: 13px; color: var(--text); }
+.decisions-chip.tone-failed { border-color: rgba(255, 122, 122, 0.3); background: rgba(255, 122, 122, 0.06); }
+.decisions-chip.tone-blocked { border-color: rgba(255, 196, 92, 0.3); background: rgba(255, 196, 92, 0.06); }
+.decisions-chip.tone-pending { border-color: rgba(124, 140, 255, 0.3); }
+.decisions-list { margin-top: 4px; }
+.decisions-empty { display: flex; flex-direction: column; gap: 6px; padding: 24px 6px; color: var(--text-mute); font-size: 12px; text-align: center; }
+.decisions-empty[hidden] { display: none; }
+.decisions-empty strong { color: var(--text); font-size: 13.5px; }
+.panel-head-actions { display: flex; align-items: center; gap: 8px; }
+@media (max-width: 720px) {
+  .decisions-summary { margin-bottom: 10px; }
+}
 
 /* ==================================================================
  * 自主策略（P0-1）：设置页的策略分块
@@ -5292,6 +5363,9 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
 .repo-card-full { font-size: 11px; color: var(--text-mute); overflow-wrap: anywhere; min-width: 0; }
 .repo-empty { font-size: 13px; color: var(--text-mute); padding: 10px 0; }
 .repo-empty.is-error { color: var(--red); }
+.repo-warn { border: 1px solid rgba(240, 180, 80, 0.4); background: rgba(240, 180, 80, 0.08); border-radius: var(--radius-sm); padding: 8px 10px; margin: 0 0 8px; font-size: 12px; color: var(--text-dim); overflow-wrap: anywhere; }
+.repo-warn-label { color: var(--yellow, #f0b450); }
+.repo-warn-error { margin-top: 4px; color: var(--text-mute); }
 
 @media (max-width: 640px) {
   .git-account-cards { grid-template-columns: 1fr; }

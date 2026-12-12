@@ -54,10 +54,10 @@ test('app.js：二级视图解析 / 写回 / 显隐 / 懒加载都接上', () =>
 
   assert.match(app, /const DEV_VIEWS = \['chat', 'pipeline'\]/, '缺少 DEV_VIEWS');
   assert.match(app, /function devViewOrDefault\(view\)/, '缺少 devViewOrDefault');
-  assert.match(app, /devView: 'chat',\r?\n\s+autoOpenDone/, 'state 缺少 devView 默认值');
+  assert.match(app, /devView: 'chat',\r?\n\s+taskView: 'list',/, 'state 缺少 devView 默认值');
 
   // hash：#developer:pipeline 解析成 pipeline，其余回退 chat
-  assert.match(app, /cat === 'developer'\) \{\s*return \{ cat, brainView: 'card', devView: sub === 'pipeline' \? 'pipeline' : 'chat' \};/, 'hash 解析未处理 developer:pipeline');
+  assert.match(app, /cat === 'developer'\) \{\s*return \{ cat, brainView: 'card', devView: sub === 'pipeline' \? 'pipeline' : 'chat', taskView: 'list' \};/, 'hash 解析未处理 developer:pipeline');
   // hash 写回：pipeline 视图要带后缀
   assert.match(app, /cat === 'developer' && devView === 'pipeline'\) next = `\$\{cat\}:pipeline`/, 'hash 写回未处理 developer:pipeline');
   // 显隐：二级页按 data-dev-panel 控制

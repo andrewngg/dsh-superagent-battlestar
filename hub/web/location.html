@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>BattleStar · 家人位置</title>
+<style>
+  :root {
+    --bg:#0e1116; --panel:#161b24; --panel-2:#1d2430; --line:#26303f;
+    --text:#e6ebf2; --muted:#8b98ab; --accent:#4f9cff; --ok:#39c07f; --warn:#f2b441; --bad:#f0616a;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  header{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--panel)}
+  header h1{font-size:16px;margin:0;font-weight:600}
+  header .dot{width:9px;height:9px;border-radius:50%;background:var(--muted)}
+  header .dot.on{background:var(--ok)} header .dot.off{background:var(--bad)}
+  header .spacer{flex:1}
+  main{padding:18px;max-width:960px;margin:0 auto}
+  .token-box{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+  .token-box label{display:block;color:var(--muted);font-size:12px;margin:8px 0 4px}
+  .token-box input{width:100%;background:var(--panel-2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:8px 10px;font-family:var(--mono)}
+  .token-box .row{display:flex;gap:8px;margin-top:10px}
+  .hint{color:var(--muted);font-size:12px;margin-top:8px}
+  button{background:var(--panel-2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:7px 12px;cursor:pointer;font-size:13px}
+  button:hover{border-color:var(--accent)}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:14px}
+  .card .top{display:flex;align-items:center;gap:10px}
+  .card .name{font-weight:600;font-size:15px}
+  .badge{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--line)}
+  .badge.on{color:var(--ok);border-color:var(--ok)} .badge.off{color:var(--muted)}
+  .card .meta{color:var(--muted);font-size:12px;margin-top:4px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:12px}
+  .cell{background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .cell .k{color:var(--muted);font-size:11px}
+  .cell .v{font-family:var(--mono);font-size:13px;margin-top:2px;word-break:break-all}
+  .wifi li{font-family:var(--mono);font-size:12px;color:var(--text);list-style:none}
+  .wifi{margin:0;padding:0}
+  .actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+  .track{margin-top:12px;border-top:1px dashed var(--line);padding-top:12px}
+  table{width:100%;border-collapse:collapse;font-family:var(--mono);font-size:12px}
+  th,td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);color:var(--text)}
+  th{color:var(--muted);font-weight:500}
+  svg{background:var(--panel-2);border:1px solid var(--line);border-radius:8px}
+  .empty{color:var(--muted);text-align:center;padding:30px}
+  a.maplink{color:var(--accent);text-decoration:none}
+  .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:8px 14px;opacity:0;transition:opacity .2s;pointer-events:none}
+  .toast.show{opacity:1}
+  .err{color:var(--bad);font-size:12px;margin-top:8px}
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="conn"></span>
+  <h1>家人位置 <span style="color:var(--muted);font-weight:400">· BattleStar</span></h1>
+  <span class="spacer"></span>
+  <span class="hint" id="updatedAt" style="margin:0"></span>
+  <button id="refresh" title="刷新">刷新</button>
+</header>
+<main>
+  <div class="token-box" id="tokenBox" hidden>
+    <div class="hint" style="margin-top:0">连接 Hub 需要管理员令牌。</div>
+    <label for="hubBase">Hub 地址（留空=当前站点）</label>
+    <input id="hubBase" type="text" placeholder="http://192.168.1.10:7317" />
+    <label for="adminToken">管理员令牌</label>
+    <input id="adminToken" type="password" placeholder="见 Hub 启动日志的 adminToken" />
+    <div class="row"><button id="saveToken">保存并连接</button></div>
+  </div>
+
+  <div id="list" class="empty">加载中…</div>
+  <div class="err" id="err" hidden></div>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+  var LS_BASE = 'sb.hub.base';
+  var LS_TOKEN = 'sb.hub.token';
+
+  function qs(name) {
+    try { return new URLSearchParams(location.search).get(name) || ''; } catch (e) { return ''; }
+  }
+  var state = {
+    base: qs('base') || localStorage.getItem(LS_BASE) || location.origin.replace(/\/$/, ''),
+    token: qs('token') || localStorage.getItem(LS_TOKEN) || '',
+  };
+
+  var $ = function (id) { return document.getElementById(id); };
+  var conn = $('conn'), tokenBox = $('tokenBox'), list = $('list'), err = $('err'), toast = $('toast');
+
+  function api(path, opts) {
+    opts = opts || {};
+    opts.headers = Object.assign({ 'x-butler-token': state.token }, opts.headers || {});
+    if (opts.body !== undefined && !opts.headers['content-type']) opts.headers['content-type'] = 'application/json';
+    return fetch(state.base + path, opts).then(function (res) {
+      return res.json().then(function (json) {
+        if (!res.ok) { var e = new Error((json && json.error && json.error.message) || ('HTTP ' + res.status)); e.status = res.status; throw e; }
+        return json;
+      });
+    });
+  }
+
+  function relTime(iso) {
+    if (!iso) return '—';
+    var d = Date.parse(iso); if (!isFinite(d)) return iso;
+    var s = Math.max(0, Math.round((Date.now() - d) / 1000));
+    if (s < 60) return s + ' 秒前';
+    if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+    if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
+    return Math.floor(s / 86400) + ' 天前';
+  }
+  function esc(v) { return String(v == null ? '' : v).replace(/[&<>"]/g, function (c) { return { '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;' }[c]; }); }
+
+  function toastMsg(msg) {
+    toast.textContent = msg; toast.classList.add('show');
+    clearTimeout(toastMsg._t); toastMsg._t = setTimeout(function () { toast.classList.remove('show'); }, 2600);
+  }
+
+  function mapLink(lat, lng) {
+    return 'https://www.openstreetmap.org/?mlat=' + lat + '&mlon=' + lng + '#map=16/' + lat + '/' + lng;
+  }
+
+  function svgTrack(history) {
+    var pts = (history || []).filter(function (p) { return p && p.lat != null && p.lng != null; });
+    if (!pts.length) return '<div class="hint">暂无轨迹点。</div>';
+    var w = 320, h = 180, pad = 16;
+    var lats = pts.map(function (p) { return p.lat; }), lngs = pts.map(function (p) { return p.lng; });
+    var minLa = Math.min.apply(null, lats), maxLa = Math.max.apply(null, lats);
+    var minLo = Math.min.apply(null, lngs), maxLo = Math.max.apply(null, lngs);
+    var spanLa = Math.max(1e-6, maxLa - minLa), spanLo = Math.max(1e-6, maxLo - minLo);
+    function X(lng) { return pad + (lng - minLo) / spanLo * (w - 2 * pad); }
+    function Y(lat) { return h - pad - (lat - minLa) / spanLa * (h - 2 * pad); }
+    var line = pts.map(function (p, i) { return X(p.lng).toFixed(1) + ',' + Y(p.lat).toFixed(1); }).join(' ');
+    var circles = pts.map(function (p, i) {
+      var last = i === pts.length - 1;
+      return '<circle cx="' + X(p.lng).toFixed(1) + '" cy="' + Y(p.lat).toFixed(1) + '" r="' + (last ? 5 : 3) + '" fill="' + (last ? '#39c07f' : '#4f9cff') + '"/>';
+    }).join('');
+    return '<svg width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '">' +
+      '<polyline points="' + line + '" fill="none" stroke="#4f9cff" stroke-width="2" opacity="0.6"/>' +
+      circles + '</svg><div class="hint">轨迹（共 ' + pts.length + ' 点，绿=最新）。若长时间未移动则点会重叠。</div>';
+  }
+
+  function renderCard(item) {
+    var latest = item.latest;
+    var el = document.createElement('div');
+    el.className = 'card'; el.dataset.device = item.deviceId;
+    var wifiHtml = '';
+    if (latest && Array.isArray(latest.wifi) && latest.wifi.length) {
+      wifiHtml = '<div class="cell"><div class="k">Wi-Fi（最近）</div><ul class="wifi">' +
+        latest.wifi.slice(0, 3).map(function (w) {
+          return '<li>' + esc(w.ssid || '(隐藏)') + ' ' + (w.rssi != null ? w.rssi + 'dBm' : '') + '</li>';
+        }).join('') + '</ul></div>';
+    }
+    var coords = latest ? (latest.lat.toFixed(5) + ', ' + latest.lng.toFixed(5)) : '尚未上报';
+    el.innerHTML =
+      '<div class="top"><span class="name">' + esc(item.nickname || item.name || item.deviceId) + '</span>' +
+      '<span class="badge ' + (item.online ? 'on' : 'off') + '">' + (item.online ? '在线' : '离线') + '</span>' +
+      '<span class="meta">设备 ' + esc(item.deviceId) + '</span></div>' +
+      '<div class="meta">最后心跳 ' + relTime(item.lastSeenAt) + (latest ? ' · 上报 ' + relTime(latest.at) : '') + '</div>' +
+      '<div class="grid">' +
+        '<div class="cell"><div class="k">位置</div><div class="v">' + esc(coords) + (latest ? ' <a class="maplink" target="_blank" rel="noopener" href="' + mapLink(latest.lat, latest.lng) + '">地图</a>' : '') + '</div></div>' +
+        '<div class="cell"><div class="k">精度 / 电量</div><div class="v">' + (latest && latest.accuracy != null ? '±' + latest.accuracy + 'm' : '—') + ' / ' + (latest && latest.battery != null ? latest.battery + '%' : '—') + '</div></div>' +
+        wifiHtml +
+      '</div>' +
+      '<div class="actions">' +
+        '<button data-act="ping" data-id="' + esc(item.deviceId) + '">请求立即上报</button>' +
+        '<button data-act="track" data-id="' + esc(item.deviceId) + '">查看轨迹</button>' +
+      '</div>' +
+      '<div class="track" id="track-' + esc(item.deviceId) + '" hidden></div>';
+    return el;
+  }
+
+  function load() {
+    err.hidden = true;
+    api('/api/location').then(function (data) {
+      conn.className = 'dot on';
+      var items = data.locations || [];
+      if (!items.length) { list.innerHTML = '<div class="empty">还没有设备上报位置。请先在老人手机上安装并启动定位上报 App，等待首次上报。</div>'; $('updatedAt').textContent = '已更新 ' + new Date().toLocaleTimeString(); return; }
+      list.innerHTML = '';
+      items.forEach(function (item) { list.appendChild(renderCard(item)); });
+      $('updatedAt').textContent = '已更新 ' + new Date().toLocaleTimeString();
+    }).catch(function (e) {
+      conn.className = 'dot off';
+      if (e.status === 401 || e.status === 403) { showTokenBox(); return; }
+      err.hidden = false; err.textContent = '无法连接 Hub：' + e.message + '（' + state.base + '）';
+    });
+  }
+
+  function showTokenBox() {
+    tokenBox.hidden = false;
+    $('hubBase').value = state.base === location.origin.replace(/\/$/, '') ? '' : state.base;
+    $('adminToken').value = '';
+    list.innerHTML = '<div class="empty">需要令牌。</div>';
+  }
+
+  function saveToken() {
+    state.base = ($('hubBase').value.trim() || location.origin).replace(/\/$/, '');
+    state.token = $('adminToken').value.trim();
+    if (!state.token) { err.hidden = false; err.textContent = '请填写管理员令牌。'; return; }
+    try { localStorage.setItem(LS_BASE, state.base); localStorage.setItem(LS_TOKEN, state.token); } catch (e) {}
+    tokenBox.hidden = true;
+    load();
+  }
+
+  function openTrack(id) {
+    var box = $('track-' + id);
+    if (!box) return;
+    if (!box.hidden) { box.hidden = true; return; }
+    box.hidden = false;
+    box.innerHTML = '<div class="hint">加载轨迹…</div>';
+    api('/api/devices/' + encodeURIComponent(id) + '/location?limit=60').then(function (data) {
+      var hist = data.history || [];
+      var rows = hist.slice().reverse().slice(0, 40).map(function (p) {
+        return '<tr><td>' + relTime(p.at) + '</td><td>' + p.lat.toFixed(5) + '</td><td>' + p.lng.toFixed(5) + '</td>' +
+          '<td>' + (p.accuracy != null ? '±' + p.accuracy + 'm' : '—') + '</td><td>' + (p.battery != null ? p.battery + '%' : '—') + '</td></tr>';
+      }).join('');
+      box.innerHTML =
+        svgTrack(hist) +
+        (hist.length
+          ? '<table><thead><tr><th>时间</th><th>纬度</th><th>经度</th><th>精度</th><th>电量</th></tr></thead><tbody>' + rows + '</tbody></table>'
+          : '<div class="hint">暂无历史轨迹。</div>');
+    }).catch(function (e) { box.innerHTML = '<div class="err">读取轨迹失败：' + esc(e.message) + '</div>'; });
+  }
+
+  function ping(id) {
+    api('/api/devices/' + encodeURIComponent(id) + '/location/ping', { method: 'POST', body: '{}' }).then(function () {
+      toastMsg('已下发立即上报命令，设备在线时会尽快回报。');
+      setTimeout(load, 1500);
+    }).catch(function (e) {
+      if (e.status === 409) toastMsg('设备当前离线，无法请求立即上报（等下次周期上报）。');
+      else toastMsg('请求失败：' + e.message);
+    });
+  }
+
+  document.addEventListener('click', function (ev) {
+    var btn = ev.target.closest('button[data-act]');
+    if (!btn) return;
+    if (btn.dataset.act === 'ping') ping(btn.dataset.id);
+    if (btn.dataset.act === 'track') openTrack(btn.dataset.id);
+  });
+  $('refresh').addEventListener('click', load);
+  $('saveToken').addEventListener('click', saveToken);
+
+  var sse = null;
+  function openSse() {
+    if (sse) sse.close();
+    try { sse = new EventSource(state.base + '/api/events?token=' + encodeURIComponent(state.token)); } catch (e) { return; }
+    sse.onmessage = function (m) {
+      try { var d = JSON.parse(m.data); if (d && d.type === 'location') load(); } catch (e) {}
+    };
+    sse.addEventListener('location', function () { load(); });
+  }
+  setInterval(function () { if (!tokenBox.hidden) return; load(); openSse(); }, 30000);
+
+  // 初始化
+  if (!state.token) showTokenBox(); else { load(); openSse(); }
+})();
+</script>
+</body>
+</html>

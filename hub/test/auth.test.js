@@ -83,8 +83,8 @@ test('设备注册：加入码必需且必须正确，manifest 非法返回 400'
   assert.equal(ok.status, 200);
   assert.match(ok.json.deviceId, /^dev_[a-z0-9]+$/);
   assert.ok(ok.json.deviceToken);
-  assert.equal(ok.json.heartbeatIntervalMs, 10000);
-  assert.equal(ok.json.ttlSec, 30);
+  assert.equal(ok.json.heartbeatIntervalMs, 30000);
+  assert.equal(ok.json.ttlSec, 90);
   assert.ok(Date.parse(ok.json.hubTime) > 0);
 });
 

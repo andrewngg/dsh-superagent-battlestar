@@ -17,6 +17,7 @@
     "smoke": "node scripts/smoke-test.js",
     "screenshot": "node scripts/screenshot.js",
     "screenshot:acceptance": "node scripts/screenshot-acceptance.js",
-    "build:apk": "powershell -NoProfile -ExecutionPolicy Bypass -File android/build-apk.ps1"
+    "build:apk": "powershell -NoProfile -ExecutionPolicy Bypass -File android/build-apk.ps1",
+    "build:reporter-apk": "powershell -NoProfile -ExecutionPolicy Bypass -File android-reporter/build-apk.ps1"
   }
 }

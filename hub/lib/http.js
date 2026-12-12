@@ -1189,6 +1189,16 @@ async function handleRequest(hub, req, res) {
     throw notFound('接口不存在');
   }
 
+  // 位置总览（控制台「位置」页）：列出所有已上报位置的设备及其最新位置。
+  if (pathname === '/api/location') {
+    requireAdmin(hub, req, url);
+    if (method !== 'GET') throw notFound('接口不存在');
+    return sendJson(res, 200, {
+      locations: hub.getLatestLocations(),
+      hubTime: protocol.nowIso(),
+    });
+  }
+
   if (pathname.startsWith('/api/')) throw notFound('接口不存在');
 
   const served = await serveStatic(hub, req, res, pathname);
@@ -1214,7 +1224,7 @@ async function handleRegister(hub, req, res) {
       deviceId: device.id,
       deviceToken: device.deviceToken,
       heartbeatIntervalMs: hub.heartbeatIntervalMs,
-      ttlSec: Math.max(1, Math.round(hub.ttlMs / 1000)),
+      ttlSec: Math.max(1, Math.round((hub.deviceTtlMs || hub.ttlMs) / 1000)),
       // 当前加入码随注册响应下发，设备保存后令牌失效时可直接重注册（母机轮换后自动同步）。
       joinCode: hub.joinCode,
       hubTime: protocol.nowIso(),
@@ -1262,6 +1272,28 @@ async function handleDeviceScoped(hub, req, res, url, method, deviceId, rest) {
     return sendJson(res, 200, hub.openUrlOnDevice(device, body.url));
   }
 
+  // 发版后用：让在线设备代理重启并加载新代码（设备侧收到 restart_agent 后自重启）。
+  if (rest === 'restart-agent') {
+    requireAdmin(hub, req, url);
+    if (method !== 'POST') throw notFound('接口不存在');
+    return sendJson(res, 200, hub.restartDeviceAgent(device));
+  }
+
+  // 设备自取 GitHub 推送凭据：只有该设备自己的设备令牌（或管理员）可读，
+  // 凭据只用于设备本机的 git 子进程环境，Hub 不记录、不广播。
+  if (rest === 'github-credential') {
+    requireDeviceAccess(hub, req, device);
+    if (method !== 'GET') throw notFound('接口不存在');
+    const credential = hub.githubCredential();
+    if (!credential) throw notFound('主电脑未配置 GitHub token（.env 的 BUTLER_GITHUB_TOKEN）');
+    return sendJson(res, 200, {
+      ok: true,
+      login: credential.login,
+      token: credential.token,
+      note: '仅用于本机 git push，请勿写入仓库或日志',
+    });
+  }
+
   requireDeviceAccess(hub, req, device);
 
   if (rest === 'heartbeat') {
@@ -1272,7 +1304,7 @@ async function handleDeviceScoped(hub, req, res, url, method, deviceId, rest) {
       ok: true,
       hubTime: protocol.nowIso(),
       heartbeatIntervalMs: hub.heartbeatIntervalMs,
-      ttlSec: Math.max(1, Math.round(hub.ttlMs / 1000)),
+      ttlSec: Math.max(1, Math.round((hub.deviceTtlMs || hub.ttlMs) / 1000)),
       // 加入码下发通道：母机轮换后在线设备靠这条心跳值自动同步本地保存的加入码。
       joinCode: hub.joinCode,
       commands: result.commands,
@@ -1305,6 +1337,27 @@ async function handleDeviceScoped(hub, req, res, url, method, deviceId, rest) {
     await readJsonBody(req);
     hub.removeDevice(device, 'device unregistered');
     return sendJson(res, 200, { ok: true });
+  }
+
+  // 位置上报：设备（定位 APK）以自身设备令牌上报；管理端可读取。
+  if (rest === 'location') {
+    if (method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = hub.recordLocation(deviceId, body, peerAddress(req));
+      return sendJson(res, 200, { ok: true, ...result, hubTime: protocol.nowIso() });
+    }
+    if (method === 'GET') {
+      return sendJson(res, 200, { ...hub.getLocation(deviceId), hubTime: protocol.nowIso() });
+    }
+    throw notFound('接口不存在');
+  }
+
+  // 请求设备「立即报一次位置」（仅管理端）：下发 request_location 命令，设备长轮询收到后即时上报。
+  if (rest === 'location/ping') {
+    requireAdmin(hub, req, url);
+    if (method !== 'POST') throw notFound('接口不存在');
+    const result = hub.requestLocationNow(device);
+    return sendJson(res, 200, { ...result, hubTime: protocol.nowIso() });
   }
 
   const taskAction = TASK_ACTION_RE.exec(rest);

@@ -313,6 +313,9 @@ node scripts/smoke-test.js
 
 # one-command demo
 node scripts/demo.js
+
+# live health monitor for coding machines (poll /api/snapshot)
+node scripts/watch-coding-machine.js --interval 5
 ```
 
 Current status on a clean checkout:
