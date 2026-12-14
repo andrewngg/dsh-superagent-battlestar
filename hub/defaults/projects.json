@@ -1,0 +1,39 @@
+{
+  "super-butler": {
+    "name": "BattleStar 智能管家",
+    "desc": "多设备任务编排 · 自主大脑 · 长期目标与每日复盘（本系统）"
+  },
+  "ai-corruption": {
+    "name": "反腐AI · 马来西亚版",
+    "desc": "MyProcurement 3.4 万条真实合约看板 + 四语 + 分享工作室",
+    "repo": "https://github.com/andrewngg/ai-corruption-mys-vercel",
+    "url": "https://ai-corruption-mys.vercel.app"
+  },
+  "malay-practice": {
+    "name": "MalayPro 马来文场景练习",
+    "desc": "商用马来文 L1–L4 分级场景练习 APK，含 FSI 快速练习",
+    "repo": "https://github.com/andrewngg/apk-ai-public-speaking"
+  },
+  "fsi": {
+    "name": "FSI 快速练习",
+    "desc": "200 词 · 每天 10 分钟 · 间隔复习的马来文反射训练"
+  },
+  "job-seeker": {
+    "name": "求职助手",
+    "desc": "职位匹配 · 简历与申请跟进"
+  },
+  "job_seeker": {
+    "name": "求职助手",
+    "desc": "职位匹配 · 简历与申请跟进"
+  },
+  "family-location-reporter": {
+    "name": "omta 家人定位",
+    "desc": "老人手机低频定位上报 + 轨迹看板（数据入私有仓库）",
+    "repo": "https://github.com/andrewngg/family-location-reporter",
+    "url": "https://elderly-route-map.vercel.app"
+  },
+  "SupportOS": {
+    "name": "Support OS 团队",
+    "desc": "Support OS 团队支持与协作任务"
+  }
+}

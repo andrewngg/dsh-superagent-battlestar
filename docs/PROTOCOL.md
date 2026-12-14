@@ -191,6 +191,10 @@ Body: `{ ok:true|false, output?:{ text?, markdown?, artifacts?:[{name,url?,path?
   - **指令点名设备优先**：若 `instruction` 里直接点名了某台设备（昵称/名称/名称片段/tags/id，如「用 mika 工作机」「交给手机跑」，且处于路由语境、非否定句），Hub 会把它的 `deviceId` 当作硬指定并写入一条 `routing` 事件，覆盖 body 里的 `requirements.deviceId`（规则见 `docs/ARCHITECTURE.md` 3.3.0）。`POST /api/tasks/:id/follow-up` 命中点名时不再继承源任务的 `deviceId`/`model`/`skills`/`tags` 硬约束，只带本步骤显式 requirements 与项目上下文；未命中时维持原有继承行为。
   - `priority`: 0-9，默认 5；`timeoutSec`: 30-3600，默认 300；`maxAttempts`: 1-3，默认 2。
   - 创建后立即路由；若无匹配设备，任务留在 `queued` 并记录原因，之后设备上线/能力变化时自动重新路由；若硬指定的点名设备离线，则排队并写明「指定设备「…」离线，已排队等待上线」。
+- `GET /api/projects` → `{ projects:[Project], file, generatedAt }`（管理员令牌）
+  - 项目不是独立实体：Hub 按任务 `requirements.project` 与长期目标 `project` 里出现过的值聚合，字段 `{ key, name, desc, repo, url, tasks, active, completed, failed, goals, lastAt, latest }`，按最近活动倒序。
+  - 展示名/描述/仓库先读仓库内置默认表 `hub/defaults/projects.json`（入库），再用 `<dataDir>/projects.json` 覆盖（该文件 gitignore，适合写本机专属项目）；返回的 `file` 就是可覆盖文件的绝对路径。
+  - 控制台「项目」分类用它渲染卡片；卡片「新建任务」会切到「任务 → 指令」并把项目填进表单。
 - `GET /api/tasks?status=&deviceId=&limit=100&includeTrashed=1` → `{ tasks:[Task] }`
   - 默认排除已归档与回收站任务；`includeTrashed=1` 时列表包含回收站任务（`task.trashed=true`）。
 - `GET /api/tasks/:id` → `{ task:Task }`

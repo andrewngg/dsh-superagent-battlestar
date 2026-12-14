@@ -9,6 +9,7 @@
  * 手机提示音：taskSoundEnabled；false = 静音模式（任务开始/完成不在 APK 上响铃，免打扰模式始终静音）。
  * 设备心跳间隔：heartbeatIntervalMs（5000–300000，默认 30000）；随心跳/注册响应下发给设备代理，
  * 设备下一次心跳就按新间隔运行，Hub 的离线判定阈值同步放宽到「间隔 × 3」。
+ * 媒体专机：mediaDeviceId；生图/生视频任务集中派到这台设备，空字符串表示按 ComfyUI/GPU 标签自动挑选。
  */
 
 const fs = require('node:fs');
@@ -17,12 +18,14 @@ const path = require('node:path');
 const DEFAULT_SETTINGS = Object.freeze({
   language: 'zh-CN',
   mainDeviceId: '',
+  mediaDeviceId: '',
   taskSoundEnabled: true,
   heartbeatIntervalMs: 30000,
 });
 const SUPPORTED_LANGUAGES = Object.freeze(['zh-CN', 'en']);
 const LANGUAGE_LABELS = Object.freeze({ 'zh-CN': '简体中文', en: 'English' });
 const MAX_MAIN_DEVICE_ID_LENGTH = 120;
+const MAX_MEDIA_DEVICE_ID_LENGTH = 120;
 const HEARTBEAT_INTERVAL_MIN_MS = 5000;
 const HEARTBEAT_INTERVAL_MAX_MS = 300000;
 
@@ -57,6 +60,21 @@ function normalizeMainDeviceId(value, fallback = DEFAULT_SETTINGS.mainDeviceId) 
 
 function assertMainDeviceId(value) {
   return normalizeMainDeviceId(value, '');
+}
+
+/** 媒体专机 id：允许空字符串（按 ComfyUI/GPU 标签自动挑选）；仅裁剪空白与长度。 */
+function normalizeMediaDeviceId(value, fallback = DEFAULT_SETTINGS.mediaDeviceId) {
+  if (value === undefined) return fallback;
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text) return '';
+  if (text.length > MAX_MEDIA_DEVICE_ID_LENGTH) {
+    throw new Error(`mediaDeviceId 最多 ${MAX_MEDIA_DEVICE_ID_LENGTH} 字符`);
+  }
+  return text;
+}
+
+function assertMediaDeviceId(value) {
+  return normalizeMediaDeviceId(value, '');
 }
 
 /** 手机提示音开关：布尔值；持久化损坏时静默回退默认值。 */
@@ -105,6 +123,9 @@ function mergeSettings(base, patch) {
   if (patch && typeof patch === 'object' && patch.mainDeviceId !== undefined) {
     next.mainDeviceId = normalizeMainDeviceId(patch.mainDeviceId, next.mainDeviceId);
   }
+  if (patch && typeof patch === 'object' && patch.mediaDeviceId !== undefined) {
+    next.mediaDeviceId = normalizeMediaDeviceId(patch.mediaDeviceId, next.mediaDeviceId);
+  }
   if (patch && typeof patch === 'object' && patch.taskSoundEnabled !== undefined) {
     next.taskSoundEnabled = normalizeTaskSoundEnabled(patch.taskSoundEnabled, next.taskSoundEnabled);
   }
@@ -149,12 +170,15 @@ module.exports = {
   SUPPORTED_LANGUAGES,
   LANGUAGE_LABELS,
   MAX_MAIN_DEVICE_ID_LENGTH,
+  MAX_MEDIA_DEVICE_ID_LENGTH,
   HEARTBEAT_INTERVAL_MIN_MS,
   HEARTBEAT_INTERVAL_MAX_MS,
   normalizeLanguage,
   assertLanguage,
   normalizeMainDeviceId,
   assertMainDeviceId,
+  normalizeMediaDeviceId,
+  assertMediaDeviceId,
   normalizeTaskSoundEnabled,
   assertTaskSoundEnabled,
   normalizeHeartbeatIntervalMs,

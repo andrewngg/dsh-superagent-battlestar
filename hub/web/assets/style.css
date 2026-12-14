@@ -985,6 +985,40 @@ kbd {
 .field-hint { font-size: 10.5px; color: var(--text-mute); }
 .field-row .field { margin-top: 11px; }
 
+/* 项目字段：输入框 + 可搜索下拉建议（select2 式组合框；也可直接输入新项目名）。 */
+.combo { position: relative; }
+.combo input { width: 100%; }
+.combo-menu {
+  position: absolute;
+  z-index: 60;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  max-height: 236px;
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  box-shadow: var(--shadow-card);
+}
+.combo-option {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.combo-option .combo-name { font-size: 12.5px; color: var(--text); }
+.combo-option .combo-key { flex: none; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-mute); }
+.combo-option:hover,
+.combo-option.is-active { background: rgba(148, 163, 255, 0.12); }
+.combo-empty { padding: 7px 9px; font-size: 11.5px; line-height: 1.6; color: var(--text-mute); }
+
 select, input[type="text"], input[type="password"], input[type="time"], input[type="number"] {
   width: 100%;
   height: 36px;
@@ -4230,13 +4264,6 @@ select:focus, input:focus { outline: none; border-color: rgba(124, 140, 255, 0.6
   background: linear-gradient(180deg, rgba(28, 36, 66, 0.76), rgba(13, 18, 36, 0.9));
   transform: translateY(-1px);
 }
-/* 外部跳转卡片（如「家人位置」页）：外观与 quick-nav-card 一致，但去掉链接下划线。 */
-a.quick-nav-ext {
-  text-decoration: none;
-}
-a.quick-nav-ext:hover {
-  text-decoration: none;
-}
 .quick-nav-icon {
   display: inline-flex;
   align-items: center;
@@ -4625,6 +4652,35 @@ a.quick-nav-ext:hover {
 .panel-head-actions { display: flex; align-items: center; gap: 8px; }
 @media (max-width: 720px) {
   .decisions-summary { margin-bottom: 10px; }
+}
+
+/* 项目页：每个开发过的项目一张卡片，可一键把项目带进指令表单。 */
+.projects-summary { margin: 2px 0 12px; font-size: 12px; color: var(--text-mute); }
+.projects-summary[hidden] { display: none; }
+.project-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+.project-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid rgba(124, 140, 255, 0.16);
+  border-radius: var(--radius-md, 12px);
+  background: linear-gradient(180deg, rgba(28, 36, 66, 0.5), rgba(13, 18, 36, 0.72));
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+.project-card:hover { border-color: rgba(124, 140, 255, 0.36); transform: translateY(-1px); }
+.project-card-head { display: flex; flex-direction: column; gap: 3px; }
+.project-name { margin: 0; font-size: 14px; font-weight: 650; }
+.project-key { font-family: var(--mono, ui-monospace, monospace); font-size: 10.5px; color: var(--text-mute); word-break: break-all; }
+.project-desc { margin: 0; font-size: 12px; line-height: 1.55; color: var(--text-mute); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.project-stats { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; font-size: 11px; color: var(--text-mute); }
+.project-stat { display: inline-flex; align-items: baseline; gap: 4px; }
+.project-stat strong { font-size: 13px; color: var(--text); font-weight: 650; }
+.project-last { margin-left: auto; font-size: 10.5px; }
+.project-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+@media (max-width: 720px) {
+  .project-cards { grid-template-columns: 1fr; }
+  .project-last { margin-left: 0; }
 }
 
 /* ==================================================================

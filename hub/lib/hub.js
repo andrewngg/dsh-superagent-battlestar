@@ -18,6 +18,11 @@ const { writeTaskRecord, writeTaskIndex } = require('./task-record');
 const preflight = require('./preflight');
 const { resolveDeviceMention } = require('./device-mention');
 const {
+  isMediaGenerationInstruction,
+  isGenericDeviceAlias,
+  pickMediaDevice,
+} = require('./media-routing');
+const {
   looksLikePcOnlyInstruction,
   pcOnlyReason,
   pcOnlyCommandReason,
@@ -36,6 +41,7 @@ const {
   assertHeartbeatIntervalMs,
   assertLanguage,
   assertMainDeviceId,
+  assertMediaDeviceId,
   assertTaskSoundEnabled,
   mergeSettings,
   readSettings,
@@ -140,6 +146,7 @@ const {
   reminderToJson,
   restoreReminder,
 } = require('./reminders');
+const projects = require('./projects');
 const {
   MAX_REVIEW_NOTES,
   brainReviewNotes,
@@ -577,8 +584,6 @@ class Hub {
     this.taskEventLimit = util.clampInt(options.taskEventLimit, 100, 10, 500);
     this.silent = options.silent === true;
     this.maxCommandsPerDevice = 200;
-    // 位置上报：每个设备保留最近 N 条位置记录（环形裁剪）。默认 200 条，够回看一天轨迹。
-    this.locationHistoryCap = util.clampInt(options.locationHistoryCap, 200, 1, 5000);
     // 任务执行记录（Markdown）：默认写到 <dataDir>/task-records，便于 backtrace；
     // 真实入口 hub/server.js 会覆盖为仓库根目录的 task-records/（已 gitignore）。
     this.recordDir = path.resolve(
@@ -683,8 +688,6 @@ class Hub {
     this.devices = new Map();
     this.tasks = new Map();
     this.events = [];
-    // 位置上报：deviceId -> { latest: {...}|null, history: [{...}, ...] }（随 state.json 持久化）。
-    this.locationReports = new Map();
     this.sseClients = new Set();
     this._timers = new Map(); // taskId -> { ack?: Timeout, timeout?: Timeout }
     this._sockets = new Set();
@@ -798,9 +801,6 @@ class Hub {
       }
     }
     this.events = util.arr(savedObj.events).slice(-this.eventLimit);
-    // 位置上报：容错恢复（损坏/缺失视为空），只保留仍存在的设备，并按上限裁剪。
-    this.locationReports = this._restoreLocationReports(savedObj.locations);
-
     // 管家心路：恢复日志；首次运行时用已有任务/大脑决策回填当天记录（只回填一次）。
     if (savedObj.journal) this.journal = restoreJournal(savedObj.journal);
     this._seedJournalFromHistory();
@@ -1092,11 +1092,6 @@ class Hub {
       reviewNotes: this.reviewNotes.map((note) => reviewNoteToJson(note)),
       nightlyReview: { ...this.nightlyReview },
       events: this.events.slice(-this.eventLimit),
-      locations: [...this.locationReports.values()].map((entry) => ({
-        deviceId: entry.deviceId,
-        latest: entry.latest || null,
-        history: entry.history,
-      })),
     };
   }
 
@@ -1756,9 +1751,9 @@ class Hub {
   }
 
   /**
-   * 更新系统设置（language / mainDeviceId / taskSoundEnabled / heartbeatIntervalMs）。
-   * @param {{language?: string, mainDeviceId?: string, taskSoundEnabled?: boolean, heartbeatIntervalMs?: number}} patch
-   * @returns {{language:string, mainDeviceId:string, taskSoundEnabled:boolean, heartbeatIntervalMs:number}}
+   * 更新系统设置（language / mainDeviceId / mediaDeviceId / taskSoundEnabled / heartbeatIntervalMs）。
+   * @param {{language?: string, mainDeviceId?: string, mediaDeviceId?: string, taskSoundEnabled?: boolean, heartbeatIntervalMs?: number}} patch
+   * @returns {{language:string, mainDeviceId:string, mediaDeviceId:string, taskSoundEnabled:boolean, heartbeatIntervalMs:number}}
    */
   updateSettings(patch = {}) {
     const input = util.isPlainObject(patch) ? patch : {};
@@ -1779,6 +1774,17 @@ class Hub {
       // 指定的主设备必须已注册（空字符串表示自动使用本机）。
       if (next.mainDeviceId && !this.devices.has(next.mainDeviceId)) {
         throw badRequest(`主设备不存在：${next.mainDeviceId}`);
+      }
+    }
+    if (input.mediaDeviceId !== undefined) {
+      try {
+        next.mediaDeviceId = assertMediaDeviceId(input.mediaDeviceId);
+      } catch (err) {
+        throw badRequest(err.message);
+      }
+      // 指定的媒体专机必须已注册（空字符串表示按 ComfyUI/GPU 标签自动挑选）。
+      if (next.mediaDeviceId && !this.devices.has(next.mediaDeviceId)) {
+        throw badRequest(`媒体专机不存在：${next.mediaDeviceId}`);
       }
     }
     if (input.taskSoundEnabled !== undefined) {
@@ -5734,141 +5740,6 @@ class Hub {
     this.log('info', `已通知设备重启代理：${device.id}`);
     return { ok: true, commandId: command.id };
   }
-  // ---------------------------------------------------------------- 位置上报（老年定位）
-  // 设备（定位上报 APK）以普通 BattleStar 设备身份注册，周期性 POST /api/devices/:id/location，
-  // 控制台/家属读取最新位置与轨迹。控制台也可下发 request_location 命令让设备立即报一次。
-
-  /** 从持久化结构恢复位置上报：容错 + 只保留仍存在的设备 + 按上限裁剪。 */
-  _restoreLocationReports(raw) {
-    const cap = this.locationHistoryCap;
-    const map = new Map();
-    for (const item of util.arr(raw)) {
-      if (!util.isPlainObject(item)) continue;
-      const deviceId = util.str(item.deviceId, 120);
-      if (!deviceId || !this.devices.has(deviceId)) continue;
-      const latest = util.isPlainObject(item.latest) ? this._normalizeLocationRecord(item.latest, deviceId) : null;
-      let history = util.arr(item.history)
-        .filter((rec) => util.isPlainObject(rec))
-        .map((rec) => this._normalizeLocationRecord(rec, deviceId))
-        .filter(Boolean);
-      if (latest) {
-        // latest 不在 history 里就补进去（保持「最新一定在轨迹里」）。
-        if (!history.some((rec) => rec && rec.id === latest.id)) history.push(latest);
-      }
-      if (history.length > cap) history = history.slice(history.length - cap);
-      map.set(deviceId, { deviceId, latest, history });
-    }
-    return map;
-  }
-
-  /** 归一化一条位置记录（丢弃非法字段，限定大小）。 */
-  _normalizeLocationRecord(rec, deviceId) {
-    if (!rec || rec.lat === undefined || rec.lng === undefined) return null;
-    const lat = Number(rec.lat);
-    const lng = Number(rec.lng);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-    const out = {
-      id: util.str(rec.id, 64) || util.generateToken('loc'),
-      deviceId,
-      lat: Math.max(-90, Math.min(90, lat)),
-      lng: Math.max(-180, Math.min(180, lng)),
-      accuracy: Number.isFinite(Number(rec.accuracy)) ? Math.max(0, Number(rec.accuracy)) : null,
-      battery: Number.isFinite(Number(rec.battery)) ? Number(rec.battery) : null,
-      wifi: util.arr(rec.wifi)
-        .filter((w) => util.isPlainObject(w))
-        .map((w) => ({
-          ssid: util.str(w.ssid, 64) || '',
-          rssi: Number.isFinite(Number(w.rssi)) ? Number(w.rssi) : null,
-          bssid: util.str(w.bssid, 32) || '',
-        }))
-        .slice(0, 20),
-      at: util.str(rec.at, 40) || protocol.nowIso(),
-    };
-    return out;
-  }
-
-  /** 记录一条位置上报（来自设备或管理端），广播 SSE 并排定持久化。 */
-  recordLocation(deviceId, body, remoteAddress) {
-    const device = this.getDevice(deviceId);
-    if (!device) throw notFound('设备不存在');
-    const record = this._normalizeLocationRecord(
-      util.isPlainObject(body) ? body : {},
-      deviceId,
-    );
-    if (!record) throw badRequest('位置上报缺少有效经纬度（lat/lng）');
-    record.accuracy = record.accuracy !== null ? record.accuracy : Number.isFinite(Number(body && body.accuracy)) ? Number(body.accuracy) : null;
-    record.battery = Number.isFinite(Number(body && body.battery)) ? Number(body.battery) : record.battery;
-    record.remoteAddress = remoteAddress || '';
-    const entry = this.locationReports.get(deviceId) || { deviceId, latest: null, history: [] };
-    entry.latest = record;
-    entry.history.push(record);
-    if (entry.history.length > this.locationHistoryCap) {
-      entry.history.splice(0, entry.history.length - this.locationHistoryCap);
-    }
-    this.locationReports.set(deviceId, entry);
-    this.touch(device);
-    this.schedulePersist();
-    this.broadcast('location', {
-      deviceId,
-      location: record,
-      historyCount: entry.history.length,
-      hubTime: protocol.nowIso(),
-    });
-    return { ok: true, id: record.id, location: record };
-  }
-
-  /** 读取某设备的位置上报视图（控制台 / API）。 */
-  getLocation(deviceId) {
-    const device = this.getDevice(deviceId);
-    if (!device) throw notFound('设备不存在');
-    const entry = this.locationReports.get(deviceId);
-    return {
-      deviceId,
-      name: device.name || '',
-      nickname: device.nickname || '',
-      online: device.online,
-      lastSeenAt: device.lastSeenAt || null,
-      latest: entry ? entry.latest : null,
-      history: entry ? entry.history.slice() : [],
-    };
-  }
-
-  /** 所有有位置上报的设备（控制台「位置」页用）。 */
-  getLatestLocations() {
-    const out = [];
-    for (const [deviceId] of this.locationReports) {
-      if (!this.devices.has(deviceId)) continue;
-      const view = this.getLocation(deviceId);
-      out.push({
-        deviceId,
-        name: view.name,
-        nickname: view.nickname,
-        online: view.online,
-        lastSeenAt: view.lastSeenAt,
-        latest: view.latest,
-        historyCount: view.history.length,
-      });
-    }
-    out.sort((a, b) => String(b.lastSeenAt || '').localeCompare(String(a.lastSeenAt || '')));
-    return out;
-  }
-
-  /** 下发「立即报一次位置」命令（设备长轮询 commands 收到后即时上报）。 */
-  requestLocationNow(device) {
-    if (!device) throw notFound('设备不存在');
-    if (!device.online) throw conflict('设备不在线，无法请求立即上报');
-    const command = {
-      id: util.generateToken('cmd'),
-      type: 'request_location',
-      payload: { at: protocol.nowIso() },
-      at: protocol.nowIso(),
-    };
-    this.enqueueCommand(device, command);
-    this.touch(device);
-    this.schedulePersist();
-    return { ok: true, commandId: command.id };
-  }
-
   takeCommands(device, limit) {
     if (!device.commands.length) return [];
     return device.commands.splice(0, Math.max(1, limit));
@@ -6095,6 +5966,36 @@ class Hub {
       if (configured && !configured.disabled) return configured;
     }
     return this._localDevice();
+  }
+
+  /**
+   * 媒体专机（生图/生视频）：
+   * 1. settings.mediaDeviceId 显式指定；
+   * 2. 否则按设备标签/名称自动挑（ComfyUI、视频生成、生图、GPU），在线优先。
+   * 没有合适的机器时返回 null，任务按普通路由走，不会因此被锁死。
+   */
+  _mediaDevice() {
+    return pickMediaDevice(this.devices.values(), this.settings.mediaDeviceId || '');
+  }
+
+  /**
+   * 生图/生视频任务的专机锁定：指令有媒体生成意图、且没有点名另一台具体设备时，
+   * 强制派到媒体专机。返回 null 表示不做覆盖。
+   * @param {object} task
+   * @param {{matchedText?: string}|null} mention
+   * @param {{ignoreMediaRouting?: boolean}} internal
+   */
+  _resolveMediaRoute(task, mention, internal = {}) {
+    if (internal && internal.ignoreMediaRouting) return null;
+    if (!task || !isMediaGenerationInstruction(task.instruction)) return null;
+    // 只有明确点名了「具体某台设备」时才尊重用户；「本机/电脑」这种泛称不算。
+    if (mention && mention.matchedText && !isGenericDeviceAlias(mention.matchedText)) return null;
+    const device = this._mediaDevice();
+    if (!device) return null;
+    if (task.requirements && task.requirements.deviceId === device.id) return null;
+    const configuredId = util.str(this.settings.mediaDeviceId, 120);
+    const reason = configuredId === device.id ? '系统设置指定' : '按 ComfyUI/GPU 标签自动选择';
+    return { device, reason };
   }
 
   /** 手机类设备（Android/iOS）：只能执行手机 App 操作，不能跑电脑侧命令。 */
@@ -6539,6 +6440,18 @@ class Hub {
           : `长期目标「${goalDisplayName(goalPin)}」固定工作机「${pinLabel}」→ 锁定`,
       });
     }
+    // 生图/生视频任务集中在「媒体专机」上跑（默认带 ComfyUI/GPU 的那台）。
+    // 指令里写「本机」这类泛称不算点名，媒体任务仍应改派专机；只有点名具体设备才尊重用户。
+    const mediaRoute = this._resolveMediaRoute(task, mention, internal);
+    if (mediaRoute) {
+      const previousDeviceId = task.requirements.deviceId || null;
+      task.requirements = { ...task.requirements, deviceId: mediaRoute.device.id };
+      task.events.push({
+        at: protocol.nowIso(),
+        type: 'media-route',
+        message: `${previousDeviceId ? '生图/生视频任务改派' : '生图/生视频任务锁定'}媒体专机「${deviceDisplayName(mediaRoute.device)}」（${mediaRoute.reason}）`,
+      });
+    }
     if (pcOnlyReasonText && !phoneFileRefOnly && !internal.noHostGuard) {
       const currentDevice = task.requirements.deviceId ? this.devices.get(task.requirements.deviceId) : null;
       if (!currentDevice || this._isPhoneDevice(currentDevice)) {
@@ -6793,6 +6706,21 @@ class Hub {
             : {}),
         },
       })),
+    };
+  }
+
+  /**
+   * 项目一览（GET /api/projects）：按任务的 requirements.project 与目标的 project 聚合，
+   * 再叠加 hub/data/projects.json 里的展示元数据（可选）。
+   */
+  projectsView() {
+    const registry = projects.loadRegistry(this.dataDir);
+    const tasks = Array.from(this.tasks.values());
+    const goals = Array.from(this.goals.values());
+    return {
+      projects: projects.buildProjects({ tasks, goals, registry }),
+      file: projects.registryPath(this.dataDir),
+      generatedAt: new Date().toISOString(),
     };
   }
 

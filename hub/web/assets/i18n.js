@@ -720,11 +720,8 @@
   /** 既有界面的「中文原文 → English」短语表（运行时按文本节点/属性精确匹配）。 */
   const PHRASES = {
     en: {
-      /* ---------- 家人位置（快速入口） ---------- */
-      '家人位置': 'Family location',
-      '定位上报 · 轨迹 · 电量 / Wi-Fi': 'Location reports · track · battery / Wi-Fi',
+      /* ---------- 概览快速入口 ---------- */
       '查看': 'View',
-      '在页面内查看上报设备': 'View reporting devices on the page',
       /* ---------- 连接页 ---------- */
       '多设备智能管家': 'Multi-device AI butler',
       '家庭 AI 中枢': 'Home AI hub',
@@ -818,6 +815,13 @@
       '可多选': 'Multi-select',
       '项目（可选）': 'Project (optional)',
       '项目名或绝对路径，决定 Hermes 会话归属': 'Project name or absolute path — decides Hermes session ownership',
+      '选择已有项目，或输入新项目名': 'Pick an existing project or type a new name',
+      '下拉选择已有项目，也可直接输入新项目名；从项目卡片点「新建任务」会自动填好。':
+        'Pick an existing project from the list or type a new name. “New task” on a project card pre-fills this field.',
+      '项目列表加载中…': 'Loading projects…',
+      '还没有已有项目，直接输入新项目名即可': 'No projects yet — just type a new project name',
+      '输入项目名，或从上方选择已有项目': 'Type a project name, or pick one above',
+      '也可直接输入新项目名，回车即可创建': 'Or type a new project name and press Enter to create it',
       '优先级': 'Priority',
       '超时': 'Timeout',
       '时长档位': 'Duration',
@@ -1826,6 +1830,16 @@
       '提示': 'Tip',
       '新任务': 'New task',
       '新建任务': 'New task',
+      /* ---------- 项目页 ---------- */
+      '项目': 'Projects',
+      '开发过的项目与项目任务': 'Projects and their tasks',
+      '卡片按最近活动排序；点「新建任务」会把项目填进指令表单。': 'Sorted by recent activity — “New task” fills the project into the composer.',
+      '还没有项目描述': 'No description yet',
+      '还没有项目': 'No projects yet',
+      '在「任务 → 指令」里填写项目名发过任务后，这里会自动出现项目卡片。': 'Send one task with a project name under Tasks → Command and it shows up here as a card.',
+      '仓库': 'Repo',
+      '重新拉取项目列表': 'Re-fetch the project list',
+      '打开': 'Open',
       '无动作': 'No action',
       '无匹配设备': 'No matching device',
       '未执行': 'Not run',
@@ -1833,6 +1847,16 @@
       '正在载入大脑设置…': 'Loading brain settings…',
       '没有单独设置的动作用这个模式': 'Actions without a specific mode use this one',
       '派发与母机': 'Dispatching & main machine',
+      '媒体专机': 'Media machine',
+      '媒体专机（生图/生视频）': 'Media machine (image/video generation)',
+      '生图/生视频任务（即梦、可灵、ComfyUI、图生视频等）统一派到这台设备；指令里写「本机」也不会落在母机上。只有明确点名另一台设备时才按指令走。':
+        'Image/video generation tasks (Jimeng, Kling, ComfyUI, image-to-video and so on) all go to this device; writing "local machine" in the instruction will not send them to the main machine. Only naming another device explicitly overrides this.',
+      '「自动」= 选一台带 ComfyUI / 视频生成 / 生图 / GPU 标签的桌面设备（在线优先），例如 Peasant 主机。':
+        '"Auto" picks a desktop device tagged ComfyUI / video generation / image generation / GPU (online first), for example the Peasant host.',
+      '自动（按 ComfyUI/GPU 标签挑选）': 'Auto (pick by ComfyUI/GPU tags)',
+      '媒体专机已更新：生图/生视频任务都会派到这台设备': 'Media machine updated: image/video generation tasks will use this device',
+      '媒体专机已改为自动挑选': 'Media machine switched back to auto selection',
+      '保存媒体专机设置失败': 'Failed to save the media machine setting',
       '添加': 'Add',
       '端点': 'Endpoint',
       '等': 'etc.',
@@ -1933,6 +1957,7 @@
   /** 动态文本模式（中文 → English），用于带数字的时长/时间/计数等。 */
   const PATTERNS = [
     [/^刚刚$/, 'just now'],
+    [/^没有匹配项目：直接回车创建「(.+)」$/, 'No matching project — press Enter to create “$1”'],
     [/^单次执行上限 (\d+) 分钟$/, 'Max run $1 min'],
     [/^(\d+) 秒前$/, '$1s ago'],
     [/^(\d+) 分钟前$/, '$1m ago'],
@@ -1958,6 +1983,9 @@
     [/^(\d+) 个未完成$/, '$1 open'],
     [/^(\d+) 个启用$/, '$1 enabled'],
     [/^项目 (.+)$/, 'Project $1'],
+    [/^(\d+) 个项目 · 进行中任务 (\d+) 个$/, '$1 project(s) · $2 task(s) in progress'],
+    [/^(\d+) 个项目$/, '$1 project(s)'],
+    [/^最近 (.+前)$/, 'Last $1'],
     [/^(\d+) 个设备$/, '$1 device(s)'],
     [/^(\d+) 台在线 · 共 (\d+) 台注册$/, '$1 online · $2 registered'],
     [/^(\d+) 台在线 · 共 (\d+) 台注册 · (\d+) 台需关注$/, '$1 online · $2 registered · $3 need attention'],

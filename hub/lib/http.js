@@ -996,6 +996,13 @@ async function handleRequest(hub, req, res) {
     throw notFound('接口不存在');
   }
 
+  // 项目一览：GET /api/projects（只读聚合，供 Web「项目」页用）。
+  if (pathname === '/api/projects') {
+    requireAdmin(hub, req, url);
+    if (method !== 'GET') throw notFound('接口不存在');
+    return sendJson(res, 200, hub.projectsView());
+  }
+
   // 多 Git 账号：GET 列表（token 隐藏），PUT 整体保存（token 留空 = 保留原值）。
   if (pathname === '/api/git/accounts') {
     requireAdmin(hub, req, url);
@@ -1189,16 +1196,6 @@ async function handleRequest(hub, req, res) {
     throw notFound('接口不存在');
   }
 
-  // 位置总览（控制台「位置」页）：列出所有已上报位置的设备及其最新位置。
-  if (pathname === '/api/location') {
-    requireAdmin(hub, req, url);
-    if (method !== 'GET') throw notFound('接口不存在');
-    return sendJson(res, 200, {
-      locations: hub.getLatestLocations(),
-      hubTime: protocol.nowIso(),
-    });
-  }
-
   if (pathname.startsWith('/api/')) throw notFound('接口不存在');
 
   const served = await serveStatic(hub, req, res, pathname);
@@ -1337,27 +1334,6 @@ async function handleDeviceScoped(hub, req, res, url, method, deviceId, rest) {
     await readJsonBody(req);
     hub.removeDevice(device, 'device unregistered');
     return sendJson(res, 200, { ok: true });
-  }
-
-  // 位置上报：设备（定位 APK）以自身设备令牌上报；管理端可读取。
-  if (rest === 'location') {
-    if (method === 'POST') {
-      const body = await readJsonBody(req);
-      const result = hub.recordLocation(deviceId, body, peerAddress(req));
-      return sendJson(res, 200, { ok: true, ...result, hubTime: protocol.nowIso() });
-    }
-    if (method === 'GET') {
-      return sendJson(res, 200, { ...hub.getLocation(deviceId), hubTime: protocol.nowIso() });
-    }
-    throw notFound('接口不存在');
-  }
-
-  // 请求设备「立即报一次位置」（仅管理端）：下发 request_location 命令，设备长轮询收到后即时上报。
-  if (rest === 'location/ping') {
-    requireAdmin(hub, req, url);
-    if (method !== 'POST') throw notFound('接口不存在');
-    const result = hub.requestLocationNow(device);
-    return sendJson(res, 200, { ...result, hubTime: protocol.nowIso() });
   }
 
   const taskAction = TASK_ACTION_RE.exec(rest);

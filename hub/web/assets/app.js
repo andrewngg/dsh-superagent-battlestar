@@ -119,14 +119,14 @@
   const planStrategyLabel = (plan) => (plan && PLAN_STRATEGY_LABEL[plan.strategy]) || '';
   /**
    * 主页分类（桌面顶部分类导航与手机底部导航共用同一套状态）：
-   * overview=概览 / tasks=任务指令 / brain=大脑（card=自主大脑、journal=心路、brainstorm=头脑风暴）
+   * overview=概览 / projects=项目 / tasks=任务指令 / brain=大脑（card=自主大脑、journal=心路、brainstorm=头脑风暴）
    * / goals=目标 / reminders=提醒 / developer=开发 / settings=设置（桌面端改为设置抽屉）。
    */
-  const CATS = ['overview', 'tasks', 'brain', 'goals', 'reminders', 'developer', 'settings'];
+  const CATS = ['overview', 'tasks', 'projects', 'brain', 'goals', 'reminders', 'developer', 'settings'];
   const DEFAULT_CAT = 'overview';
   const BRAIN_VIEWS = ['card', 'journal', 'brainstorm'];
   /** 旧 hash / 旧调用名 → 新分类；journal、brainstorm 归入大脑分类。 */
-  const TAB_ALIASES = { status: 'overview', command: 'tasks', journal: 'brain', brainstorm: 'brain', mind: 'brain' };
+  const TAB_ALIASES = { status: 'overview', command: 'tasks', journal: 'brain', brainstorm: 'brain', mind: 'brain', project: 'projects', repo: 'projects' };
   function normalizeTab(raw) {
     const value = String(raw == null ? '' : raw).trim().toLowerCase();
     if (Object.prototype.hasOwnProperty.call(TAB_ALIASES, value)) return TAB_ALIASES[value];
@@ -443,6 +443,14 @@
     reviewNoteEditingId: '',
     taskFilter: 'active', // 默认筛选「进行中」
     tasksCollapsed: true,
+    /* 项目页：从 Hub 聚合的任务/目标项目列表 */
+    projects: [],
+    projectsFile: '',
+    projectsLoaded: false,
+    projectsLoading: false,
+    projectsError: '',
+    projectCursor: -1, // 项目下拉建议的键盘选中项（-1=没有）
+    projectCursorKey: '',
     selectedSkills: new Set(),
     pendingAttachments: [],
     followUpTaskId: null,
@@ -464,7 +472,7 @@
     poll: { timer: 0, inFlight: false },
     snapshotTimer: 0,
     relTimer: 0,
-    sigs: { stats: '', devices: '', tasks: '', composer: '', activity: '', settings: '', goals: '', reminders: '', attention: '', tasksAttention: '', decisions: '', policy: '', nightly: '', review: '', reviewNotes: '' },
+    sigs: { stats: '', devices: '', tasks: '', composer: '', activity: '', settings: '', goals: '', reminders: '', attention: '', tasksAttention: '', decisions: '', projects: '', policy: '', nightly: '', review: '', reviewNotes: '' },
     records: { items: [], total: 0, recordDir: '', q: '', status: '', loading: false, error: '', detail: null },
   };
   const taskNotifyState = new Map();
@@ -2846,8 +2854,12 @@
       upsertTask(task);
       state.sigs.stats = '';
       state.sigs.tasks = '';
+      // 项目页的统计（任务数/最近活动）随新任务变化，标记为需要重新聚合。
+      state.sigs.projects = '';
+      state.projectsLoaded = false;
       renderStats();
       renderTasks();
+      if (state.tab === 'projects') ensureProjectsLoaded(true);
       setRouteResult(task);
       textarea.value = '';
       if (projectInput) projectInput.value = '';
@@ -9458,11 +9470,36 @@
       stale.selected = true;
       mainSelect.appendChild(stale);
     }
+    // 媒体专机：生图/生视频任务集中派到这里（默认按 ComfyUI/GPU 标签自动挑选）。
+    const currentMedia = (state.settings && state.settings.mediaDeviceId) || '';
+    const mediaSelect = el('select', {
+      id: 'media-device',
+      className: 'settings-select',
+      attrs: { 'aria-label': '媒体专机（生图/生视频）' },
+    });
+    const mediaAuto = el('option', { value: '', text: '自动（按 ComfyUI/GPU 标签挑选）' });
+    if (!currentMedia) mediaAuto.selected = true;
+    mediaSelect.appendChild(mediaAuto);
+    for (const device of devices.filter((item) => !/^(android|ios)$/i.test(String(item.platform || '')))) {
+      const label = `${deviceDisplayName(device)}${device.disabled ? '（已禁用）' : ''}`;
+      const option = el('option', { value: device.id, text: label });
+      if (device.id === currentMedia) option.selected = true;
+      mediaSelect.appendChild(option);
+    }
+    if (currentMedia && !devices.some((device) => device.id === currentMedia)) {
+      const stale = el('option', { value: currentMedia, text: `未知设备（${currentMedia}）` });
+      stale.selected = true;
+      mediaSelect.appendChild(stale);
+    }
     const routingSection = el('section', { className: 'settings-section' },
       el('h3', { text: '派发与母机' }),
       el('p', { className: 'settings-note', text: '任务优先派给「项目上次成功执行的设备」，其次「同一线程上次执行的主机」，最后这台母机；母机离线或并发已满时任务会排队等待，不会改派给没有项目上下文的设备。显式指定设备（instructions 里的设备要求）仍然优先级最高。' }),
       el('div', { className: 'settings-actions' }, mainSelect),
       el('p', { className: 'settings-note', text: '「本机（自动识别）」= Hub 所在主机，或带「本机」标签的设备。选择后立即生效并写入 Hub 状态；任务失败后手动重试会继续留在原主机。' }),
+      el('h3', { text: '媒体专机' }),
+      el('p', { className: 'settings-note', text: '生图/生视频任务（即梦、可灵、ComfyUI、图生视频等）统一派到这台设备；指令里写「本机」也不会落在母机上。只有明确点名另一台设备时才按指令走。' }),
+      el('div', { className: 'settings-actions' }, mediaSelect),
+      el('p', { className: 'settings-note', text: '「自动」= 选一台带 ComfyUI / 视频生成 / 生图 / GPU 标签的桌面设备（在线优先），例如 Peasant 主机。' }),
     );
     wrap.appendChild(routingSection);
 
@@ -9571,6 +9608,11 @@
         void changeMainDevice(mainDevice.value);
         return;
       }
+      const mediaDevice = event.target.closest('#media-device');
+      if (mediaDevice) {
+        void changeMediaDevice(mediaDevice.value);
+        return;
+      }
       const select = event.target.closest('#system-language');
       if (!select || !I18N) return;
       void changeLanguage(select.value);
@@ -9623,6 +9665,19 @@
     } catch (err) {
       if (err.status === 401) handleAuthLost(err.message);
       else toast(err.message || '保存母机设置失败', 'error');
+    }
+  }
+
+  async function changeMediaDevice(deviceId) {
+    const target = typeof deviceId === 'string' ? deviceId : '';
+    try {
+      const res = await api('/api/settings', { method: 'PATCH', body: { mediaDeviceId: target } });
+      if (res && res.settings) state.settings = res.settings;
+      toast(target ? '媒体专机已更新：生图/生视频任务都会派到这台设备' : '媒体专机已改为自动挑选', 'success');
+      refreshSettings();
+    } catch (err) {
+      if (err.status === 401) handleAuthLost(err.message);
+      else toast(err.message || '保存媒体专机设置失败', 'error');
     }
   }
 
@@ -11800,6 +11855,8 @@
         state.remindersLoaded = false;
         ensureRemindersLoaded();
       }
+      // 概览快速入口要显示项目数量：刷新时顺带拉一次项目聚合（失败静默，不打断刷新）。
+      if (!state.projectsLoaded && !state.projectsLoading) ensureProjectsLoaded(false);
       if (showToast) toast('数据已刷新', 'success');
     } catch (err) {
       if (err.status === 401) handleAuthLost(err.message);
@@ -12788,6 +12845,266 @@
   }
 
   /** 概览「快速入口」上的数字/时间提示。 */
+  /* ==================================================================
+   * 项目：Hub 按任务的 requirements.project 与目标 project 聚合出的卡片页
+   * ================================================================== */
+  function ensureProjectsLoaded(force = false) {
+    if (!state.connected) return;
+    if (state.projectsLoading) return;
+    if (!force && state.projectsLoaded) return;
+    void loadProjects();
+  }
+
+  async function loadProjects({ silent = false } = {}) {
+    if (!state.connected || state.projectsLoading) return;
+    state.projectsLoading = true;
+    if (!silent) state.projectsError = '';
+    try {
+      const res = await api('/api/projects', { timeout: 15000 });
+      state.projects = arr(res && res.projects).filter((project) => project && project.key);
+      state.projectsFile = str(res && res.file);
+      state.projectsError = '';
+      state.projectsLoaded = true;
+    } catch (err) {
+      if (err.status === 401) {
+        handleAuthLost(err.message);
+        return;
+      }
+      state.projectsError = err.status === 404
+        ? '当前 Hub 暂不支持项目列表，请更新后端后再试。'
+        : (err.message || '项目载入失败');
+      state.projectsLoaded = true;
+    } finally {
+      state.projectsLoading = false;
+      state.sigs.projects = '';
+      renderProjects();
+      renderQuickNav();
+      // 项目下拉建议可能在加载完成前已打开：补一次渲染。
+      if (projectMenuOpen()) renderProjectMenu();
+    }
+  }
+
+  /** 项目卡片右下角的统计文案。 */
+  function projectStats(project) {
+    const stats = [
+      { label: '任务', value: Number(project.tasks) || 0 },
+      { label: '进行中', value: Number(project.active) || 0 },
+      { label: '目标', value: Number(project.goals) || 0 },
+    ];
+    return stats;
+  }
+
+  function renderProjects() {
+    const list = $('#project-cards');
+    if (!list) return;
+    const projects = arr(state.projects);
+    if (!state.projectsLoaded && !state.projectsLoading) {
+      setText('#projects-sub', '正在加载…');
+    } else if (state.projectsError) {
+      setText('#projects-sub', state.projectsError);
+    } else {
+      const active = projects.reduce((sum, project) => sum + (Number(project.active) || 0), 0);
+      setText('#projects-sub', projects.length
+        ? `${projects.length} 个项目 · 进行中任务 ${active} 个`
+        : '还没有项目');
+    }
+    const sig = JSON.stringify({
+      projects,
+      loaded: state.projectsLoaded,
+      error: state.projectsError,
+    });
+    if (sig === state.sigs.projects && list.childElementCount) return;
+    state.sigs.projects = sig;
+
+    list.replaceChildren();
+    const empty = $('#projects-empty');
+    if (empty) empty.hidden = projects.length > 0;
+    const summary = $('#projects-summary');
+    if (summary) {
+      summary.hidden = projects.length === 0;
+      summary.textContent = projects.length
+        ? '卡片按最近活动排序；点「新建任务」会把项目填进指令表单。'
+        : '';
+    }
+    if (!projects.length) return;
+
+    for (const project of projects) {
+      const head = el('div', { className: 'project-card-head' },
+        el('h3', { className: 'project-name', text: project.name || project.key }),
+        el('span', { className: 'project-key', text: project.key }),
+      );
+      const descText = project.desc || project.latest || '还没有项目描述';
+      const desc = el('p', {
+        className: 'project-desc',
+        text: descText,
+        title: project.latest ? `最近任务：${project.latest}` : '',
+      });
+      const stats = el('div', { className: 'project-stats' });
+      for (const stat of projectStats(project)) {
+        stats.appendChild(el('span', { className: 'project-stat' },
+          el('strong', { text: String(stat.value) }),
+          el('span', { text: stat.label }),
+        ));
+      }
+      if (project.lastAt) {
+        stats.appendChild(el('span', { className: 'project-last', text: `最近 ${fmtRel(project.lastAt)}` }));
+      }
+      const actions = el('div', { className: 'project-actions' },
+        el('button', {
+          type: 'button',
+          className: 'btn btn-primary btn-sm',
+          dataset: { projectCreate: project.key },
+          text: '新建任务',
+        }),
+      );
+      if (project.url) {
+        actions.appendChild(el('a', {
+          className: 'btn btn-ghost btn-sm',
+          href: project.url,
+          target: '_blank',
+          rel: 'noopener',
+          text: '打开',
+        }));
+      }
+      if (project.repo) {
+        actions.appendChild(el('a', {
+          className: 'btn btn-ghost btn-sm',
+          href: project.repo,
+          target: '_blank',
+          rel: 'noopener',
+          text: '仓库',
+        }));
+      }
+      list.appendChild(el('article', { className: 'project-card', dataset: { project: project.key } },
+        head, desc, stats, actions));
+    }
+  }
+
+  /** 从项目卡片发起任务：把项目填进指令表单，并切到「任务 → 指令」。 */
+  /* 项目字段：输入框 + 可搜索下拉建议（select2 式组合框；也可直接输入新项目名）。
+   * 数据来自 /api/projects 的聚合结果；选中建议时写入 key（保证同一项目不会被显示名拆成两份），
+   * 直接输入则原样提交，等于就地新建项目。 */
+  function projectMenuItems(filter = '') {
+    const needle = String(filter || '').trim().toLowerCase();
+    const list = arr(state.projects).filter((project) => project && project.key);
+    if (!needle) return list.slice(0, 30);
+    return list
+      .filter((project) => `${project.key} ${project.name || ''}`.toLowerCase().includes(needle))
+      .slice(0, 30);
+  }
+
+  function projectMenuOpen() {
+    const menu = $('#req-project-menu');
+    return Boolean(menu) && menu.hidden === false;
+  }
+
+  function closeProjectMenu() {
+    const menu = $('#req-project-menu');
+    const input = $('#req-project');
+    if (menu) {
+      menu.hidden = true;
+      menu.replaceChildren();
+    }
+    if (input) input.setAttribute('aria-expanded', 'false');
+    state.projectCursor = -1;
+  }
+
+  function projectMenuRow(project) {
+    return el('li', {
+      className: 'combo-option' + (project.key === state.projectCursorKey ? ' is-active' : ''),
+      role: 'option',
+      dataset: { projectKey: project.key },
+      title: project.key,
+    },
+      el('span', { className: 'combo-name', text: project.name || project.key }),
+      el('span', { className: 'combo-key', text: project.key }),
+    );
+  }
+
+  function renderProjectMenu() {
+    const menu = $('#req-project-menu');
+    const input = $('#req-project');
+    if (!menu || !input) return;
+    const items = projectMenuItems(input.value);
+    const rows = [];
+    if (!state.projectsLoaded && !items.length) {
+      rows.push(el('li', {
+        className: 'combo-empty',
+        text: state.projectsLoading ? '项目列表加载中…' : '还没有已有项目，直接输入新项目名即可',
+      }));
+    } else if (!items.length) {
+      const value = input.value.trim();
+      rows.push(el('li', {
+        className: 'combo-empty',
+        text: value ? `没有匹配项目：直接回车创建「${value}」` : '输入项目名，或从上方选择已有项目',
+      }));
+    } else {
+      const activeIndex = Math.max(0, Math.min(items.length - 1, state.projectCursor));
+      state.projectCursor = state.projectCursor < 0 ? -1 : activeIndex;
+      state.projectCursorKey = state.projectCursor >= 0 ? items[state.projectCursor].key : '';
+      for (const project of items) rows.push(projectMenuRow(project));
+      rows.push(el('li', {
+        className: 'combo-empty',
+        text: '也可直接输入新项目名，回车即可创建',
+      }));
+    }
+    menu.replaceChildren(...rows);
+    menu.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+  }
+
+  function pickProject(key) {
+    const input = $('#req-project');
+    if (!input) return;
+    input.value = key;
+    closeProjectMenu();
+    input.focus();
+  }
+
+  function moveProjectCursor(delta) {
+    if (!projectMenuOpen()) {
+      renderProjectMenu();
+      return;
+    }
+    const items = projectMenuItems($('#req-project').value);
+    if (!items.length) return;
+    const size = items.length;
+    let next = state.projectCursor < 0 ? (delta > 0 ? 0 : size - 1) : state.projectCursor + delta;
+    if (next < 0) next = size - 1;
+    if (next >= size) next = 0;
+    state.projectCursor = next;
+    state.projectCursorKey = items[next].key;
+    const menu = $('#req-project-menu');
+    const input = $('#req-project');
+    if (!menu || !input) return;
+    const rows = [];
+    rows.push(el('li', {
+      className: 'combo-empty',
+      text: '也可直接输入新项目名，回车即可创建',
+    }));
+    for (const project of items) rows.push(projectMenuRow(project));
+    menu.replaceChildren(...rows);
+    const active = menu.querySelector('.combo-option.is-active');
+    if (active && active.scrollIntoView) active.scrollIntoView({ block: 'nearest' });
+  }
+
+  function startProjectTask(key) {
+    const project = arr(state.projects).find((item) => item && item.key === key) || { key, name: key };
+    const field = $('#req-project');
+    if (field) field.value = project.key;
+    closeProjectMenu();
+    setTab('tasks', { taskView: 'command' });
+    if (state.taskFormCollapsed) setTaskFormCollapsed(false);
+    const instruction = $('#instruction');
+    if (instruction) {
+      instruction.focus();
+      if (typeof instruction.setSelectionRange === 'function') {
+        instruction.setSelectionRange(instruction.value.length, instruction.value.length);
+      }
+    }
+    toast(`已选择项目：${project.name || project.key}`, 'info');
+  }
+
   function renderQuickNav() {
     const view = statsView();
     const activeTasks = view.running + view.assigned + view.queued + view.waiting;
@@ -12800,6 +13117,10 @@
     setText('#quick-goals-meta', goals > 0 ? `${goals} 个未完成` : (state.goalsLoaded ? '暂无目标' : '—'));
     const activeReminders = state.reminders.filter((item) => item && item.enabled !== false).length;
     setText('#quick-reminders-meta', state.remindersLoaded ? (activeReminders > 0 ? `${activeReminders} 个启用` : '暂无提醒') : '—');
+    const projects = arr(state.projects);
+    setText('#quick-projects-meta', state.projectsLoaded
+      ? (projects.length > 0 ? `${projects.length} 个项目` : '暂无项目')
+      : (state.projectsLoading ? '加载中' : '—'));
   }
 
   function setTab(tab, { scroll = true, brainView = null, devView = null, taskView = null } = {}) {
@@ -12831,6 +13152,11 @@
     }
     if (next === 'reminders') ensureRemindersLoaded();
     if (next === 'goals') ensureGoalsLoaded();
+    if (next === 'projects') {
+      // 每次进入项目页都重新聚合一版（任务数/最近活动会变），页面本身很轻。
+      ensureProjectsLoaded(true);
+      renderProjects();
+    }
     if (next === 'tasks') {
       // 「指令」是独立分页：进入时自动展开表单；任务列表页保持默认收起，把空间留给列表。
       if (state.taskView === 'command' && state.taskFormCollapsed) setTaskFormCollapsed(false);
@@ -13506,6 +13832,84 @@
       });
     }
 
+    /* 项目页：刷新 + 卡片上的「新建任务」 */
+    const projectsRefresh = $('#projects-refresh');
+    if (projectsRefresh) {
+      projectsRefresh.addEventListener('click', () => {
+        if (projectsRefresh.disabled) return;
+        projectsRefresh.disabled = true;
+        loadProjects({ silent: false }).finally(() => {
+          projectsRefresh.disabled = false;
+        });
+      });
+    }
+    /* 项目字段：可搜索下拉 + 自由输入（select2 式） */
+    const projectCombo = $('#req-project-combo');
+    const projectInput = $('#req-project');
+    const projectMenu = $('#req-project-menu');
+    if (projectCombo && projectInput && projectMenu) {
+      projectInput.addEventListener('focus', () => {
+        if (!state.projectsLoaded && !state.projectsLoading) ensureProjectsLoaded(false);
+        state.projectCursor = -1;
+        state.projectCursorKey = '';
+        renderProjectMenu();
+      });
+      projectInput.addEventListener('input', () => {
+        state.projectCursor = -1;
+        state.projectCursorKey = '';
+        renderProjectMenu();
+      });
+      projectInput.addEventListener('keydown', (event) => {
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          moveProjectCursor(event.key === 'ArrowDown' ? 1 : -1);
+          return;
+        }
+        if (event.key === 'Escape') {
+          if (projectMenuOpen()) {
+            event.preventDefault();
+            closeProjectMenu();
+          }
+          return;
+        }
+        if (event.key === 'Enter') {
+          // 下拉里有高亮建议时优先选它；否则保持原行为（回车提交表单 = 用输入的新项目名）。
+          if (projectMenuOpen() && state.projectCursor >= 0 && state.projectCursorKey) {
+            event.preventDefault();
+            pickProject(state.projectCursorKey);
+          }
+          return;
+        }
+        if (event.key === 'Tab') closeProjectMenu();
+      });
+      // mousedown 先 preventDefault，避免输入框先失焦导致菜单关闭、点击落空。
+      projectMenu.addEventListener('mousedown', (event) => event.preventDefault());
+      projectMenu.addEventListener('click', (event) => {
+        const option = event.target && event.target.closest
+          ? event.target.closest('[data-project-key]')
+          : null;
+        if (!option) return;
+        pickProject(option.dataset.projectKey || '');
+      });
+      projectInput.addEventListener('blur', () => {
+        window.setTimeout(closeProjectMenu, 120);
+      });
+      document.addEventListener('click', (event) => {
+        if (!projectCombo.contains(event.target)) closeProjectMenu();
+      });
+    }
+    const projectCards = $('#project-cards');
+    if (projectCards) {
+      projectCards.addEventListener('click', (event) => {
+        const button = event.target && event.target.closest
+          ? event.target.closest('[data-project-create]')
+          : null;
+        if (!button) return;
+        event.preventDefault();
+        startProjectTask(button.dataset.projectCreate || '');
+      });
+    }
+
     /* 概览：快速入口 */
     $$('.quick-nav-card').forEach((card) => {
       card.addEventListener('click', () => {
@@ -13600,6 +14004,7 @@
       renderStats();
       renderDevices();
       renderTasks();
+      renderProjects();
       renderPipelineRuns();
       renderGoals();
       renderBrainCard();

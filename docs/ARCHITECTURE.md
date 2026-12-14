@@ -179,6 +179,17 @@ score = 100
 - **设置**：`PATCH /api/settings {mainDeviceId}`（空串=本机自动识别；非空必须已注册，未知返回 400「主设备不存在：…」），`state.json` 的 `routing = { projectAffinity, projectTags, mainDeviceId }`；同一接口还接受 `language` 与 `taskSoundEnabled`（APK 任务提示音开关，随 snapshot 下发）；控制台「设置 → 派发与母机」提供下拉选择、「设置 → 任务提示音」提供开关。
 - **测试**：`hub/test/routing-affinity.test.js` 覆盖母机优先、线程/项目亲和（含重启恢复）、容量/离线等待、硬 deviceId、失败重试粘性、设置校验；`plan-devices.test.js` 覆盖子任务线程亲和回退。
 
+#### 3.3.3 生图/生视频集中到媒体专机（`media-routing`，2026-12-14）
+
+任务里出现「即梦 / 可灵 / ComfyUI / 文生图 / 图生视频 / text-to-video」等媒体生成意图时，即使指令写了「在本机 …」（`device-mention` 会把泛称「本机」当成点名锁到母机），也统一改派到媒体专机，避免把 GPU 生图任务压到母机的 CPU 上跑：
+
+- **挑选顺序**：`settings.mediaDeviceId`（显式指定）> 按标签自动挑（`ComfyUI` 权重 6、「视频生成 / 生图 / GPU」5 / 3，排除 Android/iOS，在线优先，分数 ≥5）；挑不到就保持原路由，不硬塞。
+- **只让位给具体点名**：指令点名某一台具体设备（如「在 Workforce 工作机生图」）时不覆盖；点名的是「本机 / 这台电脑」这类泛称、或没有点名时，媒体意图优先。
+- **实现**：`hub/lib/media-routing.js`（`isMediaGenerationInstruction` / `isGenericDeviceAlias` / `pickMediaDevice`）；`createTask` 在目标固定之后、host-guard 之前落地，写 `media-route` 事件（「生图/生视频任务改派媒体专机「Peasant」（系统设置指定）」/「（按 ComfyUI/GPU 标签挑选）」），`internal.ignoreMediaRouting` 可跳过（拆分/咨询等内部任务）。
+- **设置**：`PATCH /api/settings {mediaDeviceId}`（空串=自动挑选；非空必须已注册，未知返回 400「媒体专机不存在：…」），控制台「设置 → 派发与母机 → 媒体专机」提供下拉；`state.json` 的 `settings.mediaDeviceId` 持久化。
+- **测试**：`hub/test/media-routing.test.js` 覆盖意图/泛称识别、专机挑选（忽略手机与普通电脑）、「本机生图」改派、点名尊重、设置校验与生效。
+
+
 ### 3.4 命令与执行
 
 - Hub 不执行任何用户代码；它只把 `run_task` 命令交给设备代理。
