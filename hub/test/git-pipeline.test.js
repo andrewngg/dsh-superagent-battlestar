@@ -290,6 +290,40 @@ test('重试旧流水线子任务时按步骤声明恢复被截短的超时', as
   assert.ok(retried.maxRunSec >= 300, 'maxRunSec 也要跟着抬起来');
 });
 
+test('流水线无 Git 配置：占位变量回退中文提示，子任务指令不含模板占位符', async (t) => {
+  const NO_GIT_RULE = {
+    ...GIT_RULE,
+    id: 'coding-pipeline-no-git',
+    pipeline: {
+      ...GIT_RULE.pipeline,
+      git: null,
+    },
+  };
+  const env = await startTestHub(t, { routingRules: [NO_GIT_RULE] });
+  await registerDevice(env, DEVICE_MANIFEST);
+
+  const parent = await createTask(env, { instruction: '帮我写代码实现一个导出功能' });
+  assert.equal(parent.isPlan, true);
+  assert.equal(parent.pipeline.git, null);
+  const gitEvents = (parent.events || []).filter((item) => item.type === 'pipeline.git');
+  assert.equal(gitEvents.length, 1, '应记录一条 pipeline.git 事件');
+  assert.match(gitEvents[0].message, /未绑定 Git 仓库|无仓库模式/);
+
+  const [step1Id] = parent.childTaskIds;
+  const step1 = await waitFor(
+    async () => {
+      const task = await getTask(env, step1Id);
+      return task.status === 'assigned' ? task : null;
+    },
+    { label: '第一步派发' },
+  );
+  assert.equal(step1.instruction.includes('{{'), false, '指令不能残留未展开的模板占位符');
+  assert.match(step1.instruction, /未绑定/);
+  assert.match(step1.instruction, /未绑定仓库/);
+  assert.match(step1.instruction, /未绑定分支/);
+  assert.match(step1.instruction, /不要执行 git push \/ gh pr/);
+});
+
 test('流水线后续步骤不继承父任务点名的设备', async (t) => {
   const git = makeFakeGit();
   const env = await startTestHub(t, { routingRules: [GIT_RULE], git });

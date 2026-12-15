@@ -7086,6 +7086,12 @@ class Hub {
         type: 'pipeline.git',
         message: `Git 仓库准备失败：${gitError}（流水线按无仓库模式继续）`,
       });
+    } else {
+      parent.events.push({
+        at: now,
+        type: 'pipeline.git',
+        message: '未绑定 Git 仓库（无仓库模式）：步骤模板中的仓库变量使用占位说明，跳过推送/PR',
+      });
     }
     this.tasks.set(parent.id, parent);
     this.broadcast('task.created', { task: this.taskToJson(parent) });
@@ -7109,8 +7115,20 @@ class Hub {
           repoDir: gitInfo.repoDirHint,
           repoVisibility: gitInfo.visibility,
         }
-        : {}),
+        : {
+          repoOwner: '（未绑定仓库）',
+          repoName: '（未绑定仓库）',
+          repoFullName: '（未绑定仓库）',
+          repoWebUrl: '（未绑定仓库）',
+          repoUrl: '（未绑定仓库）',
+          repoBranch: '（未绑定分支）',
+          repoBaseBranch: '（未绑定分支）',
+          repoDir: '（未绑定仓库）',
+          repoVisibility: '（未绑定）',
+        }),
     };
+    const NO_GIT_NOTE =
+      '\n\n【Git 仓库】未绑定（无仓库模式）：不要执行 git push / gh pr，直接在工作目录内完成任务并说明产出路径。';
     const pipelineDetectedSkills = routingRules.detectSkills(String(parent.instruction || ''));
     for (let index = 0; index < steps.length; index += 1) {
       const step = steps[index];
@@ -7126,6 +7144,7 @@ class Hub {
       if (workdir && !instruction.includes(workdir)) {
         instruction += `\n\n【工作目录】${workdir}`;
       }
+      if (!gitInfo) instruction += NO_GIT_NOTE;
       const childRequirements = { ...value.requirements, ...step.requirements };
       // 父任务上的 deviceId 只代表「这件事主要在哪台机器做」（例如用户点名编码机）。
       // 后续步骤（本机审查/仓库验收）有自己的设备画像，继承编码机 id 会让它们永远匹配不到设备
