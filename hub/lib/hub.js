@@ -7128,7 +7128,32 @@ class Hub {
         }),
     };
     const NO_GIT_NOTE =
-      '\n\n【Git 仓库】未绑定（无仓库模式）：不要执行 git push / gh pr，直接在工作目录内完成任务并说明产出路径。';
+      `\n\n【Git 仓库】仓库 ${vars.repoFullName}，分支 ${vars.repoBranch}（无仓库模式）：` +
+      '不要执行 git push / gh pr 或其它远程仓库命令；直接在工作目录内完成任务并说明产出路径。';
+    // 无仓库模式下步骤正文必须整体改写：内置步骤模板（以及自定义步骤）可能仍写着 git/gh 操作，
+    // 只追加一句末尾提示会让具体命令和提示互相矛盾，代理会照具体命令执行。
+    const buildNoGitStepBody = (index, total, step) => {
+      const goal = String(parent.instruction || step.name || '').trim();
+      const lines = [`【无仓库模式·本步骤目标】${goal}`];
+      if (index === 0) {
+        lines.push(
+          '1. 直接在本机工作目录中编写/修改代码，不要提交或推送。',
+          '2. 完成后说明产出文件路径，并实际运行可用的测试/验证命令贴出结果；跑不了要说明原因。',
+        );
+      } else if (total > 1 && index === total - 1) {
+        lines.push(
+          '1. 在本机工作目录内对照任务目标验收：功能是否实现、改动是否越界、测试/运行证据是否可信、有无安全问题。',
+          '2. 通过就运行测试/检查并贴出证据；不要创建或合并 PR，不要操作远程仓库。',
+          '3. 最后一行固定输出：PASS 或 FAIL，并列出阻塞项与建议。',
+        );
+      } else {
+        lines.push(
+          '1. 直接审查本机工作目录内的产出文件与本地改动；如果工作目录文件不在本机或没有可审查的内容，明确说明无法审查及原因。',
+          '2. 只列必须修的问题：文件:行 → 问题 → 修法。不要重复贴整段代码。',
+        );
+      }
+      return lines.join('\n');
+    };
     const pipelineDetectedSkills = routingRules.detectSkills(String(parent.instruction || ''));
     for (let index = 0; index < steps.length; index += 1) {
       const step = steps[index];
@@ -7140,7 +7165,8 @@ class Hub {
           message: `第 ${index + 1} 步模板里有认不出的变量：${expanded.missing.join(', ')}（已原样保留）`,
         });
       }
-      let instruction = `【流水线·第 ${index + 1}/${steps.length} 步】${step.name}\n${expanded.text}`;
+      const stepBody = gitInfo ? expanded.text : buildNoGitStepBody(index, steps.length, step);
+      let instruction = `【流水线·第 ${index + 1}/${steps.length} 步】${step.name}\n${stepBody}`;
       if (workdir && !instruction.includes(workdir)) {
         instruction += `\n\n【工作目录】${workdir}`;
       }

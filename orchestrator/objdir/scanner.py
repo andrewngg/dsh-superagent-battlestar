@@ -18,8 +18,10 @@ def scan(conn, platforms, owner="", mode="online", repos=None):
             ins += r == "inserted"; upd += r == "updated"
         dur = int((time.monotonic() - t0) * 1000)
         db.record_run(conn, platform, owner, mode, ins, upd, dur, started, db.utcnow())
+        # Commit per platform so a later platform's FetchError does not roll back
+        # rows and scan_runs already collected for earlier platforms.
+        conn.commit()
         stats[platform] = {"inserted": ins, "updated": upd, "duration_ms": dur}
-    conn.commit()
     return stats
 
 def scan_fixture(conn, platforms=("github", "gitlab", "gitee"), owner="stablyai", repo_count=50):

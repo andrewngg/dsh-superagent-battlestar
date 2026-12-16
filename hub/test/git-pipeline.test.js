@@ -14,6 +14,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const gitWorkspace = require('../lib/git-workspace.js');
+const routingRules = require('../lib/routing-rules.js');
 const {
   startTestHub,
   makeManifest,
@@ -290,38 +291,77 @@ test('重试旧流水线子任务时按步骤声明恢复被截短的超时', as
   assert.ok(retried.maxRunSec >= 300, 'maxRunSec 也要跟着抬起来');
 });
 
-test('流水线无 Git 配置：占位变量回退中文提示，子任务指令不含模板占位符', async (t) => {
+test('流水线无 Git 配置：三步指令均无占位符且明确无仓库行为', async (t) => {
+  // 用内置三步流水线（开发 → 审查 → 验收）的原文，验证无仓库模式下不会残留 git/gh 指令。
+  const builtin = routingRules.DEFAULT_RULES[0];
   const NO_GIT_RULE = {
-    ...GIT_RULE,
+    ...builtin,
     id: 'coding-pipeline-no-git',
     pipeline: {
-      ...GIT_RULE.pipeline,
+      ...builtin.pipeline,
       git: null,
     },
   };
+  const manifest = makeManifest({
+    skills: [
+      { id: 'programmer', name: '编程' },
+      { id: 'code-review', name: '代码审查' },
+    ],
+    models: [{ id: 'deepseek-chat', provider: 'deepseek' }],
+  });
   const env = await startTestHub(t, { routingRules: [NO_GIT_RULE] });
-  await registerDevice(env, DEVICE_MANIFEST);
+  await registerDevice(env, manifest);
 
   const parent = await createTask(env, { instruction: '帮我写代码实现一个导出功能' });
   assert.equal(parent.isPlan, true);
   assert.equal(parent.pipeline.git, null);
+  assert.equal(parent.childTaskIds.length, 3, '内置流水线应为三步');
   const gitEvents = (parent.events || []).filter((item) => item.type === 'pipeline.git');
   assert.equal(gitEvents.length, 1, '应记录一条 pipeline.git 事件');
   assert.match(gitEvents[0].message, /未绑定 Git 仓库|无仓库模式/);
 
   const [step1Id] = parent.childTaskIds;
-  const step1 = await waitFor(
+  await waitFor(
     async () => {
       const task = await getTask(env, step1Id);
       return task.status === 'assigned' ? task : null;
     },
     { label: '第一步派发' },
   );
-  assert.equal(step1.instruction.includes('{{'), false, '指令不能残留未展开的模板占位符');
-  assert.match(step1.instruction, /未绑定/);
-  assert.match(step1.instruction, /未绑定仓库/);
-  assert.match(step1.instruction, /未绑定分支/);
-  assert.match(step1.instruction, /不要执行 git push \/ gh pr/);
+  const children = await Promise.all(parent.childTaskIds.map((id) => getTask(env, id)));
+  const instructions = children.map((child) => child.instruction);
+
+  for (const [index, instruction] of instructions.entries()) {
+    const label = `第 ${index + 1} 步指令`;
+    assert.equal(instruction.includes('{{'), false, `${label}不能残留未展开的模板占位符`);
+    assert.equal(instruction.includes('repoBranch'), false, `${label}不能泄露 repoBranch 占位符`);
+    for (const cmd of ['gh pr create', 'gh pr merge', 'git fetch', 'git diff origin/']) {
+      assert.equal(instruction.includes(cmd), false, `${label}不能包含可执行命令：${cmd}`);
+    }
+    for (const line of instruction.split('\n')) {
+      if (line.includes('git push') || line.includes('gh pr')) {
+        assert.match(line, /不要执行/, `${label}的 git/gh 只能出现在明确的禁止句里`);
+      }
+    }
+    assert.match(instruction, /未绑定仓库/);
+    assert.match(instruction, /未绑定分支/);
+    assert.match(instruction, /不要执行 git push \/ gh pr/);
+  }
+
+  // 第 1 步：在工作目录开发，不提交/推送。
+  assert.match(instructions[0], /无仓库模式/);
+  assert.match(instructions[0], /工作目录/);
+  assert.match(instructions[0], /不要提交或推送/);
+  // 第 2 步：审查工作目录文件/本地改动，无法审查时要说明。
+  assert.match(instructions[1], /无仓库模式/);
+  assert.match(instructions[1], /审查.*工作目录/);
+  assert.match(instructions[1], /无法审查/);
+  // 第 3 步：在本地工作目录跑测试/证据验收，不做 gh PR 创建/合并。
+  assert.match(instructions[2], /无仓库模式/);
+  assert.match(instructions[2], /验收/);
+  assert.match(instructions[2], /测试/);
+  assert.match(instructions[2], /不要创建或合并 PR/);
+  assert.match(instructions[2], /PASS 或 FAIL/);
 });
 
 test('流水线后续步骤不继承父任务点名的设备', async (t) => {

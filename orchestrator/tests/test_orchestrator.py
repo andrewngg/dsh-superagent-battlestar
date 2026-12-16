@@ -1,7 +1,8 @@
-import sqlite3, sys, time, unittest
+import sqlite3, sys, tempfile, time, unittest
+from unittest import mock
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from objdir import db, scanner, resolver
+from objdir import adapters, db, scanner, resolver
 
 class OrchestratorTest(unittest.TestCase):
     def setUp(self):
@@ -42,6 +43,52 @@ class OrchestratorTest(unittest.TestCase):
     def test_resolve_unknown_is_empty(self):
         self.assertEqual([], resolver.resolve(self.conn, "repo:nope"))
         self.assertIn("not found", resolver.format_result("repo:nope", []))
+
+    def test_scan_commits_each_platform_before_later_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "scan.db"
+            conn = db.connect(db_path)
+            first = {
+                "kind": "repo",
+                "platform": "github",
+                "native_id": "acme/one",
+                "name": "one",
+                "url": "",
+                "payload": {},
+            }
+
+            def github_adapter(owner):
+                return [first]
+
+            def gitlab_adapter(owner):
+                raise adapters.FetchError("gitlab down")
+
+            with mock.patch.dict(
+                scanner.adapters.ADAPTERS,
+                {"github": github_adapter, "gitlab": gitlab_adapter},
+            ):
+                with self.assertRaises(adapters.FetchError):
+                    scanner.scan(conn, ["github", "gitlab"], owner="acme", mode="online")
+            conn.close()
+
+            # Open a fresh connection: earlier platform rows must have been committed,
+            # not left in an uncommitted transaction that the failed scan discards.
+            verify = db.connect(db_path)
+            try:
+                rows = verify.execute(
+                    "SELECT platform, native_id FROM objects WHERE kind='repo'"
+                ).fetchall()
+                self.assertEqual(
+                    [("github", "acme/one")],
+                    [(row["platform"], row["native_id"]) for row in rows],
+                )
+                runs = verify.execute(
+                    "SELECT platform FROM scan_runs ORDER BY id"
+                ).fetchall()
+                self.assertEqual(["github"], [row["platform"] for row in runs])
+            finally:
+                verify.close()
+
 
 if __name__ == "__main__":
     unittest.main()
