@@ -207,6 +207,21 @@ class HubClient {
     });
   }
 
+  /**
+   * 推送任务自主报备（worker 模式，状态变化时即时调用；心跳里也会带上快照）。
+   * @param {Array<object>} reports TaskReporter.snapshot() 的结果
+   */
+  async taskReports(reports) {
+    const id = this.deviceId;
+    if (!id) throw new ApiError('尚未注册设备，无法上报任务报备', { code: 'not_registered' });
+    return this.request(`/api/devices/${encodeURIComponent(id)}/task-reports`, {
+      method: 'POST',
+      body: { reports: Array.isArray(reports) ? reports : [] },
+      auth: 'device',
+      timeoutMs: this.timeoutMs,
+    });
+  }
+
   async unregister() {
     const id = this.deviceId;
     if (!id) return null;

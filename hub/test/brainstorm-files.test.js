@@ -106,6 +106,17 @@ test('file-reader：从消息正文识别本机路径（引号/裸路径），�
   assert.deepEqual(extractFilePaths(`看下 ${binaryFile}`), [path.resolve(binaryFile)].filter(() => false));
 });
 
+test('file-reader：URL 不会被误判成本机文件路径', (t) => {
+  const { textFile } = makeFiles(t);
+  const urls = 'Set reminder for this https://www.hiascend.com/developer/live/detail/2118545272981176322 live.. 实操活动：https://gitcode.com/org/cann/discussions/292';
+  assert.deepEqual(extractFilePaths(urls, { requireExists: false }), []);
+  // 同一消息里真实的本机路径仍然能识别。
+  const mixed = `${urls} 另外看下 ${textFile}`;
+  const found = extractFilePaths(mixed, { requireExists: false });
+  assert.equal(found.length, 1);
+  assert.equal(path.resolve(found[0]), path.resolve(textFile));
+});
+
 test('normalizeChatRequest：接受 attachments（path / 上传文本），限制数量与格式', () => {
   const ok = normalizeChatRequest({
     message: '读一下方案',

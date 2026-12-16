@@ -224,3 +224,49 @@ test('hub.gitAccountRepos：抓取一次写入母机缓存，重启后打开只�
   // 7. 未知账号 404。
   await assert.rejects(() => env.hub.gitAccountRepos('nope'), (err) => err.status === 404);
 });
+
+test('listRepos：GitLab 细粒度 token 权限不足时给出可操作提示', async () => {
+  const granularBody = JSON.stringify({
+    error: 'insufficient_granular_scope',
+    error_description: 'Access denied: This operation requires a fine-grained personal access token with the following user permissions: [Project: Read].',
+  });
+  const fetchImpl = async () => ({
+    ok: false,
+    status: 403,
+    text: async () => granularBody,
+    json: async () => ({}),
+  });
+  const service = gitWorkspace.createGitService({
+    host: 'gitlab.com',
+    provider: 'gitlab',
+    owner: 'andrew.unijaya',
+    token: () => 'glpat-demo',
+    fetchImpl,
+  });
+  await assert.rejects(
+    () => service.listRepos({ limit: 10 }),
+    (err) => /细粒度/.test(err.message)
+      && /Project: Read/.test(err.message)
+      && /User: Read/.test(err.message),
+  );
+});
+
+test('listRepos：普通 401/403 仍透出状态码与响应片段', async () => {
+  const fetchImpl = async () => ({
+    ok: false,
+    status: 401,
+    text: async () => '{"message":"401 Unauthorized"}',
+    json: async () => ({}),
+  });
+  const service = gitWorkspace.createGitService({
+    host: 'gitlab.com',
+    provider: 'gitlab',
+    owner: 'grp',
+    token: () => 'glpat-demo',
+    fetchImpl,
+  });
+  await assert.rejects(
+    () => service.listRepos({ limit: 10 }),
+    (err) => /HTTP 401/.test(err.message) && /Unauthorized/.test(err.message),
+  );
+});

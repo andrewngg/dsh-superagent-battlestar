@@ -118,6 +118,27 @@ test('首轮对话自动建会话并落盘 user + assistant 消息，提示词�
   assert.ok(thinker.captured[0].user.includes('## 本轮消息\n帮我把求职目标拆成本周行动'));
 });
 
+test('头脑风暴上下文：任务带 ID，消息点名的已取消任务也会带入提示词', async (t) => {
+  const thinker = makeThinker();
+  const { hub } = await newHub(t, { brainstormThink: thinker.think });
+  const task = hub.createTask({ instruction: '维护任务：更新工作机代理' });
+  const raw = hub.tasks.get(task.id);
+  raw.status = 'cancelled';
+  raw.output = { text: '3 步流水线已结束：完成 2 个，失败 1 个。' };
+  raw.events = [{ at: '2026-12-15T14:51:03.640Z', type: 'cancelled', message: '长任务已取消' }];
+  raw.progress = { message: '全部子任务结束', percent: 100 };
+  raw.isPlan = true;
+  raw.childTaskIds = ['task_a', 'task_b'];
+
+  const result = await hub.chatBrainstorm({ message: `这个 ${task.id} 为什么找不到？` });
+  assert.equal(result.error, null);
+  const prompt = thinker.captured[0].user;
+  assert.ok(prompt.includes(`[cancelled] ${task.id}`));
+  assert.ok(prompt.includes('维护任务：更新工作机代理'));
+  assert.ok(prompt.includes('长任务已取消'));
+  assert.ok(prompt.includes('计划子任务 2 个'));
+});
+
 test('多轮对话：历史进入提示词，标题保持首条用户消息', async (t) => {
   const thinker = makeThinker();
   const { hub } = await newHub(t, { brainstormThink: thinker.think });
@@ -377,6 +398,61 @@ test('未授权：actions 块被丢弃，不建任务，正文不出现 JSON', a
   assert.equal(first.session.messages[1].text, '## 结论\n先聊方向。');
   assert.equal([...hub.tasks.values()].length, 0);
   assert.ok(thinker.captured[0].user.includes('未授权'));
+});
+
+test('未授权时 create_reminder 仍然直接建系统提醒，不建任务', async (t) => {
+  const dueAt = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+  const reply = [
+    '## 结论',
+    '到点会提醒你。',
+    '',
+    '```actions',
+    JSON.stringify([
+      { action: 'create_reminder', title: '看直播课', dueAt, note: 'HiAscend CANN 课程', repeat: 'none', notifyStyle: 'gentle' },
+    ]),
+    '```',
+  ].join('\n');
+  const thinker = makeThinker(reply);
+  const { hub } = await newHub(t, { brainstormThink: thinker.think });
+
+  const first = await hub.chatBrainstorm({ message: '提醒我两小时后看直播课' });
+  assert.equal(first.error, null);
+  assert.equal(first.session.autonomy, false, '提醒不需要执行授权');
+  assert.equal(first.actions.length, 1);
+  assert.equal(first.actions[0].action, 'create_reminder');
+  assert.match(first.actions[0].reminderId, /^rem_/);
+  const reminder = hub.getReminder(first.actions[0].reminderId);
+  assert.equal(reminder.title, '看直播课');
+  assert.equal(reminder.note, 'HiAscend CANN 课程');
+  assert.equal(reminder.dueAt, Date.parse(dueAt));
+  assert.equal([...hub.tasks.values()].length, 0, '提醒不应创建任务');
+  assert.ok(!first.reply.includes('```actions'));
+  assert.ok(first.reply.includes('已创建提醒'));
+  assert.ok(first.reply.includes('看直播课'));
+  const assistant = first.session.messages[1];
+  assert.deepEqual(
+    assistant.actions.map((item) => item.reminderId),
+    [first.actions[0].reminderId],
+  );
+});
+
+test('create_reminder 时间非法时只记录失败、不建提醒', async (t) => {
+  const reply = [
+    '## 结论',
+    '好的。',
+    '',
+    '```actions',
+    JSON.stringify([{ action: 'create_reminder', title: '过期提醒', dueAt: '2020-01-01 09:00' }]),
+    '```',
+  ].join('\n');
+  const thinker = makeThinker(reply);
+  const { hub } = await newHub(t, { brainstormThink: thinker.think });
+
+  const first = await hub.chatBrainstorm({ message: '提醒我开会' });
+  assert.equal(first.actions.length, 1);
+  assert.ok(first.actions[0].error, '过期时间应记录错误');
+  assert.equal([...hub.reminders.values()].length, 0);
+  assert.ok(first.reply.includes('建提醒失败'));
 });
 
 test('授权与消息动作随存档恢复（autonomy / actions 不被字段白名单丢弃）', async (t) => {

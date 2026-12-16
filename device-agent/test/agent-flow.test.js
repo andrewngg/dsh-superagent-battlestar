@@ -542,3 +542,35 @@ test('无加入码且无本地状态：给出明确提示，不无限重试', as
     await fsp.rm(stateDir, { recursive: true, force: true });
   }
 });
+
+test('worker 报备：心跳声明 reportingMode，任务阶段变化主动推送 task-reports', async () => {
+  const hub = new MockHub();
+  await hub.listen();
+  const stateDir = await makeTempDir();
+  const agent = createAgent(hub, stateDir);
+  try {
+    const device = await agent.start();
+    await hub.waitFor(() => hub.records.heartbeats.length >= 1, { timeoutMs: 4000, label: '首心跳' });
+    const first = hub.records.heartbeats[0].body;
+    assert.equal(first.reportingMode, 'worker');
+    assert.ok(first.taskReports === undefined || Array.isArray(first.taskReports));
+
+    hub.pushCommand(device.id, makeRunCommand('task_worker_report'));
+    const completed = await hub.waitFor(
+      () =>
+        hub.records.taskReports.find(
+          (record) =>
+            record.body &&
+            Array.isArray(record.body.reports) &&
+            record.body.reports.some((item) => item.id === 'task_worker_report' && item.phase === 'completed'),
+        ),
+      { timeoutMs: 10000, label: '主动推送完成报备' },
+    );
+    assert.ok(completed);
+    assert.ok(await hub.waitFor(() => hub.findResult('task_worker_report'), { timeoutMs: 4000, label: '任务结果' }));
+  } finally {
+    await agent.stop({ unregister: true });
+    await hub.close();
+    await fsp.rm(stateDir, { recursive: true, force: true });
+  }
+});

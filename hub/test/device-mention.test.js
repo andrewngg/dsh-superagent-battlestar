@@ -39,13 +39,20 @@ test('设备点名：昵称/标签命中，用 mika 工作机', () => {
   assert.equal(main.deviceId, 'dev_main');
 });
 
-test('设备点名：唯一 Android 设备可用「手机」「安卓」指代', () => {
+test('设备点名：只认昵称/设备名，「手机」「安卓」「手机端」这类泛称不算点名', () => {
   const devices = makeDevices();
-  for (const instruction of ['交给手机处理', '在安卓上执行', '用手机工作机连一下']) {
-    const mention = resolveDeviceMention(instruction, devices);
-    assert.ok(mention, instruction);
-    assert.equal(mention.deviceId, 'dev_mika', instruction);
+  for (const instruction of [
+    '交给手机处理',
+    '在安卓上执行',
+    '开发 meeting-ai 项目：实现手机端页面和设置 UI',
+    '电脑端和手机端都要改',
+  ]) {
+    assert.equal(resolveDeviceMention(instruction, devices), null, instruction);
   }
+  // 设备名片段「手机工作机」来自设备名本身，不是泛称，仍可点名。
+  const named = resolveDeviceMention('用手机工作机连一下', devices);
+  assert.ok(named);
+  assert.equal(named.deviceId, 'dev_mika');
 });
 
 test('设备点名：否定语境跳过，否定后点名别的设备仍生效', () => {

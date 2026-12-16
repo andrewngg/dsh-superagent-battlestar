@@ -362,6 +362,26 @@ flowchart TD
 - **控制台**：任务卡进度条下多一行「自报：执行中 · 活动 12s 前 · CLI 运行中」；任务详情抽屉多一块「设备自报」（阶段 / 最近活动 / CLI 进程 / 停滞 / 报备时间 / 说明）；设备详情抽屉的健康 kv 里也带「设备自报」与「CLI 进程」。
 - **测试**：`hub/test/task-report.test.js`（落库 / 事件去重 / 旧 attempt 忽略 / lost 健康判定）与 `device-agent/test/task-reporter.test.js`（阶段流转 / 静默 / waiting_input / 子进程 / 终态 TTL / 上限）。
 
+### 3.16 项目登记表与新建项目（`/api/projects`，2026-12-14 起）
+
+问题：项目页原来只能从历史任务的 `requirements.project` 反推项目，无法「起一个新项目」——没有任务的项目根本不存在，也无法把项目与 Git 托管账号挂钩、保存开发文档。
+
+- **登记表**：`hub/data/projects.json`（本机数据，不入库）按项目 key 存 `{ name, desc, repo, url, account, doc, docName, createdAt, updatedAt }`；`hub/defaults/projects.json` 作为仓库内置的默认展示名打底。`hub/lib/projects.js` 的 `loadRegistry(dataDir)` 合并两者，`buildProjects()` 先播种登记表（`registered: true`，空项目也出现），再合并 tasks/goals 的统计与最近活动。
+- **接口**：`GET /api/projects` 返回 `{ projects, accounts, file }`（`accounts` 供表单下拉选 Git 账号）；`POST /api/projects` 新建（重复 key → 409、非法 key → 400、未知账号 → 400）；`PATCH|PUT /api/projects/:key` 更新描述 / 账号 / 仓库 / 预览地址 / 开发文档（`doc` 上限 20000 字符）；两者都只接受管理员令牌。
+- **控制台**：项目页右上「新建项目」，卡片上「开发文档」「编辑」；表单字段 = 项目标识、显示名称、项目描述、Git 账号下拉（可不绑定）、仓库地址、预览地址、开发文档（Markdown，可直接粘贴或上传 `.md`，前端限 20000 字符）；文档用抽屉预览渲染。
+- **与 Git 账号的关系**：只存 `account` id（对应控制台的「Git 账户管理」），不复制 token；改绑/解绑只改登记表。任务侧仍用 `requirements.project` 文本匹配项目 key。
+- **测试**：`hub/test/projects-view.test.js`（聚合、空项目、创建 / 更新 / 409 / 400 / 403、前端静态接线）。
+
+### 3.17 Worker 主动报备模式（reportingMode=worker，2026-12-16 起）
+
+问题：任务是否完成以「设备主动上报结果」为准，但旧模式下 Hub 仍按自己的计时器检查执行超时、对账丢失、设备离线重排，worker 明明还在干活就被判失败或重试，造成「表面失败、其实已完成」。
+
+- **协议**：设备在 `manifest.reportingMode` 和心跳 `reportingMode` 声明 `worker`；设备端新增 `POST /api/devices/:id/task-reports`（身体 `{ reports: [...] }`），除心跳外可在阶段变化时主动推送。任务对象持久化 `reportingMode`（`taskToJson` / `_restoreTask` / `serializeState` 设备字段同步）。
+- **设备侧**：`TaskReporter` 把任务状态持久化到 `device-agent/.state/task-reports.json`，入队即 `accept()`，代理重启时把未完成记录收敛为 failed；终态带 `output` / `error`；阶段变化通过 `agent.js` 的 `_scheduleTaskReportPush` 主动推送，心跳仍带上快照兜底。代理声明与 Hub 更新必须同时到位，旧代理不声明 `worker`，继续走旧逻辑。
+- **Hub 侧**：派发时若设备是 worker，则 `_refreshTaskTimeout` 不设计时器（仅保留 ack 计时器）；`_reconcileLostDeviceTasks`、心跳超时 `handleDeviceLost` 不对 worker 任务触发重排/失败；`applyTaskReports` / `_applyTaskReports` 按阶段 `accepted|working → running`、`waiting_input → waiting`、`completed / failed / cancelled → 终态（带 output/error）` 主动更新状态并广播；worker 任务失败不触发 Hub 自动重排。
+- **兼容**：未声明 `reportingMode=worker` 的设备/任务行为完全不变。
+- **测试**：`hub/test/worker-reporting.test.js`（HTTP / 心跳报备驱动状态、心跳超时不终止、空闲对账跳过、失败不重排、旧设备行为不变）与 `device-agent/test/task-reporter.test.js`（持久化、重启收敛、终态输出）、`device-agent/test/agent-flow.test.js`（心跳声明与主动推送）。
+
 ## 4. 数据模型
 
 ### 4.1 设备（Device）

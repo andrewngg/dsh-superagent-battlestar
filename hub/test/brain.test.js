@@ -849,6 +849,86 @@ test('createBrainThinker：输出上限可配、DeepSeek JSON 模式与降级、
   });
 });
 
+test('createBrainThinker：jsonMode 可关闭；空回复重试一次再报错（带模型与 finish_reason）', async () => {
+  await withModelEnv({ BRAIN_API_KEY: 'test-key' }, async () => {
+    const calls = [];
+    const noJson = createBrainThinker({
+      model: 'm',
+      jsonMode: false,
+      fetchImpl: async (url, options) => {
+        calls.push(JSON.parse(options.body));
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ choices: [{ message: { content: '## ok' } }] });
+          },
+        };
+      },
+    });
+    assert.equal(await noJson({ system: 's', user: 'u' }), '## ok');
+    assert.equal(calls[0].response_format, undefined);
+
+    const forced = createBrainThinker({
+      model: 'm',
+      jsonMode: true,
+      fetchImpl: async (url, options) => {
+        calls.push(JSON.parse(options.body));
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ choices: [{ message: { content: '{"ok":1}' } }] });
+          },
+        };
+      },
+    });
+    assert.equal(await forced({ system: 's', user: 'u' }), '{"ok":1}');
+    assert.deepEqual(calls[1].response_format, { type: 'json_object' });
+
+    const retryCalls = [];
+    const retried = createBrainThinker({
+      model: 'm',
+      fetchImpl: async () => {
+        retryCalls.push(1);
+        if (retryCalls.length === 1) {
+          return {
+            ok: true,
+            status: 200,
+            async text() {
+              return JSON.stringify({ choices: [{ message: { content: '' }, finish_reason: 'length' }] });
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ choices: [{ message: { content: '{"ok":2}' } }] });
+          },
+        };
+      },
+    });
+    assert.equal(await retried({ system: 's', user: 'u' }), '{"ok":2}');
+    assert.equal(retryCalls.length, 2);
+
+    const alwaysEmpty = createBrainThinker({
+      model: 'empty-model',
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({ choices: [{ message: { content: '  ' }, finish_reason: 'stop' }] });
+        },
+      }),
+    });
+    await assert.rejects(
+      () => alwaysEmpty({ system: 's', user: 'u' }),
+      /大脑模型没有返回内容（模型 empty-model，finish_reason stop）/,
+    );
+  });
+});
+
 test('brainModelConfig：只配置 DEEPSEEK_API_KEY 时自动切换 DeepSeek', async () => {
   await withModelEnv({ DEEPSEEK_API_KEY: 'ds-key' }, () => {
     const config = brainModelConfig();

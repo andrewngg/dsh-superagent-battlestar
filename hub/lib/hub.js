@@ -10,6 +10,7 @@ const os = require('node:os');
 const fs = require('node:fs');
 
 const protocol = require('../../shared/protocol.js');
+const { computeAgentFingerprint, shortFingerprint } = require('../../shared/agent-fingerprint.js');
 const { createHttpServer } = require('./http');
 const { StateStore } = require('./store');
 const { badRequest, notFound, conflict, upstream } = require('./errors');
@@ -141,6 +142,7 @@ const {
 const {
   DEFAULT_NOTIFY_STYLE,
   nextDueAt,
+  parseDueAt,
   normalizeReminderRequest,
   reminderDisplayName,
   reminderToJson,
@@ -205,6 +207,14 @@ const MAX_DEVICE_AUTO_SERVICES = 12;
  * 若不加平台限制会把母机的服务误算到手机头上。
  */
 const AUTO_SERVICE_PLATFORMS = new Set(['windows', 'macos', 'linux']);
+
+/** 把提醒到期时间（epoch 毫秒）格式化为本地 `YYYY-MM-DD HH:mm`，用于头脑风暴执行结果说明。 */
+function formatReminderDueAt(ms) {
+  const date = new Date(Number(ms));
+  if (!Number.isFinite(date.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
 
 /** 从 HTTP 连接推导设备来源 IP：去掉 IPv4-mapped 前缀，回环统一成 127.0.0.1。 */
 function normalizeRemoteAddress(value) {
@@ -347,6 +357,9 @@ function normalizeSelfReport(raw) {
     cliAlive: raw.cliAlive === true ? true : raw.cliAlive === false ? false : null,
     exitCode: Number.isFinite(Number(raw.exitCode)) ? Math.trunc(Number(raw.exitCode)) : null,
     deviceId: util.str(raw.deviceId, 80) || null,
+    // worker 模式的终态结果：结果接口丢失时，Hub 仍能靠自报的 output/error 收敛任务。
+    output: normalizeOutput(raw.output),
+    error: util.str(raw.error, 1000) || null,
   };
 }
 
@@ -487,6 +500,16 @@ function localDateKey(date = new Date()) {
 class Hub {
   constructor(options = {}) {
     this.version = typeof options.version === 'string' ? options.version : '0.1.0';
+    // 最新版工作机代码的指纹（从 Hub 自己的仓库计算）；测试可用 options.agentFingerprint 固定。
+    this.agentFingerprint = typeof options.agentFingerprint === 'string'
+      ? options.agentFingerprint
+      : (() => {
+          try {
+            return computeAgentFingerprint(path.resolve(__dirname, '..', '..'));
+          } catch {
+            return '';
+          }
+        })();
     this.host = typeof options.host === 'string' ? options.host : '0.0.0.0';
     this.requestedPort = Number.isFinite(options.port) ? options.port : 7317;
     this.dataDir = path.resolve(
@@ -1052,6 +1075,9 @@ class Hub {
         platform: device.platform,
         kind: device.kind,
         agentVersion: device.agentVersion,
+        agentFingerprint: device.agentFingerprint || '',
+        agentFingerprintAt: device.agentFingerprintAt || null,
+        reportingMode: device.reportingMode === 'worker' ? 'worker' : '',
         endpoint: device.endpoint,
         remoteAddress: device.remoteAddress || '',
         services: (device.services || []).map((service) => ({ ...service })),
@@ -1140,6 +1166,9 @@ class Hub {
       platform: util.str(raw.platform, 20) || 'other',
       kind: util.str(raw.kind, 30) || 'custom',
       agentVersion: util.str(raw.agentVersion, 40),
+      agentFingerprint: util.str(raw.agentFingerprint, 64),
+      agentFingerprintAt: util.str(raw.agentFingerprintAt, 40) || null,
+      reportingMode: raw.reportingMode === 'worker' ? 'worker' : '',
       endpoint: util.str(raw.endpoint, 300),
       // 设备来源 IP 与用户在 Web 里登记的网页服务（旧数据默认为空，不影响启动）。
       remoteAddress: normalizeRemoteAddress(raw.remoteAddress),
@@ -1315,6 +1344,8 @@ class Hub {
       report: normalizeReport(raw.report),
       // 设备自报：持久化后重启仍能看到「设备侧最后一次报备的阶段/活动」。
       selfReport: normalizeSelfReport(raw.selfReport),
+      // 派发时若选了 worker 模式设备，任务由设备侧报备驱动状态（重启后不能退回 Hub 超时）。
+      reportingMode: raw.reportingMode === 'worker' ? 'worker' : '',
       mandate: normalizeMandate(raw.mandate),
       // 任务完成后的主人提问（P0-5）：旧数据没有该字段时为 null。
       pendingQuestion: normalizeQuestion(raw.pendingQuestion),
@@ -1322,6 +1353,54 @@ class Hub {
   }
 
   // ---------------------------------------------------------------- 视图
+
+  /**
+   * 单个设备的代理版本自检：把设备上报的代码指纹与 Hub 自己仓库的最新指纹比较。
+   * 老代理不上报指纹 → unknown；上报值与最新不一致 → outdated。
+   */
+  _deviceAgentCheck(device) {
+    const expected = this.agentFingerprint || '';
+    const reported = (device && device.agentFingerprint) || '';
+    let status = 'unknown';
+    if (expected && reported) status = reported === expected ? 'latest' : 'outdated';
+    return {
+      status,
+      current: status === 'latest',
+      outdated: status === 'outdated',
+      agentVersion: (device && device.agentVersion) || '',
+      reportedFingerprint: reported,
+      expectedFingerprint: expected,
+      reportedShort: shortFingerprint(reported),
+      expectedShort: shortFingerprint(expected),
+      reportedAt: (device && device.agentFingerprintAt) || null,
+    };
+  }
+
+  /** 整套系统自检：每台设备代理代码是否为最新版。 */
+  agentSelfCheck() {
+    const devices = [...this.devices.values()].map((device) => ({
+      deviceId: device.id,
+      name: deviceDisplayName(device),
+      online: device.online,
+      platform: device.platform,
+      ...this._deviceAgentCheck(device),
+    }));
+    const latest = devices.filter((item) => item.status === 'latest').length;
+    const outdated = devices.filter((item) => item.status === 'outdated').length;
+    const unknown = devices.filter((item) => item.status === 'unknown').length;
+    return {
+      hubVersion: this.version,
+      expectedFingerprint: this.agentFingerprint || '',
+      expectedShort: shortFingerprint(this.agentFingerprint),
+      checkedAt: protocol.nowIso(),
+      total: devices.length,
+      latest,
+      outdated,
+      unknown,
+      allLatest: devices.length > 0 && outdated === 0 && unknown === 0,
+      devices,
+    };
+  }
 
   deviceToJson(device) {
     return {
@@ -1331,6 +1410,9 @@ class Hub {
       platform: device.platform,
       kind: device.kind,
       agentVersion: device.agentVersion,
+      agentFingerprint: device.agentFingerprint || '',
+      agentCheck: this._deviceAgentCheck(device),
+      reportingMode: device.reportingMode === 'worker' ? 'worker' : '',
       endpoint: device.endpoint,
       remoteAddress: device.remoteAddress || '',
       services: mergeDeviceServices(device.services, device.autoServices),
@@ -1571,6 +1653,7 @@ class Hub {
       timeoutSec: task.timeoutSec,
       durationClass: task.durationClass || 'quick',
       maxRunSec: task.maxRunSec || Math.max(30 * 60, this._timeoutMsFor(task) * 6 / 1000),
+      reportingMode: task.reportingMode === 'worker' ? 'worker' : '',
       output: task.output,
       error: task.error,
       autoRetry: task.autoRetry !== false,
@@ -1678,6 +1761,8 @@ class Hub {
       server: { version: this.version, uptimeSec: this.uptimeSec, hubTime: protocol.nowIso() },
       settings: this.getSettings(),
       stats: this.stats(),
+      // 工作机自检：每台设备上报的代理代码指纹是否为最新。
+      agentSelfCheck: this.agentSelfCheck(),
       devices,
       tasks,
       goals: this.listGoals(),
@@ -4998,7 +5083,7 @@ class Hub {
   }
 
   /** 头脑风暴上下文：长期目标、活跃/失败任务、最近心路、待确认。 */
-  _brainstormContext() {
+  _brainstormContext({ message = '' } = {}) {
     const goals = [...this.goals.values()]
       .filter((goal) => goal.status === 'active' || goal.status === 'paused')
       .slice(0, 10)
@@ -5015,11 +5100,39 @@ class Hub {
       .filter((task) => task.status === TASK_STATUS.FAILED || task.status === TASK_STATUS.TIMEOUT)
       .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
       .slice(0, 4);
-    const tasks = [...activeTasks, ...recentFailures].map((task) => ({
-      instruction: task.instruction,
-      status: task.status,
-      error: task.error || null,
-    }));
+    // 消息里明确点名的任务（包括已完成/已取消/已归档）优先带入上下文，否则默认上下文只保留
+    // 进行中/排队和最近失败，模型会回答「找不到这个任务」。
+    const referencedIds = new Set(
+      (String(message || '').match(/task_[A-Za-z0-9]+/g) || []).map((id) => id.toLowerCase()),
+    );
+    const referencedTasks = [];
+    for (const id of referencedIds) {
+      const task = this.tasks.get(id);
+      if (task) referencedTasks.push(task);
+    }
+    const seenTaskIds = new Set();
+    const pickedTasks = [...referencedTasks, ...activeTasks, ...recentFailures].filter((task) => {
+      if (!task || seenTaskIds.has(task.id)) return false;
+      seenTaskIds.add(task.id);
+      return true;
+    });
+    const tasks = pickedTasks.map((task) => {
+      const output = task.output && typeof task.output === 'object' ? task.output.text : task.output;
+      const events = util.arr(task.events);
+      const lastEvent = events.length ? events[events.length - 1] : null;
+      return {
+        id: task.id,
+        instruction: task.instruction,
+        status: task.status,
+        error: task.error || null,
+        progress: util.isPlainObject(task.progress) && task.progress.message ? task.progress.message : null,
+        output: util.str(output || '', 500),
+        lastEvent: lastEvent ? util.str(lastEvent.message || '', 200) : '',
+        isPlan: Boolean(task.isPlan),
+        parentTaskId: task.parentTaskId || null,
+        childTaskIds: task.isPlan ? util.arr(task.childTaskIds).slice(0, 12) : [],
+      };
+    });
     const journal = Object.values(this.journal.days || {})
       .sort((a, b) => String(b.date).localeCompare(String(a.date)))
       .slice(0, 3)
@@ -5098,7 +5211,9 @@ class Hub {
     const { system, user } = buildBrainstormPrompt({
       history,
       userMessage: input.message,
-      context: this._brainstormContext(),
+      context: this._brainstormContext({
+        message: [input.message, ...history.map((item) => (item && item.text) || '')].join('\n'),
+      }),
       attachments: files.attachments,
       attachmentErrors: files.errors,
       autonomy: session.autonomy === true,
@@ -5112,11 +5227,15 @@ class Hub {
       const answer = await thinker({ system, user });
       const raw = util.str(answer, BRAINSTORM_MAX_TEXT);
       if (!raw) throw new Error('大脑返回了空回复');
-      // 剥离末尾 ```actions 代码块：已授权时真正建任务，未授权时只丢弃（不给主人看 JSON）。
+      // 剥离末尾 ```actions 代码块：已授权时真正建任务；系统提醒（create_reminder）不需要授权，
+      // 主人明确要求提醒时直接创建；未授权的 create_task 丢弃（不给主人看 JSON）。
       const parsed = splitBrainstormActionBlock(raw);
       const visible = parsed.text || raw;
-      if (session.autonomy && parsed.actions.length) {
-        actions = this._runBrainstormActions(session, parsed.actions);
+      const executable = parsed.actions.filter(
+        (action) => action.action === 'create_reminder' || session.autonomy,
+      );
+      if (executable.length) {
+        actions = this._runBrainstormActions(session, executable);
       }
       const notice = this._brainstormActionNotice(actions);
       const finalText = notice ? `${visible}\n\n---\n${notice}` : visible;
@@ -5128,8 +5247,12 @@ class Hub {
         role: 'assistant',
         text: `（大脑暂时无法回答：${util.truncate(error, 300)}）`,
         error,
+        model: modelLabel,
       });
-      this.log('warn', `头脑风暴失败：${error}`);
+      this.log(
+        'warn',
+        `头脑风暴失败（模型：${modelLabel || 'unknown'}${fileMode ? '，文件模式' : ''}）：${error}`,
+      );
     }
     this._touchBrainstorm(session);
     this._broadcastBrainstorm(session);
@@ -5153,14 +5276,47 @@ class Hub {
   }
 
   /**
-   * 执行头脑风暴回复里的 actions 块：目前只支持 create_task。
-   * 只有主人授权过（session.autonomy）才会被调用；单条失败只记录不抛，避免影响对话。
-   * @returns {Array<{action:string, taskId?:string, goalId?:string, instruction?:string, duplicate?:boolean, error?:string}>}
+   * 执行头脑风暴回复里的 actions 块：create_task / create_reminder。
+   * create_task 仅在主人授权过（session.autonomy）时传入；create_reminder 不需要授权。
+   * 单条失败只记录不抛，避免影响对话。
+   * @returns {Array<{action:string, taskId?:string, goalId?:string, reminderId?:string, title?:string, dueAt?:number, instruction?:string, duplicate?:boolean, error?:string}>}
    */
   _runBrainstormActions(session, actions) {
     const records = [];
     const mainDeviceId = util.str(this.settings.mainDeviceId, 80);
     for (const action of Array.isArray(actions) ? actions : []) {
+      if (action.action === 'create_reminder') {
+        const title = util.str(action.title, 80).trim();
+        const previewTitle = util.truncate(title, 60);
+        try {
+          if (!title) throw new Error('缺少提醒标题');
+          const parsedDue = parseDueAt(action.dueAt, Date.now());
+          if (!parsedDue.ok) throw new Error(parsedDue.error);
+          const reminder = this.createReminder({
+            title,
+            note: action.note || '',
+            dueAt: parsedDue.ms,
+            repeat: action.repeat || 'none',
+            notifyStyle: action.notifyStyle || 'gentle',
+            enabled: true,
+          });
+          records.push({
+            action: 'create_reminder',
+            reminderId: reminder.id,
+            title: reminder.title,
+            dueAt: reminder.dueAt,
+          });
+          this.log(
+            'info',
+            `头脑风暴直接建提醒：${reminder.id}（会话 ${session.id}）`,
+          );
+        } catch (err) {
+          const message = err && err.message ? err.message : String(err);
+          records.push({ action: 'create_reminder', title: previewTitle, error: util.truncate(message, 300) });
+          this.log('warn', `头脑风暴直接建提醒失败：${message}`);
+        }
+        continue;
+      }
       const instruction = util.str(action.instruction, 8000).trim();
       const preview = util.truncate(instruction, 120);
       try {
@@ -5208,6 +5364,12 @@ class Hub {
     const list = Array.isArray(records) ? records : [];
     if (!list.length) return '';
     const lines = list.map((record) => {
+      if (record.action === 'create_reminder') {
+        const title = util.truncate(record.title || '', 60);
+        if (record.error) return `建提醒失败（${util.truncate(record.error, 80)}）：${title}`;
+        const due = Number.isFinite(record.dueAt) ? `（${formatReminderDueAt(record.dueAt)}）` : '';
+        return `已创建提醒 ${record.reminderId}${due}：${title}`;
+      }
       const label = util.truncate(record.instruction || '', 60);
       if (record.error) return `建任务失败（${util.truncate(record.error, 80)}）：${label}`;
       if (record.duplicate) return `已存在同类任务 ${record.taskId}，未重复创建：${label}`;
@@ -5443,6 +5605,13 @@ class Hub {
     device.platform = manifest.platform;
     device.kind = manifest.kind;
     device.agentVersion = manifest.agentVersion;
+    if (manifest.agentFingerprint) {
+      if (manifest.agentFingerprint !== device.agentFingerprint) {
+        device.agentFingerprintAt = protocol.nowIso();
+      }
+      device.agentFingerprint = manifest.agentFingerprint;
+    }
+    device.reportingMode = manifest.reportingMode === 'worker' ? 'worker' : '';
     device.endpoint = manifest.endpoint;
     device.tags = [...manifest.tags];
     device.capabilities = {
@@ -5472,6 +5641,9 @@ class Hub {
       platform: manifest.platform,
       kind: manifest.kind,
       agentVersion: manifest.agentVersion,
+      agentFingerprint: manifest.agentFingerprint || '',
+      agentFingerprintAt: manifest.agentFingerprint ? now : null,
+      reportingMode: manifest.reportingMode === 'worker' ? 'worker' : '',
       endpoint: manifest.endpoint,
       remoteAddress: normalizeRemoteAddress(remoteAddress),
       services: [],
@@ -5544,6 +5716,21 @@ class Hub {
     if (remoteAddress) device.remoteAddress = normalizeRemoteAddress(remoteAddress);
     // 离线判定按设备实际心跳间隔放宽：记录 Hub 当前下发的间隔（设备下一拍生效）。
     device.heartbeatIntervalMs = this.heartbeatIntervalMs;
+    // 代理版本自检：心跳里带最新 agentVersion/agentFingerprint，旧设备不带时保留上次已知值。
+    if (typeof input.agentVersion === 'string' && input.agentVersion.trim()) {
+      device.agentVersion = util.str(input.agentVersion, 40);
+    }
+    if (typeof input.agentFingerprint === 'string') {
+      const fp = util.str(input.agentFingerprint, 64);
+      if (fp && fp !== device.agentFingerprint) {
+        device.agentFingerprint = fp;
+        device.agentFingerprintAt = protocol.nowIso();
+      }
+    }
+    // worker 模式（新版设备代理）：设备侧记录并主动更新任务状态，Hub 不再自己轮询/超时终结任务。
+    if (typeof input.reportingMode === 'string') {
+      device.reportingMode = input.reportingMode === 'worker' ? 'worker' : '';
+    }
     if (typeof input.status === 'string' && DEVICE_STATUSES.has(input.status) && input.status !== 'offline') {
       device.status = input.status;
     }
@@ -5613,25 +5800,59 @@ class Hub {
    * 重排不了（非活动态）就判失败。对账前只能等 maxRunSec 超时（最长 40 分钟），
    * 期间单并发设备的槽位被僵尸任务占满，新任务会被路由报 at capacity 挤到别的设备。
    * 只在设备明确上报 taskIds 时调用：老版本代理不带该字段，避免误杀正常任务。
+   * 2026-12-14 task_u6pvptw8 复盘：设备明明在执行（设备日志“开始执行任务”、Hub 收到大量 progress），
+   * 但某一次心跳自报 idle 且 taskIds 缺该任务，刚过 taskLostGraceMs（90s）就被判丢失并重派，
+   * 造成假阳性重试。因此判定改为「连续确认」：单次心跳只记录 _lostIdleSince；
+   * 设备恢复 busy / 任务重新出现在 taskIds / 有新的 progress 或自报活动时清空重来；
+   * 只有再次心跳仍缺失、且距首次缺失已过确认窗口（≥2 个心跳周期，至少 30s）才判丢失。
    * @param {object} device
    * @returns {number} 回收的任务数
    */
   _reconcileLostDeviceTasks(device) {
     if (!device || !device.online) return 0;
-    if (device.status !== 'idle' || (device.reportedRunning || 0) > 0) return 0;
+    const clearConfirm = () => {
+      for (const task of this.tasks.values()) {
+        if (task.assignedDeviceId === device.id) task._lostIdleSince = 0;
+      }
+    };
+    if (device.status !== 'idle' || (device.reportedRunning || 0) > 0) {
+      clearConfirm();
+      return 0;
+    }
     const reported = new Set(Array.isArray(device.runningTaskIds) ? device.runningTaskIds : []);
     const now = Date.now();
+    const confirmMs = Math.max(2 * this.heartbeatIntervalMs, 30 * 1000);
     const lost = [];
     for (const task of this.tasks.values()) {
       // waiting 是「等主人回答」的正常状态（Mika），设备本来就空闲，不能判丢失。
       if (task.status !== TASK_STATUS.RUNNING && task.status !== TASK_STATUS.ASSIGNED) continue;
       if (task.assignedDeviceId !== device.id) continue;
-      if (reported.has(task.id)) continue;
+      // worker 主动报备模式：任务生命周期由设备自报驱动，Hub 不再按「自报空闲」判丢失。
+      if (task.reportingMode === 'worker') continue;
+      if (reported.has(task.id)) {
+        task._lostIdleSince = 0;
+        continue;
+      }
       const since = task.startedAt ? Date.parse(task.startedAt) : NaN;
       if (!Number.isFinite(since) || now - since < this.taskLostGraceMs) continue;
+      // 最近 progress / selfReport 仍在推进：说明设备侧还活着，先不判丢（等下一次心跳再确认）。
+      const progressAt = task.progress && task.progress.at ? Date.parse(task.progress.at) : NaN;
+      const reportAt = task.selfReport && task.selfReport.at ? Date.parse(task.selfReport.at) : NaN;
+      const lastActivity = Math.max(Number.isFinite(progressAt) ? progressAt : 0, Number.isFinite(reportAt) ? reportAt : 0);
+      if (lastActivity && now - lastActivity < confirmMs) {
+        task._lostIdleSince = 0;
+        continue;
+      }
+      // 第一次观察到「自报空闲且不含该任务」只记录时间，等待下一次心跳确认。
+      if (!task._lostIdleSince) {
+        task._lostIdleSince = now;
+        continue;
+      }
+      if (now - task._lostIdleSince < confirmMs) continue;
       lost.push(task);
     }
     for (const task of lost) {
+      task._lostIdleSince = 0;
       if (!this._retryStalledTask(task, device, '设备自报空闲但任务未在执行（执行丢失）')) {
         this._finishTask(task, TASK_STATUS.FAILED, {
           error: '设备自报空闲但任务未在执行（执行丢失）',
@@ -5664,6 +5885,7 @@ class Hub {
       const report = normalizeSelfReport({ ...raw, at: protocol.nowIso() });
       if (!report) continue;
       if (report.attempt != null && Number.isFinite(task.attempts) && report.attempt < task.attempts) continue;
+      task._lostIdleSince = 0;
       const prev = task.selfReport;
       task.selfReport = report;
       applied += 1;
@@ -5676,8 +5898,68 @@ class Hub {
         );
         this.broadcast('task.updated', { task: this.taskToJson(task) });
       }
+      // worker 主动报备模式：以 worker 上报的阶段/结果驱动任务状态。
+      const workerMode = task.reportingMode === 'worker' || device.reportingMode === 'worker';
+      if (!workerMode || !ACTIVE_TASK_STATUSES.has(task.status)) continue;
+      if (task.status === TASK_STATUS.ASSIGNED) {
+        try {
+          this.handleAck(device, task.id);
+        } catch (err) {
+          this.log('warn', `worker 报备 ack 失败：${task.id}（${err && err.message ? err.message : err}）`);
+        }
+      }
+      if (report.phase === 'working' || report.phase === 'accepted') {
+        if (task.status === TASK_STATUS.WAITING) {
+          task.status = TASK_STATUS.RUNNING;
+          task.updatedAt = report.at || protocol.nowIso();
+          this.broadcast('task.updated', { task: this.taskToJson(task) });
+        }
+      } else if (report.phase === 'waiting_input') {
+        if (task.status !== TASK_STATUS.WAITING) {
+          task.status = TASK_STATUS.WAITING;
+          task.updatedAt = report.at || protocol.nowIso();
+          this.broadcast('task.updated', { task: this.taskToJson(task) });
+        }
+      } else if (report.phase === 'completed') {
+        this._finishTask(task, TASK_STATUS.COMPLETED, {
+          output: report.output == null ? undefined : report.output,
+          error: null,
+          eventMessage: `设备自报完成${report.detail ? `：${util.str(report.detail, 120)}` : ''}`,
+        });
+      } else if (report.phase === 'failed') {
+        this._finishTask(task, TASK_STATUS.FAILED, {
+          output: report.output == null ? undefined : report.output,
+          error: report.error || report.detail || '设备执行失败',
+          eventMessage: `设备自报失败${report.detail ? `：${util.str(report.detail, 120)}` : ''}`,
+        });
+      } else if (report.phase === 'cancelled') {
+        this._finishTask(task, TASK_STATUS.CANCELLED, {
+          output: report.output == null ? undefined : report.output,
+          error: report.error || report.detail || '任务已取消',
+          eventMessage: `设备自报取消${report.detail ? `：${util.str(report.detail, 120)}` : ''}`,
+        });
+      }
     }
     if (applied) this.schedulePersist();
+    return applied;
+  }
+
+  /**
+   * HTTP 侧入口：设备主动上报任务状态（POST /api/devices/:id/task-reports）。
+   * worker 模式下由报备驱动任务状态，Hub 负责收口与通知。
+   * @param {object} device
+   * @param {Array<object>} reports
+   * @returns {number}
+   */
+  applyTaskReports(device, reports) {
+    if (!device) return 0;
+    this.touch(device);
+    const applied = this._applyTaskReports(device, reports);
+    if (applied) {
+      this._syncDeviceHealthNotice(device);
+      this.broadcast('device.updated', { device: this.deviceToJson(device) });
+      this.schedulePersist();
+    }
     return applied;
   }
 
@@ -5917,9 +6199,10 @@ class Hub {
     return this.tasks.get(id) || null;
   }
 
-  listTasks({ status, deviceId, includeArchived = false, includeTrashed = false, limit } = {}) {
+  listTasks({ status, deviceId, includeArchived = false, includeTrashed = false, limit, offset } = {}) {
     this.reconcilePlans();
     const safeLimit = util.clampInt(limit, 100, 1, 500);
+    const safeOffset = util.clampInt(offset, 0, 0, 10000000);
     let tasks = [...this.tasks.values()];
     if (!includeArchived) tasks = tasks.filter((task) => !task.archived);
     if (!includeTrashed) tasks = tasks.filter((task) => !task.trashedAt);
@@ -5928,7 +6211,7 @@ class Hub {
       tasks = tasks.filter((task) => task.assignedDeviceId === deviceId);
     }
     tasks.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-    return tasks.slice(0, safeLimit).map((task) => this.taskToJson(task));
+    return tasks.slice(safeOffset, safeOffset + safeLimit).map((task) => this.taskToJson(task));
   }
 
   // ---------------------------------------------------------------- 路由提示（A 方案）
@@ -6014,6 +6297,43 @@ class Hub {
     const onlinePc = pcs.find((device) => device.online);
     if (onlinePc) return onlinePc.id;
     return pcs.length ? pcs[0].id : null;
+  }
+
+  /**
+   * 电脑侧任务（尤其是开发/设计任务）的落点：优先挑能满足任务硬性要求（技能/模型等）的在线电脑，
+   * 例如带 uiux-design / coding-standards 的编码机；没有额外要求或主设备本身满足时，仍沿用主设备/本机。
+   * @param {object} task
+   * @returns {string|null}
+   */
+  _pickPcDeviceForTask(task) {
+    const requirements = { ...((task && task.requirements) || {}) };
+    delete requirements.deviceId;
+    const pcs = [...this.devices.values()].filter((device) => !device.disabled && !this._isPhoneDevice(device));
+    const online = pcs.filter((device) => device.online);
+    const pool = online.length ? online : pcs;
+    if (!pool.length) return null;
+    const matching = pool.filter((device) => this._matchDeviceRequirements(device, requirements).ok);
+    const primaryId = this._primaryPcDeviceId();
+    if (!matching.length) return primaryId;
+    if (matching.some((device) => device.id === primaryId)) return primaryId;
+    const scored = matching
+      .map((device) => ({
+        device,
+        score: protocol.scoreDevice(
+          {
+            id: device.id,
+            capabilities: this._capabilitiesForMatch(device),
+            load: { running: 0, max: device.load.max },
+            lastSeenAt: device.lastSeenAt,
+          },
+          requirements,
+        ).score,
+      }))
+      .sort(
+        (a, b) =>
+          b.score - a.score || String(b.device.lastSeenAt).localeCompare(String(a.device.lastSeenAt)),
+      );
+    return scored[0] ? scored[0].device.id : primaryId;
   }
 
   _taskProject(task) {
@@ -6296,6 +6616,7 @@ class Hub {
       // 时长档位（docs/LONG-TASK-PROPOSAL.md §A）：quick/long/batch；maxRunSec 是单次执行墙钟上限。
       durationClass: value.durationClass || 'quick',
       maxRunSec: Math.max(value.maxRunSec || value.timeoutSec, value.timeoutSec),
+      reportingMode: '',
       output: null,
       error: null,
       autoRetry: input.autoRetry !== false,
@@ -6456,7 +6777,7 @@ class Hub {
       const currentDevice = task.requirements.deviceId ? this.devices.get(task.requirements.deviceId) : null;
       if (!currentDevice || this._isPhoneDevice(currentDevice)) {
         const previousLabel = currentDevice ? deviceDisplayName(currentDevice) : '';
-        const pcDeviceId = this._primaryPcDeviceId();
+        const pcDeviceId = this._pickPcDeviceForTask(task);
         const pcDevice = pcDeviceId ? this.devices.get(pcDeviceId) : null;
         if (pcDeviceId) {
           task.requirements = { ...task.requirements, deviceId: pcDeviceId };
@@ -6495,6 +6816,39 @@ class Hub {
           + (targetDevice ? `「${deviceDisplayName(targetDevice)}」` : '')
           + '：保留手机执行，设备代理会把文件推到手机 Download 并改写路径',
       });
+    }
+    // 开发任务核实：开发/设计类任务（自动注入 coding-standards / uiux-design 等技能）在派发前
+    // 再确认一次当前指定设备能不能承载这些技能；不能而另一台在线电脑可以时，改派到那台开发机，
+    // 否则任务会被技能门槛饿死在队列里（例如母机缺 uiux-design，编码机才有）。
+    // 用户明确点名具体设备（非泛称）时不覆盖。
+    const devSkills = util
+      .arr(task.autoSkills)
+      .map(String)
+      .filter((skill) => ['uiux-design', 'coding-standards', 'programmer'].includes(skill));
+    const namedDevice = Boolean(mention && mention.matchedText && !isGenericDeviceAlias(mention.matchedText));
+    if (devSkills.length && !namedDevice && !internal.noHostGuard) {
+      const currentDevice = task.requirements.deviceId ? this.devices.get(task.requirements.deviceId) : null;
+      const requirementsWithoutPin = { ...task.requirements };
+      delete requirementsWithoutPin.deviceId;
+      // 只处理「已经钉在一台电脑上、但这台电脑缺技能」的开发任务；
+      // 钉在手机上的任务由 host-guard/派发逻辑按指令判断，避免把真正的手机操作任务改派走。
+      if (currentDevice && !this._isPhoneDevice(currentDevice)) {
+        const currentOk = this._matchDeviceRequirements(currentDevice, requirementsWithoutPin).ok;
+        if (!currentOk) {
+          const alternativeId = this._pickPcDeviceForTask(task);
+          if (alternativeId && alternativeId !== currentDevice.id) {
+            const alternative = this.devices.get(alternativeId);
+            task.requirements = { ...task.requirements, deviceId: alternativeId };
+            task.events.push({
+              at: protocol.nowIso(),
+              type: 'dev-route',
+              message:
+                `开发任务核实：当前指定「${deviceDisplayName(currentDevice)}」不满足技能 ${devSkills.join('、')}`
+                + ` → 改派开发机「${alternative ? deviceDisplayName(alternative) : alternativeId}」`,
+            });
+          }
+        }
+      }
     }
     // 规划子任务兜底：太短的 timeoutSec（如 60/90/180s）会让长任务必然超时。
     const planFloor = this._planSubtaskTimeoutFloor(task);
@@ -6719,9 +7073,86 @@ class Hub {
     const goals = Array.from(this.goals.values());
     return {
       projects: projects.buildProjects({ tasks, goals, registry }),
+      accounts: this.gitAccountsInfo().accounts.map((account) => ({
+        id: account.id,
+        name: account.name,
+        provider: account.provider,
+        host: account.host,
+        owner: account.owner,
+        hasToken: Boolean(account.hasToken),
+      })),
       file: projects.registryPath(this.dataDir),
       generatedAt: new Date().toISOString(),
     };
+  }
+
+  /**
+   * 新建项目（POST /api/projects）：登记到 hub/data/projects.json。
+   * 项目标识同时是任务 requirements.project 的取值，创建后不可改名（只能改展示信息）。
+   */
+  createProject(input) {
+    const checked = projects.sanitizeProjectInput(input);
+    if (!checked.ok) throw badRequest(checked.error);
+    const key = checked.value.key;
+    const registry = projects.loadRegistry(this.dataDir);
+    if (registry[key]) throw conflict(`项目已存在：${key}`);
+    this._assertProjectAccount(checked.value.account);
+    const now = protocol.nowIso();
+    this._writeProjectRegistry(key, { ...checked.value, createdAt: now, updatedAt: now });
+    this.broadcast('projects.updated', { key, at: now });
+    this.log('info', `项目已创建：${key}（${projects.registryPath(this.dataDir)}）`);
+    return this.projectsView();
+  }
+
+  /** 编辑项目（PATCH /api/projects/:key）：只改展示信息、Git 账号与开发文档。 */
+  updateProject(keyInput, input) {
+    const keyCheck = projects.normalizeProjectKey(keyInput);
+    if (!keyCheck.ok) throw badRequest(keyCheck.error);
+    const key = keyCheck.key;
+    const registry = projects.loadRegistry(this.dataDir);
+    const existing = registry[key];
+    if (!existing) throw notFound(`项目不存在：${key}`);
+    const checked = projects.sanitizeProjectInput({ ...input, key });
+    if (!checked.ok) throw badRequest(checked.error);
+    this._assertProjectAccount(checked.value.account);
+    const now = protocol.nowIso();
+    const next = {
+      ...existing,
+      ...checked.value,
+      createdAt: existing.createdAt || now,
+      updatedAt: now,
+    };
+    this._writeProjectRegistry(key, next);
+    this.broadcast('projects.updated', { key, at: now });
+    this.log('info', `项目已更新：${key}`);
+    return this.projectsView();
+  }
+
+  _assertProjectAccount(accountId) {
+    const id = String(accountId || '').trim();
+    if (!id) return;
+    const accounts = this.gitAccounts().accounts;
+    if (!accounts.some((account) => account.id === id)) throw badRequest(`Git 账号不存在：${id}`);
+  }
+
+  /** 只写本机 data/projects.json（内置 defaults 不动）；原子写，避免 Hub 崩溃留半个文件。 */
+  _writeProjectRegistry(key, entry) {
+    const file = projects.registryPath(this.dataDir);
+    const local = projects.readRegistryFile(file);
+    local[key] = {
+      name: entry.name || '',
+      desc: entry.desc || '',
+      repo: entry.repo || '',
+      url: entry.url || '',
+      account: entry.account || '',
+      doc: entry.doc || '',
+      docName: entry.docName || '',
+      createdAt: entry.createdAt || '',
+      updatedAt: entry.updatedAt || '',
+    };
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(local, null, 2)}\n`, 'utf8');
+    fs.renameSync(tmp, file);
   }
 
   /** 校验并写入规则文件（PUT /api/routing-rules）；写后立即热生效。 */
@@ -8504,6 +8935,8 @@ class Hub {
     task.assignedDeviceName = deviceDisplayName(device);
     task.updatedAt = now;
     task.error = null;
+    // worker 模式：这台设备会记录并主动上报任务状态；Hub 派发后不再自己 timeout 终结它。
+    task.reportingMode = device.reportingMode === 'worker' ? 'worker' : '';
     // 第一次派发即固定亲和设备：后续失败重试/重投继续交给同一台主机，保留项目上下文。
     if (!task.affinity) {
       task.affinity = {
@@ -8955,6 +9388,16 @@ class Hub {
    */
   _refreshTaskTimeout(task) {
     if (!task || !ACTIVE_TASK_STATUSES.has(task.status)) return;
+    // worker 模式：任务到达设备后由设备侧主动上报状态/结果，Hub 不再用墙钟 timeout 判失败。
+    // 只清掉 Hub 自己的超时计时器；ack 计时器仍保留，用于发现「命令根本没被设备领走」。
+    if (task.reportingMode === 'worker') {
+      const entry = this._timers.get(task.id);
+      if (entry && entry.timeout) {
+        clearTimeout(entry.timeout);
+        entry.timeout = null;
+      }
+      return;
+    }
     // 即使设备一直发 keepalive，任务也不能无限延长：到达总运行上限后按运行超时处理
     // （_timeoutTask 会在 maxAttempts 内自动重试）。上限来自任务自己的 maxRunSec
     // （时长档位 quick/long/batch，见 docs/LONG-TASK-PROPOSAL.md §A）；旧任务没有 maxRunSec
@@ -9043,9 +9486,13 @@ class Hub {
   }
 
   handleDeviceLost(device, reason) {
-    const affected = [...this.tasks.values()].filter(
-      (task) => task.assignedDeviceId === device.id && ACTIVE_TASK_STATUSES.has(task.status),
-    );
+    const affected = [...this.tasks.values()].filter((task) => {
+      if (task.assignedDeviceId !== device.id || !ACTIVE_TASK_STATUSES.has(task.status)) return false;
+      // worker 主动报备模式：短暂心跳超时不终止任务，设备上线后会补报状态；
+      // 设备被禁用/删除等管理员动作仍按原逻辑结束任务。
+      if (task.reportingMode === 'worker' && reason === 'heartbeat timeout') return false;
+      return true;
+    });
     for (const task of affected) this._dispatchFailure(task, device, reason);
   }
 
@@ -9332,6 +9779,8 @@ class Hub {
     if (task.assignedDeviceId !== device.id) throw conflict('任务未分配给该设备');
     if (!ACTIVE_TASK_STATUSES.has(task.status)) throw conflict(`任务状态 ${task.status} 不接受进度`);
     const input = util.isPlainObject(body) ? body : {};
+    // 设备仍在发 progress / keepalive：说明任务确实在跑，清空「执行丢失」确认计时。
+    task._lostIdleSince = 0;
     if (input.keepalive === true) {
       // 设备仍在执行：只续期超时计时器，不写进度/事件，避免刷屏和频繁持久化。
       task.updatedAt = protocol.nowIso();
@@ -9427,6 +9876,7 @@ class Hub {
       const message = util.str(input.error, 1000) || '设备执行失败';
       const stalled = /stalled|无进度|执行超时|timeout|超时/i.test(message);
       const canRetry =
+        task.reportingMode !== 'worker' &&
         stalled && this.autoRetryOnTimeout && task.autoRetry !== false && task.attempts < task.maxAttempts;
       if (canRetry && this._retryStalledTask(task, device, message)) {
         return { task, ignored: false, retried: true };

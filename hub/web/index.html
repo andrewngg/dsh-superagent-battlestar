@@ -11,7 +11,7 @@
   <title>BattleStar · 控制台</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="assets/vendor/select2.min.css">
-  <link rel="stylesheet" href="assets/style.css?v=20261214a">
+  <link rel="stylesheet" href="assets/style.css?v=20261217c">
 </head>
 <body>
   <!-- 静态图标库（仅常量路径，不承载用户数据） -->
@@ -254,13 +254,21 @@
                   <p class="panel-sub" id="tasks-sub">正在加载…</p>
                 </div>
                 <div class="task-head-tools">
+                  <div class="filter-row task-kind-row" id="task-kind-filters" role="group" aria-label="任务类型">
+                    <button type="button" class="filter-chip is-active" data-kind="manual">非每日任务</button>
+                    <button type="button" class="filter-chip" data-kind="daily">每日任务</button>
+                    <button type="button" class="filter-chip" data-kind="all">全部任务</button>
+                  </div>
                   <div class="filter-row" id="task-filters" role="group" aria-label="任务筛选">
-                    <button type="button" class="filter-chip" data-filter="all">全部</button>
-                    <button type="button" class="filter-chip is-active" data-filter="active">进行中</button>
+                    <button type="button" class="filter-chip is-active" data-filter="all">全部</button>
+                    <button type="button" class="filter-chip" data-filter="active">进行中</button>
                     <button type="button" class="filter-chip" data-filter="completed">已完成</button>
                     <button type="button" class="filter-chip" data-filter="failed">失败</button>
                     <button type="button" class="filter-chip" data-filter="trash">垃圾桶</button>
                     <button type="button" class="filter-chip" data-filter="archived">已归档</button>
+                  </div>
+                  <div class="task-search-row">
+                    <input type="search" id="task-search" class="task-search" placeholder="模糊搜索任务（指令、ID、输出）" aria-label="搜索任务" autocomplete="off">
                   </div>
                   <div class="panel-head-actions">
                     <button type="button" class="btn btn-ghost btn-sm" id="tasks-clear-failed" hidden title="把失败任务全部移到垃圾桶（进行中的计划会先取消），可在垃圾桶恢复">清空失败任务</button>
@@ -272,6 +280,7 @@
               <div id="tasks-attention" class="tasks-attention" hidden></div>
               <div id="task-recovery-hint" class="recovery-hint" hidden></div>
               <div id="task-list" class="task-list" aria-live="polite"></div>
+              <button type="button" class="btn btn-ghost btn-sm task-load-more" id="tasks-load-more" hidden>加载更多任务</button>
             </section>
           </div>
         </div>
@@ -435,9 +444,55 @@
                   <p class="panel-sub" id="projects-sub">正在加载…</p>
                 </div>
                 <div class="panel-head-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="project-new">新建项目</button>
                   <button type="button" class="btn btn-ghost btn-sm" id="projects-refresh" title="重新拉取项目列表">刷新</button>
                 </div>
               </div>
+              <form id="project-form" class="project-form" hidden autocomplete="off">
+                <div class="project-form-head">
+                  <h3 id="project-form-title">新建项目</h3>
+                  <button type="button" class="icon-btn" id="project-form-close" aria-label="关闭表单">×</button>
+                </div>
+                <div class="project-form-grid">
+                  <label class="field" for="pf-key">
+                    <span class="field-label">项目标识</span>
+                    <input id="pf-key" name="key" maxlength="60" placeholder="例如 job-seeker" required>
+                    <small class="field-hint">任务里的项目名用这个值；创建后不可修改。</small>
+                  </label>
+                  <label class="field" for="pf-name">
+                    <span class="field-label">显示名称</span>
+                    <input id="pf-name" maxlength="80" placeholder="不填就用项目标识">
+                  </label>
+                  <label class="field field-wide" for="pf-desc">
+                    <span class="field-label">项目描述</span>
+                    <textarea id="pf-desc" rows="2" maxlength="200" placeholder="一句话说明这个项目做什么"></textarea>
+                  </label>
+                  <label class="field" for="pf-account">
+                    <span class="field-label">Git 账号</span>
+                    <select id="pf-account"><option value="">不绑定</option></select>
+                  </label>
+                  <label class="field" for="pf-repo">
+                    <span class="field-label">仓库地址</span>
+                    <input id="pf-repo" maxlength="300" placeholder="https://github.com/…">
+                  </label>
+                  <label class="field field-wide" for="pf-url">
+                    <span class="field-label">预览地址</span>
+                    <input id="pf-url" maxlength="300" placeholder="https://…（可不填）">
+                  </label>
+                  <label class="field field-wide" for="pf-doc">
+                    <span class="field-label">开发文档（Markdown）</span>
+                    <textarea id="pf-doc" class="project-doc-input" rows="8" maxlength="20000" placeholder="粘贴开发说明，或上传 .md 文件"></textarea>
+                  </label>
+                </div>
+                <div class="project-form-foot">
+                  <label class="btn btn-ghost btn-sm" for="pf-doc-file">上传 .md</label>
+                  <input type="file" id="pf-doc-file" accept=".md,.markdown,.txt,text/markdown,text/plain" hidden>
+                  <span class="project-doc-name" id="pf-doc-name"></span>
+                  <span class="project-form-error" id="pf-error" role="alert" hidden></span>
+                  <button type="submit" class="btn btn-primary btn-sm" id="pf-save">保存</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="pf-cancel">取消</button>
+                </div>
+              </form>
               <div id="projects-summary" class="projects-summary" hidden></div>
               <div id="project-cards" class="project-cards" aria-live="polite"></div>
               <div id="projects-empty" class="decisions-empty" hidden>
@@ -892,8 +947,8 @@
 
   <script src="assets/vendor/jquery.min.js" defer></script>
   <script src="assets/vendor/select2.min.js" defer></script>
-  <script src="assets/i18n.js?v=20261214a" defer></script>
-  <script src="assets/review-pages.js?v=20261214a" defer></script>
-  <script src="assets/app.js?v=20261214a" defer></script>
+  <script src="assets/i18n.js?v=20261217c" defer></script>
+  <script src="assets/review-pages.js?v=20261217c" defer></script>
+  <script src="assets/app.js?v=20261217c" defer></script>
 </body>
 </html>

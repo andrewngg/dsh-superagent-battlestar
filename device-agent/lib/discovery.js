@@ -16,6 +16,7 @@ const path = require('node:path');
 
 const { requestJson, joinUrl, normalizeBaseUrl } = require('./http');
 const { normalizeManifest } = require('../../shared/protocol.js');
+const { computeAgentFingerprint } = require('../../shared/agent-fingerprint.js');
 
 const AGENT_VERSION = (() => {
   try {
@@ -24,6 +25,15 @@ const AGENT_VERSION = (() => {
     return '0.1.0';
   }
 })();
+
+/** 当前代理源码指纹（计算失败时为空，Hub 会显示「未上报」）。 */
+function agentFingerprint() {
+  try {
+    return computeAgentFingerprint(path.resolve(__dirname, '..', '..'));
+  } catch {
+    return '';
+  }
+}
 
 const PLATFORMS = ['windows', 'macos', 'linux', 'android', 'other'];
 const KINDS = ['dsh', 'ollama', 'openai-gateway', 'multi', 'custom'];
@@ -605,6 +615,9 @@ async function discover(options = {}) {
     platform: options.platform || detectPlatform(env),
     kind: 'custom',
     agentVersion: AGENT_VERSION,
+    // worker 模式：设备侧记录并主动更新任务状态；Hub 派发后不再自己轮询/超时终结任务。
+    reportingMode: 'worker',
+    agentFingerprint: agentFingerprint(),
     tags: [],
     models: [],
     profiles: [],

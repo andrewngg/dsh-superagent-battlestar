@@ -27,6 +27,18 @@ const ROUTING_AFTER_RE =
 // 地名前的否定语境（最多跨 6 个字符，避免把「不要用这个，改用 Mika」误伤成否定 Mika）。
 const NEGATION_RE = /(?:不要|不用|别|勿|禁止|切忌|无需|不需要)[^，。；;!?！？\n]{0,6}$/;
 const LATIN_OR_DIGIT_RE = /[a-z0-9]/;
+// 设备类别的泛称。开发语境里的「手机端 / 安卓端」指的是客户端形态，不是点名某台手机；
+// 这类词永远不作为别名（昵称/名称/ID 原样保留）。只有用户点名昵称/设备名时才算点名。
+const GENERIC_ALIASES = new Set([
+  '手机',
+  '手机端',
+  '安卓',
+  '安卓端',
+  'android',
+  'iphone',
+  'ios',
+  '苹果手机',
+]);
 
 function canonical(value) {
   return String(value == null ? '' : value)
@@ -69,24 +81,19 @@ function collectAliases(devices) {
     if (device.name) {
       pushAlias(map, device.name, 3, device);
       for (const part of String(device.name).split(SPLIT_RE)) {
-        if (part && canonical(part).length >= 2) pushAlias(map, part, 3, device);
+        if (part && canonical(part).length >= 2 && !GENERIC_ALIASES.has(canonical(part))) {
+          pushAlias(map, part, 3, device);
+        }
       }
     }
     for (const tag of Array.isArray(device.tags) ? device.tags : []) {
-      if (typeof tag === 'string' && canonical(tag).length >= 2) pushAlias(map, tag, 2, device);
+      if (typeof tag === 'string' && canonical(tag).length >= 2 && !GENERIC_ALIASES.has(canonical(tag))) {
+        pushAlias(map, tag, 2, device);
+      }
     }
   }
-  // 只注册了一台 Android 设备时，「手机」「安卓」就是无歧义别名。
-  const androids = list.filter(
-    (device) => device && device.id && !device.disabled && String(device.platform || '').toLowerCase() === 'android',
-  );
-  if (androids.length === 1) {
-    const device = androids[0];
-    const existing = map.get(canonical('手机'));
-    if (!existing || !existing.devices.has(device.id)) pushAlias(map, '手机', 2, device);
-    const existingAndroid = map.get(canonical('安卓'));
-    if (!existingAndroid || !existingAndroid.devices.has(device.id)) pushAlias(map, '安卓', 1, device);
-  }
+  // 不再把「唯一一台 Android 设备」自动注册成「手机」「安卓」别名：
+  // 开发任务里的「手机端」是客户端术语，不是点名某台手机。
   return map;
 }
 

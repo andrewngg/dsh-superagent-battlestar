@@ -33,6 +33,7 @@ const REVIEW_NOTE_RE = /^\/api\/review-notes\/([^/]+)$/;
 const RECORD_RE = /^\/api\/records\/([^/]+)$/;
 const DSH_JOB_RE = /^\/api\/dsh\/job\/([^/]+)$/;
 const GIT_ACCOUNT_REPOS_RE = /^\/api\/git\/accounts\/([^/]+)\/repos$/;
+const PROJECT_ADMIN_RE = /^\/api\/projects\/([^/]+)$/;
 // DSH 的 Web 端口每次启动都可能变化（桌面版默认随机端口），因此 bridge 地址是可运行时
 // 更新的：优先用插件通过 POST /api/dsh/bridge 同步进来的值（同时落盘 <dataDir>/dsh-bridge.json），
 // 其次环境变量 DSH_BRIDGE_URL，最后才是历史默认端口。
@@ -338,6 +339,12 @@ async function handleRequest(hub, req, res) {
     const reason = util.str(body && body.reason, 120) || 'console';
     const result = hub.requestRestart(reason);
     return sendJson(res, 202, { ok: true, ...result, hubTime: protocol.nowIso() });
+  }
+
+  if (pathname === '/api/system/self-check') {
+    requireAdmin(hub, req, url);
+    if (method !== 'GET') throw notFound('接口不存在');
+    return sendJson(res, 200, { selfCheck: hub.agentSelfCheck(), hubTime: protocol.nowIso() });
   }
 
   if (pathname === '/api/events') {
@@ -996,11 +1003,32 @@ async function handleRequest(hub, req, res) {
     throw notFound('接口不存在');
   }
 
-  // 项目一览：GET /api/projects（只读聚合，供 Web「项目」页用）。
+  // 项目：GET 一览（聚合 + 登记表），POST 新建（写本机 data/projects.json）。
   if (pathname === '/api/projects') {
     requireAdmin(hub, req, url);
-    if (method !== 'GET') throw notFound('接口不存在');
-    return sendJson(res, 200, hub.projectsView());
+    if (method === 'GET') return sendJson(res, 200, hub.projectsView());
+    if (method === 'POST') {
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, hub.createProject(body));
+    }
+    throw notFound('接口不存在');
+  }
+
+  // 编辑项目：PATCH /api/projects/:key（只改展示信息、Git 账号与开发文档）。
+  const projectMatch = PROJECT_ADMIN_RE.exec(pathname);
+  if (projectMatch) {
+    requireAdmin(hub, req, url);
+    let projectKey;
+    try {
+      projectKey = decodeURIComponent(projectMatch[1]);
+    } catch (err) {
+      throw badRequest('项目标识非法');
+    }
+    if (method === 'PATCH' || method === 'PUT') {
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, hub.updateProject(projectKey, body));
+    }
+    throw notFound('接口不存在');
   }
 
   // 多 Git 账号：GET 列表（token 隐藏），PUT 整体保存（token 留空 = 保留原值）。
@@ -1051,6 +1079,7 @@ async function handleRequest(hub, req, res) {
         includeArchived: queryString(url, 'includeArchived') === '1',
         includeTrashed: queryString(url, 'includeTrashed') === '1',
         limit: queryNumber(url, 'limit'),
+        offset: queryNumber(url, 'offset'),
       });
       return sendJson(res, 200, { tasks });
     }
@@ -1327,6 +1356,15 @@ async function handleDeviceScoped(hub, req, res, url, method, deviceId, rest) {
     });
     if (!res.writableEnded) sendJson(res, 200, { commands });
     return;
+  }
+
+  // worker 主动报备：设备把任务阶段/结果主动推给 Hub（结果接口丢失时的兜底 + 状态驱动）。
+  if (rest === 'task-reports') {
+    if (method !== 'POST') throw notFound('接口不存在');
+    const body = await readJsonBody(req);
+    const reports = Array.isArray(body && body.reports) ? body.reports : [];
+    const applied = hub.applyTaskReports(device, reports);
+    return sendJson(res, 200, { ok: true, applied });
   }
 
   if (rest === 'unregister') {

@@ -87,6 +87,25 @@ test('收到即 ack：入队时立即 ack，同一个 taskId 的重复派发被�
   assert.deepEqual(calls.acks, ['task_a'], '已 ack 过的任务不再重复 ack');
 });
 
+test('重复派发已在执行的任务：只做幂等 ack，不上报「排队中」', async (t) => {
+  const { agent, calls } = createHarness(t);
+  // 模拟任务正在执行、但 ackedTasks 里没有记录（Hub 重派时常见）：
+  // running 里 1 个任务时，若走 _ackOnReceipt 的 _announceQueued 会误报「排队中（第 2 位）」。
+  agent.running.set('task_r', { taskId: 'task_r' });
+  agent.taskIdIndex.add('task_r');
+
+  agent.enqueueCommands([runCommand('cmd_r2', 'task_r')]);
+  await waitUntil(() => agent.stats.duplicateCommands === 1, { label: '重复派发计数' });
+  await waitUntil(() => calls.acks.includes('task_r'), { label: '重复派发幂等 ack' });
+
+  const queuedReports = calls.progresses.filter(
+    (item) => item.taskId === 'task_r' && item.body && /排队中/.test(String(item.body.message || '')),
+  );
+  assert.equal(queuedReports.length, 0, '执行中的任务不能被误报为「排队中（第 N 位）」');
+  assert.equal(agent.queue.length, 0, '执行中的任务不应被再次放进队列');
+  assert.equal(agent.ackedTasks.has('task_r'), true, '幂等 ack 成功后应登记已 ack');
+});
+
 test('ack 失败时丢弃排队命令，等待 Hub 重新派发', async (t) => {
   const { agent, calls } = createHarness(t);
   agent.client.ack = async (taskId) => {

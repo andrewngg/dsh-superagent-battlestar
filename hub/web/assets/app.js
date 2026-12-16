@@ -379,6 +379,7 @@
     settings: null,
     joinCode: '',
     devices: new Map(),
+    agentSelfCheck: null, // 快照里的工作机代理版本自检汇总
     tasks: [],
     stats: null,
     activity: [],
@@ -441,7 +442,13 @@
     reviewNoteDraft: { text: '', blockKind: null, blockLabel: null },
     reviewNoteBusy: '',
     reviewNoteEditingId: '',
-    taskFilter: 'active', // 默认筛选「进行中」
+    taskKind: 'manual', // 任务类型筛选：manual=非每日任务 / daily=每日任务 / all=全部
+    taskSearch: '',
+    taskVisibleLimit: 40, // 每次渲染的根任务上限，点「加载更多任务」递增
+    tasksFullLoaded: false,
+    tasksFullLoading: false,
+    tasksFullError: '',
+    taskFilter: 'all', // 默认显示全部状态，旧任务也能直接看到
     tasksCollapsed: true,
     /* 项目页：从 Hub 聚合的任务/目标项目列表 */
     projects: [],
@@ -449,6 +456,8 @@
     projectsLoaded: false,
     projectsLoading: false,
     projectsError: '',
+    projectAccounts: [], // /api/projects 同时下发的 Git 账号（id/name/provider/owner）
+    projectForm: { open: false, mode: 'create', key: '' }, // 新建/编辑项目表单
     projectCursor: -1, // 项目下拉建议的键盘选中项（-1=没有）
     projectCursorKey: '',
     selectedSkills: new Set(),
@@ -890,10 +899,15 @@
     state.health = health && typeof health === 'object' ? health : null;
     state.sse.disabled = false;
     state.sse.attempts = 0;
+    state.tasks = [];
+    state.tasksFullLoaded = false;
+    state.tasksFullLoading = false;
+    state.tasksFullError = '';
     saveSession(base, token);
     applySnapshot(snapshot);
     showAppView();
     startSse();
+    void ensureAllTasksLoaded();
     const initialTab = currentTabFromHash();
     setTab(initialTab.cat, { scroll: false, brainView: initialTab.brainView, devView: initialTab.devView, taskView: initialTab.taskView });
     if (initialTab.review) openReviewPage();
@@ -910,6 +924,9 @@
     state.connected = false;
     state.devices = new Map();
     state.tasks = [];
+    state.tasksFullLoaded = false;
+    state.tasksFullLoading = false;
+    state.tasksFullError = '';
     state.stats = null;
     state.routeTask = null;
     state.goals = [];
@@ -1237,9 +1254,20 @@
     if (!data || typeof data !== 'object') return;
     const devices = arr(data.devices).filter((d) => d && d.id);
     state.devices = new Map(devices.map((d) => [d.id, d]));
-    const tasks = arr(data.tasks).slice();
-    tasks.sort((a, b) => (parseIso(b.createdAt) || 0) - (parseIso(a.createdAt) || 0));
-    state.tasks = tasks;
+    if (data.agentSelfCheck && typeof data.agentSelfCheck === 'object') state.agentSelfCheck = data.agentSelfCheck;
+    const tasks = arr(data.tasks).filter((task) => task && task.id).slice();
+    // 快照只带最近几十条任务：按 id 合并进已加载的完整列表，避免旧任务/旧线程根被覆盖掉。
+    const byId = new Map();
+    for (const task of state.tasks) {
+      if (task && task.id) byId.set(task.id, task);
+    }
+    for (const task of tasks) {
+      const prev = byId.get(task.id);
+      byId.set(task.id, prev ? { ...prev, ...task } : task);
+    }
+    state.tasks = Array.from(byId.values()).sort(
+      (a, b) => (parseIso(b.createdAt) || 0) - (parseIso(a.createdAt) || 0),
+    );
     if (data.stats && typeof data.stats === 'object') state.stats = data.stats;
     if (data.server && typeof data.server === 'object') state.server = data.server;
     if (data.settings && typeof data.settings === 'object') {
@@ -1299,6 +1327,44 @@
     ensureGoalsLoaded();
     ensureRemindersLoaded();
     if (state.remindersLoaded) syncRemindersToApk();
+  }
+
+  /**
+   * 快照只带最近 50 条任务；任务页需要找回旧任务，
+   * 所以用 /api/tasks 的 offset 分页把完整任务集（含已归档/垃圾桶）拉回来一次。
+   */
+  async function ensureAllTasksLoaded(force = false) {
+    if (!state.connected || state.tasksFullLoading) return;
+    if (state.tasksFullLoaded && !force) return;
+    state.tasksFullLoading = true;
+    try {
+      const pageSize = 500;
+      const all = [];
+      let offset = 0;
+      for (let page = 0; page < 20; page += 1) {
+        const data = await api(
+          `/api/tasks?includeArchived=1&includeTrashed=1&limit=${pageSize}&offset=${offset}`,
+          { timeout: 20000 },
+        );
+        const batch = arr(data && data.tasks).filter((task) => task && task.id);
+        for (const task of batch) all.push(task);
+        if (batch.length < pageSize) break;
+        offset += batch.length;
+      }
+      state.tasks = all.sort(
+        (a, b) => (parseIso(b.createdAt) || 0) - (parseIso(a.createdAt) || 0),
+      );
+      state.tasksFullLoaded = true;
+      state.tasksFullError = '';
+      state.sigs.tasks = '';
+      renderTasks();
+      maybeAutoOpen();
+    } catch (err) {
+      if (err && err.status === 401) handleAuthLost(err.message);
+      else state.tasksFullError = err && err.message ? err.message : '加载失败';
+    } finally {
+      state.tasksFullLoading = false;
+    }
   }
 
   /** 把任务进度/完成事件桥接给 Android APK（浏览器中不存在 ButlerBridge，自动忽略）。 */
@@ -1558,6 +1624,15 @@
   function deviceDisplayName(device) {
     if (!device) return '';
     return device.nickname || device.name || device.id || '未知设备';
+  }
+  /** 设备代理版本自检的展示文案（Hub 的 device.agentCheck）。 */
+  function agentCheckText(check) {
+    if (!check || typeof check !== 'object') return '未上报指纹';
+    if (check.status === 'latest') return `最新（${check.reportedShort || '—'}）`;
+    if (check.status === 'outdated') {
+      return `需更新（本机 ${check.reportedShort || '—'} → 仓库 ${check.expectedShort || '—'}）`;
+    }
+    return '未上报指纹';
   }
   function deviceName(id) {
     const device = state.devices.get(id);
@@ -2424,6 +2499,16 @@
       ),
     );
     if (health) main.appendChild(deviceHealthLine(health));
+    const agentCheck = device.agentCheck;
+    if (agentCheck && agentCheck.status !== 'latest') {
+      main.appendChild(el('div', {
+        className: 'device-agent-check',
+        dataset: { status: agentCheck.status },
+        title: `${agentCheck.reportedShort || '—'} → ${agentCheck.expectedShort || '—'}`,
+      }, el('span', {
+        text: agentCheck.status === 'outdated' ? '代理版本不是最新' : '代理版本未上报',
+      })));
+    }
     card.appendChild(main);
     card.appendChild(el('span', { className: 'device-chevron' }, icon('chevron')));
 
@@ -2495,6 +2580,9 @@
         d.registeredAt, activeTasksOfDevice(d.id).length,
         health ? health.risk : null,
         task ? task.progressAgeSec : null,
+        d.agentCheck ? d.agentCheck.status : null,
+        d.agentCheck ? d.agentCheck.reportedShort : null,
+        d.agentCheck ? d.agentCheck.expectedShort : null,
       ];
     }));
     if (sig === state.sigs.devices && grid.childElementCount) return;
@@ -2515,7 +2603,8 @@
       const health = healthOf(d);
       return health && ['ghost', 'critical', 'warn'].includes(health.risk);
     }).length;
-    setText('#devices-sub', `${online} 台在线 · 共 ${list.length} 台注册${attention ? ` · ${attention} 台需关注` : ''}`);
+    const agentOutdated = list.filter((d) => !d.agentCheck || d.agentCheck.status !== 'latest').length;
+    setText('#devices-sub', `${online} 台在线 · 共 ${list.length} 台注册${attention ? ` · ${attention} 台需关注` : ''}${agentOutdated ? ` · ${agentOutdated} 台代理需更新` : ''}`);
   }
 
   /* ==================================================================
@@ -2913,23 +3002,163 @@
     }));
   }
 
+  /** 系统自动生成的「每日任务」：每日夜间总结 + 长期目标跟进（含旧任务没有 context 的情况）。 */
+  function isRoutineTask(task) {
+    if (!task || typeof task !== 'object') return false;
+    const ctx = task.context && typeof task.context === 'object' ? task.context : {};
+    if (ctx.nightlyReview || ctx.goalCheck) return true;
+    const instruction = String(task.instruction || '');
+    return instruction.startsWith('【长期目标跟进】') || instruction.startsWith('【每日夜间总结】');
+  }
+
+  function searchCompact(value) {
+    return String(value || '').toLowerCase().replace(/[\s\-_.,/\\:;'"`~()[\]{}|]+/g, '');
+  }
+
+  function isSearchSubsequence(needle, haystack) {
+    if (!needle || needle.length > haystack.length) return false;
+    let index = 0;
+    for (let i = 0; i < haystack.length && index < needle.length; i += 1) {
+      if (haystack[i] === needle[index]) index += 1;
+    }
+    return index === needle.length;
+  }
+
+  function searchEditDistanceAtMost(a, b, max) {
+    if (a === b) return true;
+    if (Math.abs(a.length - b.length) > max || max <= 0) return false;
+    let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i += 1) {
+      const cur = [i];
+      let rowMin = i;
+      for (let j = 1; j <= b.length; j += 1) {
+        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        const value = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+        cur.push(value);
+        if (value < rowMin) rowMin = value;
+      }
+      if (rowMin > max) return false;
+      prev = cur;
+    }
+    return prev[b.length] <= max;
+  }
+
+  /** 模糊搜索打分：精确/包含 > 去标点包含 > 子序列（少字/漏字） > 近似拼写；0 表示不匹配。 */
+  function searchTermScore(term, field) {
+    const rawField = String(field || '').toLowerCase();
+    const rawTerm = String(term || '').trim().toLowerCase();
+    if (!rawField || !rawTerm) return 0;
+    if (rawField.includes(rawTerm)) return 100;
+    const compactField = searchCompact(rawField);
+    const compactTerm = searchCompact(rawTerm);
+    if (!compactField || !compactTerm) return 0;
+    if (compactField.includes(compactTerm)) return 85;
+    if (compactTerm.length >= 2 && isSearchSubsequence(compactTerm, compactField)) {
+      const density = compactTerm.length / Math.max(1, compactField.length);
+      return 40 + Math.min(20, Math.round(density * 20));
+    }
+    if (compactTerm.length >= 4) {
+      const maxDistance = compactTerm.length >= 8 ? 2 : 1;
+      const words = rawField.split(/[^a-z0-9\u4e00-\u9fff]+/).filter(Boolean);
+      for (const word of words) {
+        if (searchEditDistanceAtMost(compactTerm, word, maxDistance)) return 55;
+      }
+    }
+    return 0;
+  }
+
+  function taskSearchScore(root, group) {
+    const query = String(state.taskSearch || '').trim();
+    if (!query) return 1;
+    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return 1;
+    let total = 0;
+    for (const term of terms) {
+      let best = 0;
+      for (const task of group) {
+        const req = task.requirements && typeof task.requirements === 'object' ? task.requirements : {};
+        const ctx = task.context && typeof task.context === 'object' ? task.context : {};
+        const fields = [
+          [task.id, 4],
+          [task.instruction, 3],
+          [task.output, 1.5],
+          [task.error, 1.5],
+          [task.assignedDeviceName, 1],
+          [req.project, 1.5],
+          [ctx.goalTitle, 1.5],
+        ];
+        for (const [value, weight] of fields) {
+          const score = searchTermScore(term, value);
+          if (score && score * weight > best) best = score * weight;
+        }
+      }
+      if (!best) return 0;
+      total += best;
+    }
+    return total;
+  }
+
+  function taskMatchesSearch(root, group) {
+    return taskSearchScore(root, group) > 0;
+  }
+
+  /**
+   * 主任务在任务列表里的排序键：取其所有子任务（计划子任务、继续任务、
+   * 子任务的继续任务）中最晚的创建时间；没有子任务时才退回主任务自身创建时间。
+   * 子任务时间越大，主任务越靠前，方便找到最近专注过的任务。
+   */
+  function taskLatestSubtaskAt(root, group) {
+    let latest = 0;
+    for (const task of arr(group)) {
+      if (!task || task.id === root.id || isTrashed(task)) continue;
+      const at = parseIso(task.createdAt) || 0;
+      if (at > latest) latest = at;
+    }
+    return latest || parseIso(root && root.createdAt) || 0;
+  }
+
   function filteredTasks() {
     const filter = state.taskFilter;
-    const roots = state.tasks.filter((task) => !task.parentTaskId && !task.replyToTaskId);
-    const groupOf = (root) => state.tasks.filter(
-      (task) => (task.threadId || task.id) === (root.threadId || root.id),
-    );
-    return roots.filter((root) => {
-      const group = groupOf(root);
-      if (filter === 'trash') return group.some((task) => isTrashed(task));
-      const live = group.filter((task) => !isTrashed(task));
-      if (filter === 'archived') return live.some((task) => task.archived);
-      if (filter === 'all') return live.length > 0;
-      if (filter === 'active') return live.some((task) => ACTIVE_STATUS.has(normStatus(task.status)));
-      if (filter === 'completed') return live.some((task) => normStatus(task.status) === 'completed');
-      if (filter === 'failed') return live.some((task) => ['failed', 'timeout', 'cancelled'].includes(normStatus(task.status)));
-      return true;
+    const kind = state.taskKind;
+    const searching = Boolean(String(state.taskSearch || '').trim());
+    const groups = new Map();
+    for (const task of state.tasks) {
+      if (!task || !task.id) continue;
+      const key = task.threadId || task.id;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(task);
+    }
+    const entries = [];
+    for (const root of state.tasks) {
+      if (root.parentTaskId || root.replyToTaskId) continue;
+      const routine = isRoutineTask(root);
+      if (kind === 'daily' && !routine) continue;
+      if (kind === 'manual' && routine) continue;
+      const group = groups.get(root.threadId || root.id) || [root];
+      let score = 0;
+      if (searching) {
+        score = taskSearchScore(root, group);
+        if (!score) continue;
+      }
+      let matched = true;
+      if (filter === 'trash') matched = group.some((task) => isTrashed(task));
+      else {
+        const live = group.filter((task) => !isTrashed(task));
+        if (filter === 'archived') matched = live.some((task) => task.archived);
+        else if (filter === 'all') matched = live.length > 0;
+        else if (filter === 'active') matched = live.some((task) => ACTIVE_STATUS.has(normStatus(task.status)));
+        else if (filter === 'completed') matched = live.some((task) => normStatus(task.status) === 'completed');
+        else if (filter === 'failed') matched = live.some((task) => ['failed', 'timeout', 'cancelled'].includes(normStatus(task.status)));
+      }
+      if (!matched) continue;
+      entries.push({ root, score, latestSubtaskAt: taskLatestSubtaskAt(root, group) });
+    }
+    entries.sort((a, b) => {
+      if (searching && b.score !== a.score) return b.score - a.score;
+      return (b.latestSubtaskAt - a.latestSubtaskAt)
+        || ((parseIso(b.root.createdAt) || 0) - (parseIso(a.root.createdAt) || 0));
     });
+    return entries.map((entry) => entry.root);
   }
 
   function renderFilterCounts() {
@@ -2942,6 +3171,12 @@
       trash: trashRoots().length,
       archived: state.tasks.filter((t) => !isTrashed(t) && t.archived).length,
     };
+    const liveRoots = state.tasks.filter((task) => isRootTask(task) && !isTrashed(task) && !task.archived);
+    const kindCounts = {
+      manual: liveRoots.filter((task) => !isRoutineTask(task)).length,
+      daily: liveRoots.filter((task) => isRoutineTask(task)).length,
+      all: liveRoots.length,
+    };
     $$('#task-filters .filter-chip').forEach((btn) => {
       const key = btn.dataset.filter;
       let count = $('.count', btn);
@@ -2951,6 +3186,16 @@
       }
       count.textContent = String(counts[key] || 0);
       btn.classList.toggle('is-active', key === state.taskFilter);
+    });
+    $$('#task-kind-filters .filter-chip').forEach((btn) => {
+      const key = btn.dataset.kind;
+      let count = $('.count', btn);
+      if (!count) {
+        count = el('span', { className: 'count' });
+        btn.appendChild(count);
+      }
+      count.textContent = String(kindCounts[key] || 0);
+      btn.classList.toggle('is-active', key === state.taskKind);
     });
   }
 
@@ -2999,6 +3244,22 @@
   function childTasksOf(task) {
     const ids = Array.isArray(task.childTaskIds) ? task.childTaskIds : [];
     return ids.map((id) => state.tasks.find((item) => item.id === id)).filter(Boolean);
+  }
+
+  /**
+   * 主任务最后一次拆出的子任务（优先最高计划步骤，其次最近创建），
+   * 收起卡片时用它作为「继续任务」的入口，避免必须展开全部子任务才能顺着继续。
+   */
+  function lastSubtaskOf(task) {
+    if (!task || !task.isPlan) return null;
+    const children = childTasksOf(task).filter((item) => !item.archived && !isTrashed(item));
+    if (!children.length) return null;
+    return children.slice().sort((a, b) => {
+      const stepA = Number.isFinite(a.planStep) ? a.planStep : 0;
+      const stepB = Number.isFinite(b.planStep) ? b.planStep : 0;
+      if (stepA !== stepB) return stepB - stepA;
+      return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+    })[0];
   }
 
   function threadTasksOf(task) {
@@ -3097,8 +3358,45 @@
   }
 
   /**
+   * 卡片收起时（手机端默认）展示最后一次子任务：点它打开子任务详情，
+   * 已结束的子任务可直接「从此步继续」，让用户顺着子任务接着编程。
+   */
+  function taskLastChildRow(task) {
+    const child = lastSubtaskOf(task);
+    if (!child) return null;
+    const status = normStatus(child.status);
+    const planBits = subtaskPlanBits(child);
+    const step = Number.isFinite(child.planStep) && child.planStep > 0 ? `第 ${child.planStep} 步` : '';
+    const row = el('div', { className: 'task-last-child', dataset: { status } },
+      el('button', {
+        type: 'button',
+        className: 'last-child-open',
+        dataset: { action: 'open-child', taskId: child.id },
+        attrs: {
+          'aria-label': `最后子任务${planBits.length ? `（${planBits.join(' · ')}）` : ''} ${TASK_STATUS[status].label}：${shorten(child.instruction, 36)}`,
+          title: child.instruction || '',
+        },
+      },
+        statusBadge(status),
+        el('span', { className: 'last-child-label', text: '最后子任务' }),
+        step ? el('span', { className: 'last-child-step', text: step }) : null,
+        el('span', { className: 'last-child-title', attrs: { 'data-i18n-skip': '' }, text: shorten(child.instruction, 60) }),
+      ),
+    );
+    if (!ACTIVE_STATUS.has(status)) {
+      row.appendChild(el('button', {
+        type: 'button',
+        className: 'strip-btn is-primary last-child-continue',
+        dataset: { action: 'follow-up-child', taskId: child.id },
+        attrs: { title: '基于最后子任务继续下一步' },
+      }, icon('send'), el('span', { text: '从此步继续' })));
+    }
+    return row;
+  }
+
+  /**
    * 卡片收起时（手机端默认）仍保持可见的「恢复条」：
-   * 子任务进度 + 失败子任务重试 + 本任务重试/继续，避免收起后找不到恢复入口。
+   * 子任务进度 + 最后子任务入口 + 失败子任务重试 + 本任务重试/继续，避免收起后找不到恢复入口。
    */
   function taskRecoveryStrip(task, status) {
     if (task.archived || isTrashed(task)) return null;
@@ -3138,6 +3436,8 @@
       }, icon('send'), el('span', { text: '继续任务' })));
     }
     if (actions.childElementCount) wrap.appendChild(actions);
+    const lastChild = taskLastChildRow(task);
+    if (lastChild) wrap.appendChild(lastChild);
     return wrap.childElementCount ? wrap : null;
   }
 
@@ -3539,9 +3839,14 @@
     const list = $('#task-list');
     renderTasksAttention();
     list.classList.toggle('is-expanded', state.taskFilter === 'failed');
-    const tasks = filteredTasks();
+    const allTasks = filteredTasks();
+    const tasks = allTasks.slice(0, Math.max(1, state.taskVisibleLimit));
     const sig = JSON.stringify({
       filter: state.taskFilter,
+      kind: state.taskKind,
+      search: state.taskSearch,
+      limit: state.taskVisibleLimit,
+      total: allTasks.length,
       collapsed: state.tasksCollapsed,
       expandedEvents: Array.from(state.expandedEvents),
       expandedOutput: Array.from(state.expandedOutput),
@@ -3564,11 +3869,20 @@
         archived: { icon: 'tasks', title: '没有已归档的任务', desc: '任务卡片上的「归档」会把它移到这里。' },
         trash: { icon: 'trash', title: tr('trash.empty'), desc: tr('trash.emptyDesc') },
       };
-      const msg = messages[state.taskFilter] || messages.all;
+      let msg = messages[state.taskFilter] || messages.all;
+      if (state.taskSearch.trim()) {
+        msg = { icon: 'tasks', title: '没有匹配的任务', desc: '试试换个关键词，或切换任务类型/状态筛选。' };
+      } else if (state.taskKind === 'daily' && state.taskFilter === 'all') {
+        msg = { icon: 'tasks', title: '没有每日任务', desc: '目标跟进、每日复盘等系统自动任务会出现在这里。' };
+      } else if (state.taskKind === 'manual' && state.taskFilter === 'all') {
+        msg = { icon: 'tasks', title: '没有非每日任务', desc: '手动发送的指令任务会出现在这里。' };
+      }
       list.appendChild(emptyState({ iconName: msg.icon, title: msg.title, desc: msg.desc }));
     } else {
       for (const task of tasks) list.appendChild(taskCard(task));
     }
+    const loadMore = $('#tasks-load-more');
+    if (loadMore) loadMore.hidden = allTasks.length <= tasks.length;
     const liveTasks = state.tasks.filter((task) => !isTrashed(task));
     setText('#tasks-sub', `${liveTasks.length} 个任务 · 进行中 ${liveTasks.filter((t) => ACTIVE_STATUS.has(normStatus(t.status))).length}`);
     renderFilterCounts();
@@ -10440,6 +10754,7 @@
         kv('操作系统', resources.os || '—'),
         kv('最大并发', Number.isFinite(limits.maxConcurrentTasks) ? limits.maxConcurrentTasks : load.max),
         kv('代理版本', device.agentVersion || '—'),
+        kv('代理自检', agentCheckText(device.agentCheck)),
       ),
     );
     body.appendChild(resSection);
@@ -12862,6 +13177,7 @@
     try {
       const res = await api('/api/projects', { timeout: 15000 });
       state.projects = arr(res && res.projects).filter((project) => project && project.key);
+      state.projectAccounts = arr(res && res.accounts).filter((account) => account && account.id);
       state.projectsFile = str(res && res.file);
       state.projectsError = '';
       state.projectsLoaded = true;
@@ -12949,6 +13265,14 @@
       if (project.lastAt) {
         stats.appendChild(el('span', { className: 'project-last', text: `最近 ${fmtRel(project.lastAt)}` }));
       }
+      if (project.account) {
+        const account = arr(state.projectAccounts).find((item) => item && item.id === project.account);
+        stats.appendChild(el('span', {
+          className: 'project-account',
+          text: `Git · ${account ? (account.name || account.id) : project.account}`,
+          title: account ? `${account.provider || ''} ${account.owner || ''}`.trim() : '已绑定的 Git 账号',
+        }));
+      }
       const actions = el('div', { className: 'project-actions' },
         el('button', {
           type: 'button',
@@ -12957,6 +13281,20 @@
           text: '新建任务',
         }),
       );
+      if (project.doc) {
+        actions.appendChild(el('button', {
+          type: 'button',
+          className: 'btn btn-ghost btn-sm',
+          dataset: { projectDoc: project.key },
+          text: '开发文档',
+        }));
+      }
+      actions.appendChild(el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        dataset: { projectEdit: project.key },
+        text: '编辑',
+      }));
       if (project.url) {
         actions.appendChild(el('a', {
           className: 'btn btn-ghost btn-sm',
@@ -12978,6 +13316,195 @@
       list.appendChild(el('article', { className: 'project-card', dataset: { project: project.key } },
         head, desc, stats, actions));
     }
+  }
+
+  /* ===== 新建 / 编辑项目（写 /api/projects → Hub 的 data/projects.json） ===== */
+
+  function projectFormEls() {
+    return {
+      form: $('#project-form'),
+      title: $('#project-form-title'),
+      key: $('#pf-key'),
+      name: $('#pf-name'),
+      desc: $('#pf-desc'),
+      account: $('#pf-account'),
+      repo: $('#pf-repo'),
+      url: $('#pf-url'),
+      doc: $('#pf-doc'),
+      docFile: $('#pf-doc-file'),
+      docName: $('#pf-doc-name'),
+      save: $('#pf-save'),
+      error: $('#pf-error'),
+    };
+  }
+
+  function setProjectFormError(message) {
+    const error = $('#pf-error');
+    if (!error) return;
+    error.textContent = tx(String(message || ''));
+    error.hidden = !message;
+  }
+
+  function fillProjectAccounts(selected = '') {
+    const select = $('#pf-account');
+    if (!select) return;
+    select.replaceChildren(el('option', { value: '', text: '不绑定' }));
+    for (const account of arr(state.projectAccounts)) {
+      const label = `${account.name || account.id}${account.provider ? `（${account.provider}）` : ''}`;
+      const option = el('option', { value: account.id, text: label });
+      option.value = account.id;
+      if (account.id === selected) option.selected = true;
+      select.appendChild(option);
+    }
+    if (selected && !select.value) select.value = selected;
+  }
+
+  function openProjectForm(mode, project = null) {
+    const els = projectFormEls();
+    if (!els.form) return;
+    const editing = mode === 'edit' && project;
+    state.projectForm = {
+      open: true,
+      mode: editing ? 'edit' : 'create',
+      key: editing ? project.key : '',
+      docName: editing ? (project.docName || '') : '',
+    };
+    if (els.title) els.title.textContent = tx(editing ? '编辑项目' : '新建项目');
+    els.key.value = editing ? project.key : '';
+    els.key.readOnly = Boolean(editing);
+    els.key.disabled = Boolean(editing);
+    els.name.value = editing ? (project.name && project.name !== project.key ? project.name : '') : '';
+    els.desc.value = editing ? (project.desc || '') : '';
+    els.repo.value = editing ? (project.repo || '') : '';
+    els.url.value = editing ? (project.url || '') : '';
+    els.doc.value = editing ? (project.doc || '') : '';
+    if (els.docName) els.docName.textContent = editing && project.docName ? `已载入 ${project.docName}` : '';
+    if (els.save) els.save.textContent = tx(editing ? '保存修改' : '保存');
+    fillProjectAccounts(editing ? (project.account || '') : '');
+    setProjectFormError('');
+    els.form.hidden = false;
+    document.body.classList.add('no-scroll');
+    if (els.key && !editing) {
+      try { els.key.focus({ preventScroll: false }); } catch { /* ignore */ }
+    }
+  }
+
+  function closeProjectForm() {
+    const els = projectFormEls();
+    state.projectForm = { open: false, mode: 'create', key: '' };
+    if (els.form) els.form.hidden = true;
+    document.body.classList.remove('no-scroll');
+    if (els.docFile) els.docFile.value = '';
+    setProjectFormError('');
+  }
+
+  async function saveProjectForm(event) {
+    if (event) event.preventDefault();
+    const els = projectFormEls();
+    if (!els.form) return;
+    const key = str(els.key.value).trim();
+    if (!key) {
+      setProjectFormError('项目标识不能为空');
+      return;
+    }
+    const payload = {
+      key,
+      name: str(els.name.value).trim(),
+      desc: str(els.desc.value).trim(),
+      account: str(els.account.value).trim(),
+      repo: str(els.repo.value).trim(),
+      url: str(els.url.value).trim(),
+      doc: String(els.doc.value || ''),
+      docName: String(els.doc.value || '').trim() ? (state.projectForm.docName || '') : '',
+    };
+    const editing = state.projectForm.mode === 'edit';
+    if (els.save) {
+      els.save.disabled = true;
+      els.save.textContent = tx('保存中…');
+    }
+    try {
+      const res = editing
+        ? await api(`/api/projects/${encodeURIComponent(key)}`, { method: 'PATCH', body: payload, timeout: 20000 })
+        : await api('/api/projects', { method: 'POST', body: payload, timeout: 20000 });
+      state.projects = arr(res && res.projects).filter((project) => project && project.key);
+      state.projectAccounts = arr(res && res.accounts).filter((account) => account && account.id);
+      state.projectsLoaded = true;
+      state.sigs.projects = '';
+      closeProjectForm();
+      renderProjects();
+      renderQuickNav();
+      toast(editing ? tr('projects.updated', { key }) : tr('projects.created', { key }), 'success');
+    } catch (err) {
+      if (err.status === 401) return handleAuthLost(err.message);
+      setProjectFormError(err.message || tx('保存失败'));
+    } finally {
+      if (els.save) {
+        els.save.disabled = false;
+        els.save.textContent = tx(state.projectForm.mode === 'edit' ? '保存修改' : '保存');
+      }
+    }
+  }
+
+  function previewProjectDoc(projectKey) {
+    const project = arr(state.projects).find((item) => item && item.key === projectKey);
+    if (!project || !project.doc) return;
+    const body = el('div', { className: 'project-doc-view' });
+    body.innerHTML = renderMarkdownHtml(project.doc);
+    openDrawer({
+      kind: 'project-doc',
+      id: project.key,
+      title: project.name || project.key,
+      subNodes: [project.docName ? `${project.key} · ${project.docName}` : project.key],
+      body,
+      footerNodes: [el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: '关闭', onclick: hideDrawer })],
+    });
+  }
+
+  function bindProjectForm() {
+    const form = $('#project-form');
+    if (!form) return;
+    form.addEventListener('submit', (event) => { void saveProjectForm(event); });
+    const close = $('#project-form-close');
+    if (close) close.addEventListener('click', closeProjectForm);
+    const cancel = $('#pf-cancel');
+    if (cancel) cancel.addEventListener('click', closeProjectForm);
+    const file = $('#pf-doc-file');
+    if (file) {
+      file.addEventListener('change', () => {
+        const picked = file.files && file.files[0];
+        if (!picked) return;
+        if (picked.size > 20000) {
+          setProjectFormError(tx('开发文档太大（上限 20000 字符）'));
+          file.value = '';
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          const text = String(reader.result || '');
+          const doc = $('#pf-doc');
+          if (doc) doc.value = text;
+          state.projectForm.docName = picked.name;
+          const name = $('#pf-doc-name');
+          if (name) {
+            name.textContent = `已载入 ${picked.name}`;
+            name.dataset.name = picked.name;
+          }
+          setProjectFormError('');
+        };
+        reader.onerror = () => setProjectFormError('读取文件失败');
+        reader.readAsText(picked);
+      });
+    }
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && projectFormOpen()) {
+        event.preventDefault();
+        closeProjectForm();
+      }
+    });
+  }
+
+  function projectFormOpen() {
+    return Boolean(state.projectForm && state.projectForm.open);
   }
 
   /** 从项目卡片发起任务：把项目填进指令表单，并切到「任务 → 指令」。 */
@@ -13158,6 +13685,8 @@
       renderProjects();
     }
     if (next === 'tasks') {
+      // 任务列表页需要完整任务集才能找回旧任务/旧线程根（快照只带最近 50 条）。
+      ensureAllTasksLoaded();
       // 「指令」是独立分页：进入时自动展开表单；任务列表页保持默认收起，把空间留给列表。
       if (state.taskView === 'command' && state.taskFormCollapsed) setTaskFormCollapsed(false);
       // 待裁决页只渲染本地快照里的条目；进入页面时顺手刷新一次，避免看到过期列表。
@@ -13301,11 +13830,55 @@
     /* 每日复盘阅读页（按目标分页） */
     bindReviewPageEvents();
 
+    /* 任务筛选：任务类型（非每日/每日/全部） */
+    const taskKindFilters = $('#task-kind-filters');
+    if (taskKindFilters) {
+      taskKindFilters.addEventListener('click', (event) => {
+        const btn = event.target.closest('.filter-chip');
+        if (!btn) return;
+        state.taskKind = btn.dataset.kind || 'all';
+        state.taskVisibleLimit = 40;
+        state.sigs.tasks = '';
+        renderTasks();
+      });
+    }
+    const taskSearch = $('#task-search');
+    if (taskSearch) {
+      taskSearch.addEventListener('input', () => {
+        const wasSearching = Boolean(String(state.taskSearch || '').trim());
+        state.taskSearch = taskSearch.value || '';
+        // 开始输入搜索时自动切到「全部任务」，避免正在浏览非每日任务时搜不到每日任务。
+        if (!wasSearching && taskSearch.value.trim()) state.taskKind = 'all';
+        state.taskVisibleLimit = 40;
+        state.sigs.tasks = '';
+        renderTasks();
+      });
+      taskSearch.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && taskSearch.value) {
+          event.preventDefault();
+          taskSearch.value = '';
+          state.taskSearch = '';
+          state.taskVisibleLimit = 40;
+          state.sigs.tasks = '';
+          renderTasks();
+        }
+      });
+    }
+    const loadMoreTasks = $('#tasks-load-more');
+    if (loadMoreTasks) {
+      loadMoreTasks.addEventListener('click', () => {
+        state.taskVisibleLimit += 40;
+        state.sigs.tasks = '';
+        renderTasks();
+      });
+    }
+
     /* 任务筛选 */
     $('#task-filters').addEventListener('click', (event) => {
       const btn = event.target.closest('.filter-chip');
       if (!btn) return;
       state.taskFilter = btn.dataset.filter || 'all';
+      state.taskVisibleLimit = 40;
       state.sigs.tasks = '';
       renderTasks();
     });
@@ -13335,6 +13908,7 @@
           if (task) copyText(task.instruction || '', '指令已复制');
         } else if (action === 'edit-instruction') editTaskInstruction(id);
         else if (action === 'follow-up') startFollowUp(id);
+        else if (action === 'follow-up-child') startFollowUp(actionBtn.dataset.taskId);
         else if (action === 'retry-failed-children') retryFailedChildren(id);
         else if (action === 'answer') answerMikaTask(id);
         else if (action === 'toggle-events') {
@@ -13901,14 +14475,29 @@
     const projectCards = $('#project-cards');
     if (projectCards) {
       projectCards.addEventListener('click', (event) => {
-        const button = event.target && event.target.closest
-          ? event.target.closest('[data-project-create]')
-          : null;
-        if (!button) return;
-        event.preventDefault();
-        startProjectTask(button.dataset.projectCreate || '');
+        const target = event.target && event.target.closest ? event.target : null;
+        const create = target ? target.closest('[data-project-create]') : null;
+        if (create) {
+          event.preventDefault();
+          startProjectTask(create.dataset.projectCreate || '');
+          return;
+        }
+        const doc = target ? target.closest('[data-project-doc]') : null;
+        if (doc) {
+          event.preventDefault();
+          previewProjectDoc(doc.dataset.projectDoc || '');
+          return;
+        }
+        const edit = target ? target.closest('[data-project-edit]') : null;
+        if (edit) {
+          event.preventDefault();
+          const project = arr(state.projects).find((item) => item && item.key === edit.dataset.projectEdit);
+          if (project) openProjectForm('edit', project);
+        }
       });
     }
+    const projectNew = $('#project-new');
+    if (projectNew) projectNew.addEventListener('click', () => openProjectForm('create'));
 
     /* 概览：快速入口 */
     $$('.quick-nav-card').forEach((card) => {
@@ -14048,6 +14637,7 @@
       }
     }
     bindStaticEvents();
+    bindProjectForm();
     // 任务列表页默认收起发指令表单；若是深链直达「指令」分页（#tasks:command），保持展开。
     setTaskFormCollapsed(state.taskView !== 'command');
     scheduleRelativeRefresh();

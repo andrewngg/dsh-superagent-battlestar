@@ -68,7 +68,7 @@ async function setupEnv(t) {
   const env = await startTestHub(t);
   const main = await registerDevice(
     env,
-    makeManifest({ name: '主工作机 · DESKTOP-T3', platform: 'windows', tags: ['本机', '母机'] }),
+    makeManifest({ name: '主工作机 · DESKTOP-DEMO', platform: 'windows', tags: ['本机', '母机'] }),
   );
   const mika = await registerDevice(
     env,
@@ -172,6 +172,83 @@ test('主机守卫：手机任务既引用文件又含 python 命令时仍改派
   const guard = task.events.find((event) => event.type === 'host-guard');
   assert.ok(guard, `应有 host-guard 事件：${JSON.stringify(task.events)}`);
   assert.match(guard.message, /改派母机/);
+});
+
+test('开发任务路由：手机端/电脑端是开发术语不算点名 Mika，按技能派给开发机', async (t) => {
+  const env = await startTestHub(t);
+  const main = await registerDevice(
+    env,
+    makeManifest({ name: '主工作机 · DESKTOP-DEMO', platform: 'windows', tags: ['本机', '第一工作机'] }),
+  );
+  const mika = await registerDevice(
+    env,
+    makeManifest({
+      name: '手机工作机 · Phone X',
+      platform: 'android',
+      kind: 'mika',
+      tags: ['手机', 'Mika'],
+    }),
+  );
+  const coder = await registerDevice(
+    env,
+    makeManifest({
+      name: '编码机 · PC-DEV',
+      platform: 'windows',
+      tags: ['程序员'],
+      skills: [{ id: 'programmer' }, { id: 'uiux-design' }, { id: 'coding-standards' }],
+    }),
+  );
+  await heartbeat(env, main, {});
+  await heartbeat(env, mika, {});
+  await heartbeat(env, coder, {});
+
+  const task = await createTask(env, {
+    instruction: [
+      '开发 meeting-ai-android 和 meeting-ai-desktop 两个项目。',
+      '## 手机端 meeting-ai-android',
+      '实现手机端设置页 UI。',
+      '## 电脑端 meeting-ai-desktop',
+      '仓库在：C:\\Users\\me\\meeting-ai-desktop\\ 和 C:\\Users\\me\\meeting-ai-android\\',
+    ].join('\n'),
+  });
+  assert.ok(
+    !task.events.some((event) => event.type === 'routing' && /手机/.test(event.message)),
+    `不应点名 Mika：${JSON.stringify(task.events)}`,
+  );
+  assert.equal(task.requirements.deviceId, coder.deviceId, JSON.stringify(task.route));
+  assert.equal(task.assignedDeviceId, coder.deviceId);
+  const guard = task.events.find((event) => event.type === 'host-guard');
+  assert.ok(guard, `应有 host-guard 事件：${JSON.stringify(task.events)}`);
+  assert.match(guard.message, /改派母机「编码机/);
+});
+
+test('开发任务路由：已钉在缺技能设备上的开发任务改派到能承载技能的电脑', async (t) => {
+  const env = await startTestHub(t);
+  const main = await registerDevice(
+    env,
+    makeManifest({ name: '主工作机 · DESKTOP-DEMO', platform: 'windows', tags: ['本机', '第一工作机'] }),
+  );
+  const coder = await registerDevice(
+    env,
+    makeManifest({
+      name: '编码机 · PC-DEV',
+      platform: 'windows',
+      tags: ['程序员'],
+      skills: [{ id: 'programmer' }, { id: 'uiux-design' }, { id: 'coding-standards' }],
+    }),
+  );
+  await heartbeat(env, main, {});
+  await heartbeat(env, coder, {});
+
+  const task = await createTask(env, {
+    instruction: '修复设置页 UI 的布局问题，改完贴一下结果',
+    requirements: { deviceId: main.deviceId },
+  });
+  assert.equal(task.requirements.deviceId, coder.deviceId, JSON.stringify(task.route));
+  assert.equal(task.assignedDeviceId, coder.deviceId);
+  const devRoute = task.events.find((event) => event.type === 'dev-route');
+  assert.ok(devRoute, `应有 dev-route 事件：${JSON.stringify(task.events)}`);
+  assert.match(devRoute.message, /开发任务核实/);
 });
 
 test('主机守卫：长期目标固定 Mika 且只引用本机文件时保留 Mika', async (t) => {

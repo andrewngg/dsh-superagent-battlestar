@@ -34,6 +34,7 @@ const { createMetricsSampler } = require('./lib/metrics');
 const { createTaskReporter, PHASES } = require('./lib/task-reporter');
 const { discoverWebServices } = require('./lib/web-services');
 const { normalizeManifest } = require('../shared/protocol.js');
+const { computeAgentFingerprint } = require('../shared/agent-fingerprint.js');
 
 const DEFAULTS = Object.freeze({
   hub: 'http://127.0.0.1:7317',
@@ -159,6 +160,14 @@ class Agent {
       30000,
       DEFAULTS.pollWaitMs,
     );
+    // 代理源码指纹：随 manifest/心跳上报，Hub 据此判断这台工作机的代理代码是否最新。
+    this.agentFingerprint = (() => {
+      try {
+        return computeAgentFingerprint(path.resolve(__dirname, '..'));
+      } catch {
+        return '';
+      }
+    })();
     this.stopTimeoutMs = clampInt(options.stopTimeoutMs, 0, 60000, DEFAULTS.stopTimeoutMs);
     // 执行期间向 Hub 发送 keepalive 的间隔：让 Hub 按“最后一次设备活动”而不是固定墙钟算超时，
     // 网页检索这类耗时可能超过 timeoutSec 的任务，只要设备还在跑就不会被误判超时。
@@ -178,17 +187,6 @@ class Agent {
       100,
       DEFAULTS.maxQueueSize,
     );
-    // 任务自主报备：每个任务随心跳上报阶段/最近活动/CLI 存活/停滞秒数，
-    // 让母机在「没有进度文案」时也能看到任务还在不在跑。可用 BUTLER_TASK_REPORT_STALL_MS 调整软停滞阈值。
-    this.taskReporter = createTaskReporter({
-      stallMs: clampInt(
-        this.env.BUTLER_TASK_REPORT_STALL_MS,
-        300000,
-        30000,
-        1800000,
-      ),
-    });
-
     const explicitName = options.name || this.config.name;
     this.stateName = explicitName || os.hostname();
     this.stateDir = resolveStateDir({ stateDir: options.stateDir || this.config.stateDir, env: this.env });
@@ -197,6 +195,21 @@ class Agent {
       stateDir: this.stateDir,
       name: this.stateName,
       hubUrl: this.hubUrl,
+    });
+    // 任务自主报备：每个任务随心跳上报阶段/最近活动/CLI 存活/停滞秒数，
+    // 让母机在「没有进度文案」时也能看到任务还在不在跑。可用 BUTLER_TASK_REPORT_STALL_MS 调整软停滞阈值。
+    // worker 模式（2026-12-16 起）下还会持久化到 stateDir/task-reports.json 并即时推送状态变化，
+    // 代理重启后未过期的报备会被重新上报，由 Hub 据此更新任务状态。
+    this.taskReportPushTimer = null;
+    this.taskReporter = createTaskReporter({
+      stallMs: clampInt(
+        this.env.BUTLER_TASK_REPORT_STALL_MS,
+        300000,
+        30000,
+        1800000,
+      ),
+      stateFile: path.join(this.stateDir, 'task-reports.json'),
+      onChange: () => this._scheduleTaskReportPush(),
     });
 
     this.state = null;
@@ -315,6 +328,8 @@ class Agent {
     if (!this.options.name && !this.config.name && this.state && nonEmptyString(this.state.name)) {
       manifest.name = this.state.name.slice(0, 64);
     }
+    // 指纹始终由本机源码重新计算（--manifest/options.manifest 也不受外部字段影响）。
+    if (this.agentFingerprint) manifest.agentFingerprint = this.agentFingerprint;
     this.manifest = manifest;
     this.maxConcurrent = clampInt(manifest.limits && manifest.limits.maxConcurrentTasks, 1, 8, 1);
     this.deviceCapabilities = pickCapabilities(manifest);
@@ -550,6 +565,7 @@ class Agent {
       platform: this.manifest.platform,
       kind: this.manifest.kind,
       agentVersion: AGENT_VERSION,
+      agentFingerprint: this.agentFingerprint || '',
       registeredAt: new Date().toISOString(),
     };
     this.stats.registeredAt = this.state.registeredAt;
@@ -606,6 +622,12 @@ class Agent {
     this.failures = 0;
     // 连上后异步领取 GitHub 推送凭据（失败不影响心跳/任务）。
     this._syncGithubCredential().catch(() => {});
+    // 代理重启后，磁盘里未过期的任务报备（含终态结果）需要立刻补给 Hub，
+    // 否则 Hub 那边的任务会一直停在旧状态等超时。
+    if (this.taskReporter) {
+      const reports = this.taskReporter.snapshot();
+      if (reports.length) this._scheduleTaskReportPush();
+    }
   }
 
   /**
@@ -702,6 +724,9 @@ class Agent {
       load: { running: this.running.size, max: this.maxConcurrent },
       metrics: this._sampleMetrics(),
       taskIds: [...this.running.keys()],
+      agentVersion: AGENT_VERSION,
+      agentFingerprint: this.agentFingerprint || '',
+      reportingMode: 'worker',
     };
     // 任务自主报备：即使执行器完全静默，也每个心跳把任务阶段/活动/CLI 存活报给 Hub。
     const reports = this.taskReporter ? this.taskReporter.snapshot() : [];
@@ -721,6 +746,29 @@ class Agent {
       }
     }
     return body;
+  }
+
+  /** 任务状态变化后防抖推送报备（250ms 内多次变化合并成一次）。 */
+  _scheduleTaskReportPush() {
+    if (this.taskReportPushTimer) return;
+    this.taskReportPushTimer = setTimeout(() => {
+      this.taskReportPushTimer = null;
+      this._pushTaskReportsNow().catch(() => {});
+    }, 250);
+    if (typeof this.taskReportPushTimer.unref === 'function') this.taskReportPushTimer.unref();
+  }
+
+  /** 立即把当前任务报备推给 Hub（worker 模式主动上报，不等下一次心跳）。 */
+  async _pushTaskReportsNow() {
+    if (!this.client || !this.device || typeof this.client.taskReports !== 'function') return;
+    const reports = this.taskReporter ? this.taskReporter.snapshot() : [];
+    if (!reports.length) return;
+    try {
+      await this.client.taskReports(reports);
+    } catch (err) {
+      // 推送失败不致命：心跳里还会带上快照，网络恢复后自然补上。
+      if (err instanceof ApiError && err.isAuthError) this._handleLoopError('task-reports', err);
+    }
   }
 
   _startHeartbeatLoop() {
@@ -829,9 +877,17 @@ class Agent {
       if (command.type === 'run_task' && taskId) {
         if (this.taskIdIndex.has(taskId)) {
           // 同一 taskId 被 Hub 以新的 command id 重派：丢弃重复件，并（幂等）ack 告知已接收。
+          // 不能走 _ackOnReceipt：它会调用 _announceQueued 上报「排队中（第 N 位）」，
+          // 而正在执行的任务根本没在排队（2026-12-14 task_u6pvptw8 复盘）。
           this.stats.duplicateCommands += 1;
           this.log.warn(`忽略重复派发 ${command.id}（任务 ${taskId} 已在队列/执行中）`);
-          if (!this.ackedTasks.has(taskId)) this._ackOnReceipt(taskId).catch(() => {});
+          if (!this.ackedTasks.has(taskId) && this.client) {
+            this._ackTask(taskId)
+              .then((ok) => {
+                if (ok) this.ackedTasks.add(taskId);
+              })
+              .catch(() => {});
+          }
           continue;
         }
         if (this._queuedRunCount() >= this.maxQueueSize) {
@@ -850,6 +906,16 @@ class Agent {
       this.queue.push(command);
       this.log.info(`收到命令 ${command.id}（${command.type}${taskId ? `，任务 ${taskId}` : ''}）`);
       if (command.type === 'run_task' && taskId) {
+        // worker 主动报备：任务一进本机队列就记录并持久化，代理重启时能把它报成中断，
+        // 避免 Hub 侧 worker 任务（无超时）永远停在执行中。
+        if (this.taskReporter) {
+          const payload = isPlainObject(command.payload) ? command.payload : {};
+          this.taskReporter.accept({
+            id: taskId,
+            attempt: Number.isFinite(payload.attempt) ? Math.trunc(payload.attempt) : null,
+            instruction: typeof payload.instruction === 'string' ? payload.instruction : '',
+          });
+        }
         // 协议 §8：收到 run_task 先 ack，再按并发上限执行。ack 幂等，排队期间也保持心跳。
         this._ackOnReceipt(taskId).catch(() => {});
       }
@@ -1556,7 +1622,14 @@ class Agent {
       if (record.finished) return;
       const ok = !(outcome && outcome.error);
       if (this.taskReporter) {
-        this.taskReporter.end(taskId, ok ? PHASES.COMPLETED : PHASES.FAILED, ok ? '任务完成' : (outcome && outcome.error));
+        this.taskReporter.end(
+          taskId,
+          ok ? PHASES.COMPLETED : PHASES.FAILED,
+          ok ? '任务完成' : (outcome && outcome.error),
+          ok
+            ? { output: outcome && outcome.output }
+            : { output: outcome && outcome.output, error: outcome && outcome.error },
+        );
       }
       await this._reportResult(record, {
         ok,
@@ -1574,19 +1647,23 @@ class Agent {
         if (record.timedOut) {
           this.stats.tasksFailed += 1;
           this.log.warn(`任务 ${taskId} 执行超时（${Math.round(durationMs / 1000)}s），已中止`);
-          if (this.taskReporter) this.taskReporter.end(taskId, PHASES.FAILED, '执行超时，已中止');
+          if (this.taskReporter) {
+            this.taskReporter.end(taskId, PHASES.FAILED, '执行超时，已中止', { error: 'timeout' });
+          }
           await this._reportResult(record, { ok: false, error: 'timeout', durationMs });
         } else {
           this.stats.tasksCancelled += 1;
           this.log.warn(`任务 ${taskId} 已取消，用时 ${durationMs}ms`);
-          if (this.taskReporter) this.taskReporter.end(taskId, PHASES.CANCELLED, '任务已取消');
+          if (this.taskReporter) {
+            this.taskReporter.end(taskId, PHASES.CANCELLED, '任务已取消', { error: 'cancelled' });
+          }
           await this._reportResult(record, { ok: false, error: 'cancelled', durationMs });
         }
       } else {
         this.stats.tasksFailed += 1;
         const message = String(err && err.message ? err.message : err).slice(0, 500);
         this.log.error(`任务 ${taskId} 执行失败：${message}`);
-        if (this.taskReporter) this.taskReporter.end(taskId, PHASES.FAILED, message);
+        if (this.taskReporter) this.taskReporter.end(taskId, PHASES.FAILED, message, { error: message });
         await this._reportResult(record, { ok: false, error: message, durationMs });
       }
     } finally {

@@ -464,7 +464,26 @@ function createGitService(options = {}) {
       throw new Error(`访问 ${host} 失败：${err.message}`);
     }
     if (res.status === 401 || res.status === 403) {
-      throw new Error(`${host} 拒绝了请求（HTTP ${res.status}），请检查账号 token 与可见范围`);
+      let detail = '';
+      try {
+        detail = await res.text();
+      } catch (err) {
+        detail = '';
+      }
+      // GitLab 2025 起支持「细粒度（granular）」个人访问令牌：勾选不足时所有 REST 接口都返回
+      // 403 insufficient_granular_scope，原样透出会把用户引到“token 无效”的错方向。
+      if (/insufficient_granular_scope|fine-grained|granular/i.test(String(detail))) {
+        throw new Error(
+          `${host} 拒绝访问（HTTP ${res.status}）：这个 token 是细粒度（granular）令牌，缺少所需权限。`
+          + '请到 GitLab「用户设置 → Access tokens」新建令牌时勾选 Project: Read（列仓库/项目）与 User: Read（识别账号），'
+          + '或改用经典令牌的 api（或 read_api + read_user）权限；更新后到控制台「Git 账户管理」重新保存该账号 token。'
+          + '细粒度令牌暂不支持只读公开项目以外的接口，权限不足时无法列出任何仓库。',
+        );
+      }
+      throw new Error(
+        `${host} 拒绝了请求（HTTP ${res.status}），请检查账号 token 与可见范围`
+        + (detail ? `（${String(detail).slice(0, 160)}）` : ''),
+      );
     }
     if (res.status === 404) return { ok: false, status: 404, data: null };
     if (!res.ok) {

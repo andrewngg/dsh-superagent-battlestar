@@ -353,6 +353,28 @@ test('renderContext：字符串/对象渲染与数量上限', () => {
   assert.equal(rendered.includes('2025-12-31'), false);
 });
 
+test('renderContext：任务带 ID、进度、结果、最近事件与计划信息', () => {
+  const rendered = renderContext({
+    tasks: [
+      {
+        id: 'task_abc123',
+        instruction: '维护任务：更新工作机代理',
+        status: 'cancelled',
+        progress: '全部子任务结束',
+        output: '3 步流水线已结束：完成 2 个，失败 1 个。',
+        lastEvent: '长任务已取消',
+        isPlan: true,
+        childTaskIds: ['task_a', 'task_b'],
+      },
+    ],
+  });
+  assert.ok(
+    rendered.includes(
+      '- [cancelled] task_abc123 维护任务：更新工作机代理，进度：全部子任务结束，结果：3 步流水线已结束：完成 2 个，失败 1 个。，最近：长任务已取消，计划子任务 2 个',
+    ),
+  );
+});
+
 test('buildBrainstormPrompt：system/上下文/最近历史/本轮消息', () => {
   const history = [];
   for (let i = 0; i < 14; i += 1) {
@@ -529,6 +551,33 @@ test('createBrainstormThinker：未配置 key 拒绝；配置后按约定调用�
   });
 });
 
+test('createBrainstormThinker：DeepSeek 文件模式也不发送 response_format（Markdown 对话）', async () => {
+  await withModelEnv({}, async () => {
+    let captured = null;
+    const fetchImpl = async (url, init) => {
+      captured = { url, init };
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({ choices: [{ message: { content: '## 结论\n正常 Markdown。' } }] });
+        },
+      };
+    };
+    const think = createBrainstormThinker({
+      model: 'deepseek-chat',
+      baseUrl: 'https://api.deepseek.com',
+      apiKey: 'ds-key',
+      fetchImpl,
+    });
+    const reply = await think({ system: '不要输出 JSON', user: '帮我分析' });
+    assert.equal(reply, '## 结论\n正常 Markdown。');
+    assert.equal(captured.url, 'https://api.deepseek.com/chat/completions');
+    const body = JSON.parse(captured.init.body);
+    assert.equal(body.response_format, undefined);
+  });
+});
+
 // ------------------------------------------------- 直接执行（actions 块）
 
 test('detectAutonomyGrant：识别主人明确授权的说法', () => {
@@ -586,6 +635,40 @@ test('normalizeBrainstormActions：最多 2 条、超时钳制到安全区间', 
   ]);
   assert.equal(actions.length, 2);
   assert.equal(actions[1].timeoutSec, 60);
+});
+
+test('normalizeBrainstormActions：create_reminder 解析标题/时间/重复/通知方式，丢弃缺字段项', () => {
+  const actions = normalizeBrainstormActions([
+    {
+      action: 'create_reminder',
+      title: '看直播课',
+      dueAt: '2026-12-17 18:30',
+      note: 'HiAscend CANN 课程',
+      repeat: 'daily',
+      notifyStyle: 'alarm',
+    },
+    { action: 'create_reminder', title: '缺时间' },
+    { action: 'create_reminder', dueAt: '2026-12-17 18:30' },
+    { action: 'create_reminder', title: '第二条', dueAt: '2026-12-18 09:00', repeat: 'yearly', notifyStyle: 'loud' },
+    { action: 'create_reminder', title: '第三条应被裁掉', dueAt: '2026-12-19 09:00' },
+  ]);
+  assert.equal(actions.length, 2);
+  assert.equal(actions[0].action, 'create_reminder');
+  assert.equal(actions[0].title, '看直播课');
+  assert.equal(actions[0].dueAt, '2026-12-17 18:30');
+  assert.equal(actions[0].note, 'HiAscend CANN 课程');
+  assert.equal(actions[0].repeat, 'daily');
+  assert.equal(actions[0].notifyStyle, 'alarm');
+  assert.equal(actions[1].repeat, undefined);
+  assert.equal(actions[1].notifyStyle, undefined);
+});
+
+test('提示词说明系统提醒用 create_reminder 且不需要授权', () => {
+  const denied = buildBrainstormPrompt({ userMessage: '提醒我明天 9 点开会', autonomy: false });
+  const prompt = `${denied.system || ''}\n${denied.user || ''}`;
+  assert.ok(prompt.includes('create_reminder'), '提示词应包含 create_reminder 说明');
+  assert.ok(prompt.includes('不需要授权'), '提示词应说明提醒不需要授权');
+  assert.ok(prompt.includes('未授权'), '未授权状态仍应展示');
 });
 
 test('授权状态进入提示词：已授权/未授权两套说法', () => {

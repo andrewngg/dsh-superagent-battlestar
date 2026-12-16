@@ -98,6 +98,22 @@ curl -s -H "x-butler-token: $TOKEN" \
 
 返回 `{ account, repos: [...], owner, provider, host, fetchedAt, note, cached, at }`。GitHub 走母机 `gh api`（本人 `user/repos?affiliation=owner`，他人先 `users/:owner/repos` 再 `orgs/:owner/repos`）；GitLab 走 `api/v4`（`users/:owner/projects` → `/projects?membership=true` → `groups/:owner/projects`），带 `PRIVATE-TOKEN`。token 只在服务端使用，列表接口不回显；账号没有 token 时私有仓库不会出现，`note` 会说明原因。
 
+### GitLab token 权限（2026-12-14）
+
+GitLab 2025 起默认新建「细粒度（granular）」令牌；勾选不足时 `api/v4` 所有读接口都会返回：
+
+```json
+{"error":"insufficient_granular_scope","error_description":"Access denied: This operation requires a fine-grained personal access token with the following user permissions: [Project: Read]."}
+```
+
+- **推荐**：到 <https://gitlab.com/-/user_settings/personal_access_tokens> 新建**经典（classic）**令牌，勾选 `api`（要写仓库）或 `read_api` + `read_user`（只读）。
+- 若必须用细粒度令牌：勾选 `Project: Read`（列仓库/项目）与 `User: Read`（识别当前账号），否则连 `/user` 都过不去。
+- 换好 token 后在控制台 **开发 → 开发流水线 → Git 账户** 保存（token 留空 = 保留原值），或：
+  `PUT /api/git/accounts`（整组替换，字段见上）。
+- 本机自检（不打印 token，验证身份/权限/可读项目数）：
+  `node scripts/check-gitlab-token.js`（默认读 `hub/data/git-accounts.json` 的 gitlab 账号；也可 `GITLAB_TOKEN=… node scripts/check-gitlab-token.js`）。
+- Hub 侧的 403 提示已区分「细粒度权限不足」与「token 无效/可见范围」，不会再笼统地说「检查 token」。
+
 ## 技能包（uiux-design / coding-standards）
 
 Hub 会按任务内容自动给 Hermes 设备注入技能包（2026-12-12 起）：

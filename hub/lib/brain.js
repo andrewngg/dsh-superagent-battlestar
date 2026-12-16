@@ -1078,7 +1078,7 @@ function brainMaxCompletionTokens(value) {
 
 /**
  * 创建大脑模型调用器。
- * @param {{model?:string, baseUrl?:string, timeoutMs?:number, fetchImpl?:Function}} [config]
+ * @param {{model?:string, baseUrl?:string, timeoutMs?:number, fetchImpl?:Function, jsonMode?:boolean}} [config]
  * @returns {(prompt:{system:string,user:string}) => Promise<string>}
  */
 function createBrainThinker(config = {}) {
@@ -1086,7 +1086,35 @@ function createBrainThinker(config = {}) {
   const fetchImpl = typeof config.fetchImpl === 'function' ? config.fetchImpl : globalThis.fetch;
   const maxTokens = brainMaxCompletionTokens(process.env.BRAIN_MAX_TOKENS);
   // DeepSeek 原生支持 JSON 输出模式：能显著减少围栏/解释/截断格式问题。
-  const jsonMode = /https?:\/\/[^/]*deepseek\.com/i.test(cfg.baseUrl);
+  // 但头脑风暴是 Markdown 对话，调用方可用 jsonMode:false 关闭，避免回复被包成 JSON。
+  const jsonMode = typeof config.jsonMode === 'boolean'
+    ? config.jsonMode
+    : /https?:\/\/[^/]*deepseek\.com/i.test(cfg.baseUrl);
+  const parseReply = (text) => {
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      throw new BrainError('大脑模型返回不是合法 JSON（响应体）');
+    }
+    const choice = json && json.choices && json.choices[0];
+    const message = choice && choice.message;
+    let content = message && message.content;
+    // 少数网关把正文拆成 [{type:'text',text:'…'}] 片段。
+    if (Array.isArray(content)) {
+      content = content
+        .map((part) => (typeof part === 'string' ? part : (part && (part.text || part.content)) || ''))
+        .join('');
+    }
+    if ((typeof content !== 'string' || !content.trim()) && message && typeof message.reasoning_content === 'string') {
+      // 推理模型把最终答案之外的内容放在 reasoning_content：尽量从里面捞出 JSON。
+      content = message.reasoning_content;
+    }
+    return {
+      content: typeof content === 'string' ? content : '',
+      finishReason: (choice && choice.finish_reason) || '',
+    };
+  };
   return async function think({ system, user } = {}) {
     if (!cfg.apiKey) {
       throw new BrainError('未配置自主大脑模型（BRAIN_API_KEY / AGNES_API_KEY / DEEPSEEK_API_KEY）');
@@ -1096,7 +1124,7 @@ function createBrainThinker(config = {}) {
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
-    const request = (withJsonMode) => {
+    const send = async (withJsonMode) => {
       const body = {
         model: cfg.model,
         messages: [
@@ -1108,7 +1136,7 @@ function createBrainThinker(config = {}) {
         stream: false,
       };
       if (withJsonMode) body.response_format = { type: 'json_object' };
-      return fetchImpl(`${cfg.baseUrl}/chat/completions`, {
+      const res = await fetchImpl(`${cfg.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1117,40 +1145,37 @@ function createBrainThinker(config = {}) {
         body: JSON.stringify(body),
         signal: controller.signal,
       });
-    };
-    try {
-      let res = await request(jsonMode);
       let text = await res.text();
       // 个别 OpenAI 兼容网关不接受 response_format：退回普通 JSON 提示。
-      if (!res.ok && jsonMode && res.status === 400 && /response_format|json_object/i.test(text)) {
-        res = await request(false);
-        text = await res.text();
+      if (!res.ok && withJsonMode && res.status === 400 && /response_format|json_object/i.test(text)) {
+        const retryRes = await fetchImpl(`${cfg.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cfg.apiKey}`,
+          },
+          body: JSON.stringify({ ...body, response_format: undefined }),
+          signal: controller.signal,
+        });
+        return { res: retryRes, text: await retryRes.text() };
       }
-      if (!res.ok) {
-        throw new BrainError(`大脑模型调用失败（HTTP ${res.status}）：${util.truncate(text, 300)}`);
+      return { res, text };
+    };
+    try {
+      let lastFinish = '';
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const { res, text } = await send(jsonMode);
+        if (!res.ok) {
+          throw new BrainError(`大脑模型调用失败（HTTP ${res.status}）：${util.truncate(text, 300)}`);
+        }
+        const parsed = parseReply(text);
+        lastFinish = parsed.finishReason;
+        if (parsed.content.trim()) return parsed.content;
+        // 偶发的空回复（上游返回空 content）：重试一次再报错。
       }
-      let json = null;
-      try {
-        json = text ? JSON.parse(text) : null;
-      } catch {
-        throw new BrainError('大脑模型返回不是合法 JSON（响应体）');
-      }
-      const message = json && json.choices && json.choices[0] && json.choices[0].message;
-      let content = message && message.content;
-      // 少数网关把正文拆成 [{type:'text',text:'…'}] 片段。
-      if (Array.isArray(content)) {
-        content = content
-          .map((part) => (typeof part === 'string' ? part : (part && (part.text || part.content)) || ''))
-          .join('');
-      }
-      if ((typeof content !== 'string' || !content.trim()) && message && typeof message.reasoning_content === 'string') {
-        // 推理模型把最终答案之外的内容放在 reasoning_content：尽量从里面捞出 JSON。
-        content = message.reasoning_content;
-      }
-      if (typeof content !== 'string' || !content.trim()) {
-        throw new BrainError('大脑模型没有返回内容');
-      }
-      return content;
+      throw new BrainError(
+        `大脑模型没有返回内容（模型 ${cfg.model || 'unknown'}${lastFinish ? `，finish_reason ${lastFinish}` : ''}）`,
+      );
     } finally {
       clearTimeout(timer);
     }

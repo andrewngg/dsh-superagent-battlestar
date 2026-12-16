@@ -204,6 +204,10 @@ function normalizeManifest(input) {
       platform,
       kind,
       agentVersion: str(src.agentVersion, 40),
+      // 代理源码指纹：Hub 用来判断工作机上的 device-agent 是否最新版。
+      agentFingerprint: str(src.agentFingerprint, 64),
+      // worker 模式：设备侧记录并主动更新任务状态；Hub 派发后不再自己轮询/超时终结任务。
+      reportingMode: src.reportingMode === 'worker' ? 'worker' : '',
       endpoint: str(src.endpoint, 300),
       tags,
       models,

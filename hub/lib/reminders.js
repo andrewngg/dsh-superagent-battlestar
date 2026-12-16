@@ -123,6 +123,48 @@ function normalizeReminderRequest(input, { partial = false, base = null } = {}) 
   return { ok: true, value };
 }
 
+/**
+ * 解析提醒时间（供大脑动作等接受字符串时间的入口）：支持毫秒数、Date、
+ * `YYYY-MM-DD HH:mm`（本地时区）与 ISO 8601 字符串。
+ * 要求晚于当前时间（提醒不能建于过去）。
+ * @param {*} value
+ * @param {number} [nowMs]
+ * @returns {{ok:true,ms:number}|{ok:false,error:string}}
+ */
+function parseDueAt(value, nowMs = Date.now()) {
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  let at = null;
+  if (value instanceof Date) {
+    at = value.getTime();
+  } else if (typeof value === 'number') {
+    at = value;
+  } else if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text) return { ok: false, error: '提醒时间不能为空' };
+    const simple = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})$/.exec(text);
+    if (simple) {
+      const date = new Date(
+        Number(simple[1]),
+        Number(simple[2]) - 1,
+        Number(simple[3]),
+        Number(simple[4]),
+        Number(simple[5]),
+        0,
+        0,
+      );
+      at = date.getTime();
+    } else {
+      at = Date.parse(text);
+    }
+  } else {
+    return { ok: false, error: '提醒时间必须是时间字符串或毫秒时间戳' };
+  }
+  if (!Number.isFinite(at) || at <= 0) return { ok: false, error: '提醒时间不是合法时间' };
+  at = Math.trunc(at);
+  if (at <= now) return { ok: false, error: '提醒时间必须晚于当前时间' };
+  return { ok: true, ms: at };
+}
+
 /** 从持久化数据恢复一个提醒（容错：损坏条目返回 null，缺失 id 时重建）。 */
 function restoreReminder(raw) {
   if (!util.isPlainObject(raw)) return null;
@@ -181,6 +223,7 @@ module.exports = {
   WEEK_MS,
   repeatIntervalMs,
   nextDueAt,
+  parseDueAt,
   normalizeReminderRequest,
   restoreReminder,
   reminderToJson,

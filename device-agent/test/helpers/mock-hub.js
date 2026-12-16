@@ -74,6 +74,7 @@ class MockHub {
       acks: [],
       progresses: [],
       results: [],
+      taskReports: [],
       unregisters: [],
     };
     this.seq = 0;
@@ -245,6 +246,12 @@ class MockHub {
           send(res, 200, { ok: true, task: { id: taskId, status: body.ok ? 'completed' : 'failed' } });
           return;
         }
+      }
+      if (method === 'POST' && parts[3] === 'task-reports') {
+        const body = await readBody(req);
+        this.records.taskReports.push({ deviceId, body });
+        send(res, 200, { ok: true, applied: Array.isArray(body.reports) ? body.reports.length : 0 });
+        return;
       }
       if (method === 'POST' && parts[3] === 'unregister') {
         this.devices.delete(deviceId);

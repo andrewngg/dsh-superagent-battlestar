@@ -7,6 +7,9 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 const { createTaskReporter, isProcessAlive, PHASES } = require('../lib/task-reporter');
 
@@ -117,4 +120,58 @@ test('isProcessAlive：本进程为 true，非法 pid 为 null', () => {
   assert.equal(isProcessAlive(process.pid), true);
   assert.equal(isProcessAlive(null), null);
   assert.equal(isProcessAlive(0), null);
+});
+
+test('worker 报备持久化：入队即保存，代理重启后把未完成任务收敛为失败', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'butler-reporter-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'task-reports.json');
+  const clock = makeClock();
+  let changes = 0;
+  const reporter = createTaskReporter({
+    now: clock.now,
+    stateFile,
+    onChange: () => { changes += 1; },
+  });
+
+  reporter.accept({ id: 'task_queue', attempt: 2, instruction: '排队等待执行的任务' });
+  assert.ok(fs.existsSync(stateFile), '入队时已落盘');
+  assert.equal(changes, 1);
+  let [item] = reporter.snapshot();
+  assert.equal(item.phase, PHASES.ACCEPTED);
+  assert.equal(item.attempt, 2);
+
+  // 模拟代理进程重启：未终态的旧记录不能继续报「已接收/执行中」，否则 worker 模式下任务永远卡在 running。
+  const restarted = createTaskReporter({ now: clock.now, stateFile });
+  [item] = restarted.snapshot();
+  assert.equal(item.phase, PHASES.FAILED);
+  assert.match(item.error, /设备代理重启/);
+  assert.match(item.detail, /任务已中断/);
+  assert.equal(item.attempt, 2);
+});
+
+test('终态 output/error 随报备上报并持久化', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'butler-reporter-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'task-reports.json');
+  const clock = makeClock();
+  const reporter = createTaskReporter({ now: clock.now, stateFile });
+
+  reporter.begin({ id: 'task_ok', attempt: 1, instruction: '完成' });
+  reporter.end('task_ok', PHASES.COMPLETED, '完成', { output: { text: '结果文本' } });
+  reporter.begin({ id: 'task_bad', attempt: 1, instruction: '失败' });
+  reporter.end('task_bad', PHASES.FAILED, '失败了', { output: { text: '部分输出' }, error: 'exit code 1' });
+
+  const byId = Object.fromEntries(reporter.snapshot().map((entry) => [entry.id, entry]));
+  assert.equal(byId.task_ok.phase, PHASES.COMPLETED);
+  assert.deepEqual(byId.task_ok.output, { text: '结果文本' });
+  assert.equal(byId.task_ok.error, undefined);
+  assert.equal(byId.task_bad.phase, PHASES.FAILED);
+  assert.equal(byId.task_bad.error, 'exit code 1');
+  assert.deepEqual(byId.task_bad.output, { text: '部分输出' });
+
+  const reloaded = createTaskReporter({ now: clock.now, stateFile });
+  const loaded = Object.fromEntries(reloaded.snapshot().map((entry) => [entry.id, entry]));
+  assert.equal(loaded.task_bad.error, 'exit code 1');
+  assert.deepEqual(loaded.task_ok.output, { text: '结果文本' });
 });

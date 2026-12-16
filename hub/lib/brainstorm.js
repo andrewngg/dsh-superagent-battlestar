@@ -24,7 +24,7 @@ const MAX_SESSION_ID = 80;
 const MAX_ACTIONS = 2;
 const MAX_ACTION_INSTRUCTION = 4000;
 const ACTION_FENCE = 'actions';
-const BRAINSTORM_ACTIONS = ['create_task'];
+const BRAINSTORM_ACTIONS = ['create_task', 'create_reminder'];
 const HISTORY_LIMIT = 12;
 const MAX_CONTEXT = 6000;
 const MAX_CONTEXT_GOALS = 10;
@@ -121,6 +121,12 @@ function normalizeActionRecords(raw) {
     if (taskId) record.taskId = taskId;
     const goalId = util.str(item.goalId, 80);
     if (goalId) record.goalId = goalId;
+    const reminderId = util.str(item.reminderId, 80);
+    if (reminderId) record.reminderId = reminderId;
+    const reminderTitle = util.str(item.title, 80);
+    if (reminderTitle) record.title = reminderTitle;
+    const dueAt = Number(item.dueAt);
+    if (Number.isFinite(dueAt) && dueAt > 0) record.dueAt = Math.trunc(dueAt);
     const instruction = util.str(item.instruction, 300);
     if (instruction) record.instruction = instruction;
     const error = util.str(item.error, 300);
@@ -181,7 +187,7 @@ function parseActionJson(body) {
   return [];
 }
 
-/** 校验并规范化动作：只接受 create_task，指令太短/缺失的丢弃。 */
+/** 校验并规范化动作：create_task / create_reminder，缺关键字段的丢弃。 */
 function normalizeBrainstormActions(raw) {
   const list = Array.isArray(raw) ? raw : [];
   const out = [];
@@ -189,6 +195,23 @@ function normalizeBrainstormActions(raw) {
     if (!util.isPlainObject(item)) continue;
     const name = util.str(item.action || item.type || item.name, 40).toLowerCase().replace(/[\s-]+/g, '_');
     if (!BRAINSTORM_ACTIONS.includes(name)) continue;
+    if (name === 'create_reminder') {
+      const title = util.str(item.title, 80).trim();
+      const dueAt = util.str(item.dueAt || item.time || item.at, 100).trim();
+      if (!title || !dueAt) continue;
+      const action = { action: 'create_reminder', title, dueAt };
+      const note = util.str(item.note, 500).trim();
+      if (note) action.note = note;
+      const repeat = util.str(item.repeat, 20).toLowerCase();
+      if (repeat === 'none' || repeat === 'daily' || repeat === 'weekly') action.repeat = repeat;
+      const notifyStyle = util.str(item.notifyStyle || item.notify_style, 20).toLowerCase();
+      if (notifyStyle === 'gentle' || notifyStyle === 'alarm') action.notifyStyle = notifyStyle;
+      const reason = util.str(item.reason, 200);
+      if (reason) action.reason = reason;
+      out.push(action);
+      if (out.length >= MAX_ACTIONS) break;
+      continue;
+    }
     const instruction = util.str(item.instruction || item.task, MAX_ACTION_INSTRUCTION).trim();
     if (instruction.length < 8) continue;
     const action = { action: 'create_task', instruction };
@@ -385,8 +408,13 @@ function renderContext(context) {
   if (tasks.length) {
     lines.push('相关任务：');
     for (const task of tasks) {
+      const id = task.id ? ` ${util.str(task.id, 60)}` : '';
       const error = task.error ? `，错误：${util.truncate(task.error, 120)}` : '';
-      lines.push(`- [${util.str(task.status, 20) || 'queued'}] ${util.truncate(task.instruction, 120)}${error}`);
+      const progress = task.progress ? `，进度：${util.truncate(task.progress, 100)}` : '';
+      const output = task.output ? `，结果：${util.truncate(task.output, 180)}` : '';
+      const lastEvent = task.lastEvent ? `，最近：${util.truncate(task.lastEvent, 100)}` : '';
+      const plan = task.isPlan ? `，计划子任务 ${util.arr(task.childTaskIds).length} 个` : '';
+      lines.push(`- [${util.str(task.status, 20) || 'queued'}]${id} ${util.truncate(task.instruction, 120)}${error}${progress}${output}${lastEvent}${plan}`);
     }
   }
   const journal = Array.isArray(context.journal) ? context.journal.slice(0, MAX_CONTEXT_JOURNAL_DAYS) : [];
@@ -417,10 +445,11 @@ const BRAINSTORM_SYSTEM_PROMPT = [
   '5. 信息不足时，先用 1–2 个关键问题澄清，不要凭空假设。',
   '6. 结尾给出「下一步」：可执行、可验收的行动建议。',
   '7. BattleStar Hub 会把主人指定的文件内容注入本轮提示词（见「用户提供的文件」）。你本身没有文件系统访问权，但注入内容就是文件全文；不要声称「无法访问本地文件系统」。若「附件读取失败」列出了文件，请直接说明失败路径与原因，并建议改用附件上传或放到 Hub 主机后再试。',
-  '8. 「执行授权」为「已授权」时，你可以直接创建任务：把工作写成自包含指令（做什么、在哪台机器/哪个路径、步骤、验收标准、时间预算），然后在正文之后追加一个 ```actions 代码块，内容为 JSON 数组，最多 2 条，例如：\n```actions\n[{"action":"create_task","instruction":"……","goalId":"可选的目标 ID","deviceId":"可选的设备 ID","reason":"为什么建","timeoutSec":600}]\n```\n正文里不要出现这段 JSON；「执行授权」为「未授权」时不要输出 actions 块。',
-  '9. 建任务前先看「管家上下文」里的相关任务：与排队中/执行中的任务重复的不要重复创建；只把真正可执行的下一步写成任务，不要为凑数把讨论性内容写成任务。',
-  '10. 口头承诺不算执行：只有写了 actions 块，Hub 才会真的建任务；没写就在正文里说明「可以点『转成任务』」。',
-  '11. 上下文里出现「本轮已直接执行」时，用一句话向主人说明已建了哪些任务，不要重复建。',
+  '8. 「执行授权」为「已授权」时，你可以直接创建任务：把工作写成自包含指令（做什么、在哪台机器/哪个路径、步骤、验收标准、时间预算），然后在正文之后追加一个 ```actions 代码块，内容为 JSON 数组，最多 2 条，例如：\n```actions\n[{"action":"create_task","instruction":"……","goalId":"可选的目标 ID","deviceId":"可选的设备 ID","reason":"为什么建","timeoutSec":600}]\n```\n正文里不要出现这段 JSON；「执行授权」为「未授权」时不要输出 create_task 动作。',
+  '9. 系统提醒（提醒 Tab / 手机到点弹通知）必须用 create_reminder，不要用「转成任务」或 create_task + notBefore 来冒充提醒：主人说「提醒我 / 到点通知我 / set reminder / remind」时，即使「执行授权」为未授权，也可以直接输出 create_reminder 动作（它只新建系统提醒，不派发任务、不需要授权）。格式：\n```actions\n[{"action":"create_reminder","title":"提醒标题（必填）","note":"补充说明（可选）","dueAt":"YYYY-MM-DD HH:mm（本地时间，必填）或 ISO 8601","repeat":"none|daily|weekly（可选）","notifyStyle":"gentle|alarm（可选）","reason":"为什么建（可选）"}]\n```\n只有到点要设备真正干活（运行命令、改文件、查资料）才用 create_task + notBefore；仅通知/提醒一律 create_reminder。',
+  '10. 建任务前先看「管家上下文」里的相关任务：与排队中/执行中的任务重复的不要重复创建；只把真正可执行的下一步写成任务，不要为凑数把讨论性内容写成任务。',
+  '11. 口头承诺不算执行：只有写了 actions 块，Hub 才会真的建任务或提醒；没写就在正文里说明「可以点『转成任务』」（提醒不要建议转成任务）。',
+  '12. 上下文里出现「本轮已直接执行」时，用一句话向主人说明已建了哪些任务/提醒，不要重复建。',
 ].join('\n');
 
 const LANGUAGE_BY_EXT = {
@@ -510,7 +539,7 @@ function buildBrainstormPrompt({
     '## 执行授权',
     autonomy
       ? '已授权：主人明确说过这类任务由你直接创建，本轮可以按规则 8 输出 actions 块，Hub 会真的建任务并按主设备派发。'
-      : '未授权：本轮不要输出 actions 块，只给建议；主人点「转成任务」才会建任务。',
+      : '未授权：不要输出 create_task 动作，只给建议；主人点「转成任务」才会建任务。系统提醒 create_reminder 不受此限制（见规则 9），主人要求提醒/到点通知时直接输出。',
   ].join('\n'));
   const attachmentText = renderAttachments(attachments);
   if (attachmentText) parts.push(attachmentText);
@@ -609,6 +638,7 @@ function createBrainstormThinker(overrides = {}) {
     apiKey: config.apiKey,
     timeoutMs: config.timeoutMs,
     fetchImpl: overrides.fetchImpl,
+    jsonMode: false, // 头脑风暴是 Markdown 对话，不走 JSON 输出模式（DeepSeek 会返回 {"reply": ...} 外壳）
   });
 }
 

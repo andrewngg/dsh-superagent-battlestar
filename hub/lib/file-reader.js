@@ -157,6 +157,15 @@ function readAttachments(list, options = {}) {
 function extractFilePaths(text, options = {}) {
   const source = String(text || '');
   const candidates = new Set();
+  // 先标出 URL 区间：https://host/a/b 会被 unix 路径正则误抓成 //host/a/b，
+  // 误判成「本轮在谈文件」从而把头脑风暴切到文件模型。
+  const urlSpans = [];
+  const urlPattern = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'`<>]+/g;
+  let urlMatch;
+  while ((urlMatch = urlPattern.exec(source)) !== null) {
+    urlSpans.push([urlMatch.index, urlMatch.index + urlMatch[0].length]);
+  }
+  const insideUrl = (index) => urlSpans.some(([start, end]) => index >= start && index < end);
   const quoted = /["'`]((?:[A-Za-z]:\\|\\\\|\/)[^"'`\r\n]{2,})["'`]/g;
   // 前置字符排除字母/数字/路径字符，让「文件：C:\...」「路径（C:\...）」等中文语境也能命中。
   const windows = /(?:^|[^A-Za-z0-9._\-\\/])([A-Za-z]:\\[^\s"'`<>|*?\r\n]+)/g;
@@ -165,7 +174,11 @@ function extractFilePaths(text, options = {}) {
   for (const pattern of [quoted, windows, unc, unix]) {
     let match;
     while ((match = pattern.exec(source)) !== null) {
-      if (match[1]) candidates.add(match[1]);
+      if (!match[1]) continue;
+      const start = match.index + match[0].indexOf(match[1]);
+      if (insideUrl(start)) continue;
+      if (/^\/\/[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/.test(match[1])) continue;
+      candidates.add(match[1]);
     }
   }
   const requireExists = options.requireExists !== false;
