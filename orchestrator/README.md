@@ -5,6 +5,7 @@ SQLite 对象目录：GitHub / GitLab / Gitee 三家 READ-only 全量扫描 + �
 ## 模型
 - `objects(id, kind, platform, native_id, name, url, payload, first_seen, last_seen)`，
   唯一键 `(platform, kind, native_id)`；`id` 为短 ID：repo 取仓库名小写（`stablyai/fsi` → `repo:fsi`，三平台各一行），node 取主机名（`node:mika`）。
+  若不同 owner/native 撞同一短名，双方改写为 `repo:<owner>--<name>`（如 `repo:other--fsi`）以去冲突，重复扫描保持稳定。
 - `scan_runs` 记录每次扫描的 inserted/updated/耗时。
 
 ## 用法
@@ -14,7 +15,7 @@ SQLite 对象目录：GitHub / GitLab / Gitee 三家 READ-only 全量扫描 + �
     python orch.py resolve node:mika
     python -m unittest discover -s tests -v
 
-在线扫描在环境变量读 token：`GITHUB_TOKEN` / `GITLAB_TOKEN` / `GITEE_TOKEN`（只读权限即可），分页拉取、不写远端。Gitee 须给 `--owner`。
+在线扫描在环境变量读 token：`GITHUB_TOKEN` / `GITLAB_TOKEN` / `GITEE_TOKEN`（只读权限即可），分页拉取（最多 50 页/平台）、不写远端。Gitee 须给 `--owner`。`--owner` 先按组织（`/orgs/...`）查，404 时回退到个人账号（`/users/...`）；GitLab 只发单一 `PRIVATE-TOKEN` 头；错误信息会对 URL/token 脱敏。
 
 ## 验收（P0）
 - `SELECT count(*) FROM objects WHERE id='repo:fsi'` → 3

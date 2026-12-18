@@ -4,6 +4,7 @@ import argparse, json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from objdir import db, scanner, resolver
+from objdir.adapters import FetchError
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="Object Directory + multi-platform repo registry")
@@ -21,13 +22,21 @@ def main(argv=None):
     conn = db.connect(a.db)
     if a.cmd == "scan":
         platforms = [x.strip() for x in a.platforms.split(",") if x.strip()]
+        if not platforms:
+            p.error("no platforms selected")
         bad = set(platforms) - {"github", "gitlab", "gitee"}
         if bad:
             p.error(f"unknown platforms: {sorted(bad)}")
-        if a.fixture:
-            stats = scanner.scan_fixture(conn, platforms, a.owner or "stablyai", a.repo_count)
-        else:
-            stats = scanner.scan(conn, platforms, owner=a.owner)
+        if not a.fixture and "gitee" in platforms and not a.owner:
+            p.error("gitee online scan requires --owner")
+        try:
+            if a.fixture:
+                stats = scanner.scan_fixture(conn, platforms, a.owner or "stablyai", a.repo_count)
+            else:
+                stats = scanner.scan(conn, platforms, owner=a.owner)
+        except FetchError as e:
+            print(f"scan failed: {e}", file=sys.stderr)
+            return 2
         print(json.dumps(stats, indent=2))
     elif a.cmd == "resolve":
         print(resolver.format_result(a.short_id, resolver.resolve(conn, a.short_id)))

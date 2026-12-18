@@ -21,10 +21,30 @@ def short_id(kind, native):
     tail = str(native).rstrip("/").split("/")[-1].split(":")[-1].strip().lower()
     return f"{kind}:{tail}"
 
+def qualified_id(kind, native):
+    """Disambiguated id for repos whose short name collides across owners: kind:owner--name."""
+    parts = str(native).strip("/").split("/")
+    if len(parts) < 2:
+        return short_id(kind, native)
+    prefix = "--".join(p.strip().lower() for p in parts[:-1] if p.strip())
+    tail = parts[-1].strip().lower()
+    return f"{kind}:{prefix}--{tail}"
+
 def upsert(conn, kind, platform, native_id, name="", url="", payload=None):
     """Insert or update one object. Returns 'inserted' or 'updated' (idempotency)."""
     now = utcnow()
     sid = short_id(kind, native_id)
+    # Same short name under a different owner/native: qualify both sides so ids stay unique.
+    # Same native_id on another platform (e.g. stablyai/fsi on github+gitlab+gitee) keeps sharing the id.
+    clashes = conn.execute(
+        "SELECT kind, platform, native_id FROM objects WHERE id=? AND kind=? AND native_id<>?",
+        (sid, kind, str(native_id))).fetchall()
+    if clashes:
+        for r in clashes:
+            conn.execute(
+                "UPDATE objects SET id=? WHERE platform=? AND kind=? AND native_id=?",
+                (qualified_id(r["kind"], r["native_id"]), r["platform"], r["kind"], r["native_id"]))
+        sid = qualified_id(kind, native_id)
     exists = conn.execute(
         "SELECT 1 FROM objects WHERE platform=? AND kind=? AND native_id=?",
         (platform, kind, native_id)).fetchone()
