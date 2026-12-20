@@ -15,7 +15,7 @@ SQLite 对象目录：GitHub / GitLab / Gitee 三家 READ-only 全量扫描 + �
     python orch.py resolve node:mika
     python -m unittest discover -s tests -v
 
-在线扫描在环境变量读 token：`GITHUB_TOKEN` / `GITLAB_TOKEN` / `GITEE_TOKEN`（只读权限即可），分页拉取（最多 50 页/平台）、不写远端。Gitee 须给 `--owner`。`--owner` 先按组织（`/orgs/...`）查，404 时回退到个人账号（`/users/...`）；GitLab 只发单一 `PRIVATE-TOKEN` 头；错误信息会对 URL/token 脱敏。
+在线扫描在环境变量读 token：`GITHUB_TOKEN` / `GITLAB_TOKEN` / `GITEE_TOKEN`（只读权限即可），分页拉取（最多 50 页/平台）、不写远端。Gitee 须给 `--owner`。`--owner` 先按组织（`/orgs/...` 或 GitLab `/groups/...`）查，404 时回退到个人账号（GitHub/Gitee `/users/<owner>/repos`；GitLab 经 `/users?username=` 查 id 后查 `/users/<id>/projects`）；GitLab 只发单一 `PRIVATE-TOKEN` 头；错误信息（含异常链）对 URL/token 脱敏。短 ID 冲突改写后的 `kind:owner--name` 在任意顺序的重复/部分扫描下保持稳定，同平台同 ID 多行时 `resolve` 报歧义（退出码 2）。
 
 ## 验收（P0）
 - `SELECT count(*) FROM objects WHERE id='repo:fsi'` → 3

@@ -39,7 +39,7 @@ def _get_json(url, token=None, headers=None):
         msg = str(e)
         if token:
             msg = msg.replace(token, "***")
-        raise FetchError(f"GET {_redact(url, token)} failed: {msg}", status=status) from e
+        raise FetchError(f"GET {_redact(url, token)} failed: {msg}", status=status) from None
 
 def _check_batch(batch, platform, page):
     if not isinstance(batch, list):
@@ -79,14 +79,39 @@ def github_repos(owner, token=None, per_page=100):
 
 def gitlab_repos(owner, token=None, per_page=100):
     token = token or os.environ.get("GITLAB_TOKEN")
-    base = (f"https://gitlab.com/api/v4/groups/{urllib.parse.quote(owner, safe='')}/projects"
-            if owner else "https://gitlab.com/api/v4/projects")
-    # Gitee/GitLab personal tokens: send only PRIVATE-TOKEN (never both auth headers).
+    group_base = (f"https://gitlab.com/api/v4/groups/{urllib.parse.quote(owner, safe='')}/projects"
+                  if owner else "https://gitlab.com/api/v4/projects")
+    base = group_base
+    # GitLab personal tokens: send only PRIVATE-TOKEN (never both auth headers).
     headers = {"PRIVATE-TOKEN": token} if token else None
+
+    def _user_projects_base(username):
+        """Personal namespaces are not groups: look up the user id, then list their projects."""
+        q = urllib.parse.urlencode({"username": username})
+        users = _check_batch(
+            _get_json(f"https://gitlab.com/api/v4/users?{q}", None, headers), "gitlab", 0)
+        for u in users:
+            if str(u.get("username", "")).lower() == username.lower() and u.get("id") is not None:
+                return f"https://gitlab.com/api/v4/users/{u['id']}/projects"
+        return None
+
     out = []
     for page in range(1, MAX_PAGES + 1):
-        q = urllib.parse.urlencode({"per_page": per_page, "page": page, "membership": "true"})
-        batch = _check_batch(_get_json(f"{base}?{q}", None, headers), "gitlab", page)
+        params = {"per_page": per_page, "page": page}
+        if not owner:
+            params["membership"] = "true"
+        q = urllib.parse.urlencode(params)
+        try:
+            batch = _get_json(f"{base}?{q}", None, headers)
+        except FetchError as e:
+            if page == 1 and base == group_base and owner and e.status == 404:
+                base = _user_projects_base(owner)
+                if not base:
+                    raise
+                batch = _get_json(f"{base}?{q}", None, headers)
+            else:
+                raise
+        batch = _check_batch(batch, "gitlab", page)
         out += [_norm(r, "gitlab") for r in batch]
         if len(batch) < per_page:
             return out

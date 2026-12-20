@@ -7,15 +7,20 @@ def scan(conn, platforms, owner="", mode="online", repos=None):
     stats = {}
     for platform in platforms:
         started = db.utcnow(); t0 = time.monotonic()
-        if repos is not None:
-            items = [r for r in repos if r["platform"] == platform]
-        else:
-            items = adapters.ADAPTERS[platform](owner)
         ins = upd = 0
-        for it in items:
-            r = db.upsert(conn, it["kind"], it["platform"], it["native_id"],
-                          it.get("name", ""), it.get("url", ""), it.get("payload"))
-            ins += r == "inserted"; upd += r == "updated"
+        try:
+            if repos is not None:
+                items = [r for r in repos if r["platform"] == platform]
+            else:
+                items = adapters.ADAPTERS[platform](owner)
+            for it in items:
+                r = db.upsert(conn, it["kind"], it["platform"], it["native_id"],
+                              it.get("name", ""), it.get("url", ""), it.get("payload"))
+                ins += r == "inserted"; upd += r == "updated"
+        except Exception:
+            # Do not leave a half-scanned platform pending in the caller's transaction.
+            conn.rollback()
+            raise
         dur = int((time.monotonic() - t0) * 1000)
         db.record_run(conn, platform, owner, mode, ins, upd, dur, started, db.utcnow())
         # Commit per platform so a later platform's FetchError does not roll back

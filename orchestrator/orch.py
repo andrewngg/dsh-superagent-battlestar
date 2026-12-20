@@ -19,7 +19,7 @@ def main(argv=None):
     r.add_argument("short_id")
     sub.add_parser("list").add_argument("--kind", default="")
     a = p.parse_args(argv)
-    conn = db.connect(a.db)
+    platforms = []
     if a.cmd == "scan":
         platforms = [x.strip() for x in a.platforms.split(",") if x.strip()]
         if not platforms:
@@ -29,6 +29,8 @@ def main(argv=None):
             p.error(f"unknown platforms: {sorted(bad)}")
         if not a.fixture and "gitee" in platforms and not a.owner:
             p.error("gitee online scan requires --owner")
+    conn = db.connect(a.db)
+    if a.cmd == "scan":
         try:
             if a.fixture:
                 stats = scanner.scan_fixture(conn, platforms, a.owner or "stablyai", a.repo_count)
@@ -39,7 +41,12 @@ def main(argv=None):
             return 2
         print(json.dumps(stats, indent=2))
     elif a.cmd == "resolve":
-        print(resolver.format_result(a.short_id, resolver.resolve(conn, a.short_id)))
+        try:
+            rows = resolver.resolve(conn, a.short_id)
+        except resolver.AmbiguousIdError as e:
+            print(f"resolve failed: {e}", file=sys.stderr)
+            return 2
+        print(resolver.format_result(a.short_id, rows))
     else:
         q = "SELECT id,kind,platform,native_id FROM objects WHERE (?='' OR kind=?) ORDER BY id,platform"
         for row in conn.execute(q, (a.kind, a.kind)):
