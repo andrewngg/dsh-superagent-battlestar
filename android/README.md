@@ -5,9 +5,9 @@
 
 - 包名：`com.superbutler.app`
 - 名称：**BattleStar**
-- 版本：`versionCode 11` / `versionName 0.1.10`
+- 版本：`versionCode 12` / `versionName 0.1.11`
 - minSdk **26**（Android 8.0）/ targetSdk **36**
-- 产物：`dist/BattleStar-0.1.10.apk`（约 **0.14 MB**，远低于 5 MB 目标）
+- 产物：`dist/BattleStar-0.1.11.apk`（约 **0.17 MB**，远低于 5 MB 目标）
 - 自动发现：扫描当前 Wi-Fi `/24` 的 7317 端口，找到 Hub 后只填令牌
 - 任务通知：通知栏进度条、完成/失败提醒；进度通知 30 分钟无更新 / 完成通知 10 分钟后自动消失；设置中可开启**常驻通知**，空闲时显示在线/待命主机数
 - 任务提示音：任务开始与完成/失败时响一声；系统免打扰/静音模式自动不响；控制台设置里可一键静音（`taskSoundEnabled`）
@@ -18,6 +18,7 @@
 - 失败提示校正：任务页「N 个失败任务可重试」按「失败」列表实际可见的根任务重算；没有可重试失败任务时自动隐藏（仅 APK）。
 - 外部链接：设备详情「网络与网页服务」里的网页服务地址（母机上的 ComfyUI 8188、DSH Web 53032 等其它端口）改由系统浏览器打开，不再在 APK 的 WebView 里内嵌打开（0.1.9）。
 - Dev 回复提醒：Developer Mode 的 Dev 任务需要主人回复（DSH 等待确认/回答）时，插件写入 Hub 的 notices，APK 后台轮询到后弹系统通知「Dev 任务需要你的回复」，点击直达 Developer Mode 的 Dev 面板；用户处理完插件删除 notice 后通知自动消失（0.1.10）。
+- 银行模式快捷方式：配合 Shizuku，一键强制停止并禁用 Mika、移除其无障碍服务；再一键解冻并恢复无障碍。支持桌面长按静态快捷方式与「快捷设置」磁贴（0.1.11）。
 
 ---
 
@@ -30,6 +31,8 @@ android/
 ├─ generate-icons.py            # 用 Pillow 生成 mipmap 图标与 dist/icon-512.png
 ├─ src/com/superbutler/app/
 │  ├─ MainActivity.java         # WebView 宿主 + JS Bridge + 通知
+│  ├─ MikaBankActivity.java     # 银行模式：Shizuku 冻结/解冻 Mika
+│  ├─ MikaBankTileService.java  # 快捷设置磁贴
 │  ├─ ButlerNotificationService.java  # 常驻通知前台服务（5s 轮询 Hub）
 │  ├─ TaskNotificationTracker.java    # 任务通知跟踪 + 超时/快照对账清理（0.1.6）
 │  ├─ TaskSound.java                  # 任务提示音：系统通知音 + 免打扰/静音判断 + 去重（0.1.7）
@@ -40,17 +43,20 @@ android/
 │  ├─ DecisionActionReceiver.java # 决策通知按钮：POST 选择结果到 Hub
 │  ├─ BootReceiver.java         # 开机 / 应用更新后从本地缓存重排提醒
 │  └─ HubDiscovery.java         # 局域网 Hub 自动发现（7317 端口扫描）
+├─ libs/                        # Shizuku API / provider / aidl / shared JAR
 ├─ assets/
 │  └─ setup.html                # 首次启动的 Hub 配置页（品牌页 + 测试连接 + 保存）
 ├─ res/
 │  ├─ values/{strings,colors,styles}.xml
 │  ├─ drawable/bg_brand.xml     # 深蓝紫渐变启动背景
+│  ├─ drawable/ic_bank_mode.xml # 银行模式快捷方式/磁贴图标
+│  ├─ xml/shortcuts.xml         # 桌面静态快捷方式
 │  └─ mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/ic_launcher.png  (48/72/96/144/192)
 ├─ keystore/superbutler.keystore  # 测试签名密钥库（首次构建自动生成）
 └─ build/                       # 中间产物（可删除，构建时重建）
 
 dist/
-├─ BattleStar-0.1.10.apk        # 可安装 APK
+├─ BattleStar-0.1.11.apk        # 可安装 APK
 └─ icon-512.png                 # 512×512 商店/展示图
 ```
 
@@ -126,7 +132,7 @@ JDK          : ...\super-butler\toolchain\jdk
 Build-Tools  : ...\super-butler\toolchain\android-sdk\build-tools\36.0.0
 Platform JAR : ...\super-butler\toolchain\android-sdk\platforms\android-36\android.jar
 
-package: name='com.superbutler.app' versionCode='11' versionName='0.1.10' ... compileSdkVersion='36'
+package: name='com.superbutler.app' versionCode='12' versionName='0.1.11' ... compileSdkVersion='36'
 minSdkVersion:'26'
 targetSdkVersion:'36'
 uses-permission: name='android.permission.INTERNET'
@@ -135,17 +141,19 @@ uses-permission: name='android.permission.FOREGROUND_SERVICE'
 uses-permission: name='android.permission.FOREGROUND_SERVICE_DATA_SYNC'
 uses-permission: name='android.permission.RECEIVE_BOOT_COMPLETED'
 uses-permission: name='android.permission.SCHEDULE_EXACT_ALARM'
+uses-permission: name='android.permission.FOREGROUND_SERVICE_SPECIAL_USE'
+uses-permission: name='moe.shizuku.manager.permission.API_V23'
 application-label:'BattleStar'
 launchable-activity: name='com.superbutler.app.MainActivity'  label='BattleStar'
 
 Signer #1 certificate DN: CN=Super Butler, OU=Home Lab, O=Super Butler, L=KL, C=MY
 Signer #1 certificate SHA-256 digest: 45658ac253be038ab8dc6da60a99743afc7a3a5ac9c6b04d9f498cb7f914bb5a
 
-APK : dist\BattleStar-0.1.10.apk
-大小: 144309 bytes (0.14 MB)    # 上限目标 5 MB
+APK : dist\BattleStar-0.1.11.apk
+大小: 173123 bytes (0.17 MB)    # 上限目标 5 MB
 ```
 
-APK 关键条目（`jar tf dist/BattleStar-0.1.10.apk`）：
+APK 关键条目（`jar tf dist/BattleStar-0.1.11.apk`）：
 
 ```
 AndroidManifest.xml
@@ -166,26 +174,27 @@ Verified using v2 scheme (APK Signature Scheme v2): true
 Verified using v3 scheme (APK Signature Scheme v3): true
 ```
 
-对齐校验：`zipalign -c -v 4 dist\BattleStar-0.1.10.apk` → `Verification successful`。
+对齐校验：`zipalign -c -v 4 dist\BattleStar-0.1.11.apk` → `Verification successful`。
 
 > 每次重新构建 APK 的 SHA-256 可能不同（zip 时间戳/签名块），以 `build-apk.ps1` 末尾打印的值为准。
 >
-> 清单校验：`aapt2 dump xmltree --file AndroidManifest.xml dist\BattleStar-0.1.10.apk` 中可见
+> 清单校验：`aapt2 dump xmltree --file AndroidManifest.xml dist\BattleStar-0.1.11.apk` 中可见
 > `.ReminderReceiver` 与 `.BootReceiver` 均声明为 `exported="false"`，并带 `BOOT_COMPLETED` /
-> `MY_PACKAGE_REPLACED` intent-filter。
+> `MY_PACKAGE_REPLACED` intent-filter；`MikaBankActivity`、`MikaBankTileService`、`ShizukuProvider`
+> 与两条 `mika_bank_freeze` / `mika_bank_unfreeze` 静态快捷方式均已注册。
 
 ## 5. 安装与使用
 
-APK 在本目录 `dist/BattleStar-0.1.10.apk`。安装方式（任选其一）：
+APK 在仓库根目录的 `dist/` 下，本例为 `dist\BattleStar-0.1.11.apk`。安装方式（任选其一）：
 
 ```powershell
 # 手机开启「开发者选项 → USB 调试」并连接后：
 adb devices
-adb install -r "dist\BattleStar-0.1.10.apk"
+adb install -r "dist\BattleStar-0.1.11.apk"
 ```
 
 - 也可以把 APK 拷到手机（微信/网盘/数据线）直接点击安装，需允许「安装未知来源应用」。
-- 构建机当前没有可用 adb 设备（`adb` 不在 PATH，无设备连接），因此本次只做了静态校验，未在真机安装运行。
+- 0.1.11 已在 Android 15 真机上用 ADB 验证安装、Shizuku 授权与冻结/解冻动作；不同机型与 ROM 的快捷方式、快捷设置磁贴及锁屏行为仍需在目标设备上点验。
 
 首次启动流程：
 
@@ -202,7 +211,7 @@ adb install -r "dist\BattleStar-0.1.10.apk"
 ## 6. 实现要点
 
 - **WebView 配置**：JS、DOM storage、database、宽视口（`useWideViewPort` + `loadWithOverviewMode`）、
-  混合内容 `MIXED_CONTENT_ALWAYS_ALLOW`、自定义 UA 追加 `SuperButlerApp/0.1.10`。
+  混合内容 `MIXED_CONTENT_ALWAYS_ALLOW`、自定义 UA 追加 `SuperButlerApp/0.1.11`。
 - **JS Bridge**（对象名 `ButlerBridge`）：`getConfig` / `saveConfig` / `clearConfig` / `openDashboard` /
   `openExternal(url)` / `openSetup` / `appVersion` / `toast` / `testConnection` / `setPersistentNotification` /
   `getNotificationSettings()` / `setTaskSound(boolean)` / `taskProgress(json)` / `taskFinished(json)` /
@@ -352,6 +361,17 @@ snapshot 会做「卡住扫描」（每 6 次轮询 ≈ 30 秒额外拉一次 `l
 - **与提醒/决策通知独立**：任务提示音只跟随任务事件，不受提醒渠道设置影响；关闭
   `taskSoundEnabled` 不影响提醒与决策通知的声音。
 
+### Mika 银行模式（0.1.11，需 Shizuku）
+
+部分银行/金融 App 会因 Mika 启用了无障碍服务而拒绝启动。BattleStar 借助 Shizuku 执行 shell 指令，一键切换：
+
+- **冻结 Mika（进入银行模式）**：从 `enabled_accessibility_services` 移除 Mika，并在没有其他无障碍服务时关闭 `accessibility_enabled`；`am force-stop` 后执行 `pm disable-user --user 0 com.wangzan101.mika`。
+- **解冻 Mika（退出银行模式）**：`pm enable`，启动 Mika 清除 Android 的 stopped 状态，再恢复原来的无障碍服务和 `accessibility_enabled`（必要时回到桌面）。
+- **入口**：长按桌面 BattleStar 图标 →「进入银行模式（冻结 Mika）」/「退出银行模式（解冻 Mika）」；或在系统「快捷设置」编辑中添加「Mika 银行模式」磁贴，点按切换。
+- **首次使用**：会弹 Shizuku 授权框，选择允许；之后由 Shizuku 执行。Shizuku 未运行时快捷方式会提示失败，请先启动 Shizuku。
+- **状态**：冻结前把原无障碍服务和开关保存到应用私有 `SharedPreferences`；解冻时恢复。即使状态记录丢失，只要 Mika 处于 disabled-user，也会用默认 Mika 无障碍服务兜底恢复。
+- **注意**：冻结期间 Mika 被禁用，无法执行 Hub 手机任务；解冻会启动 Mika App；非 root 模式下手机重启后需重新启动 Shizuku；部分银行 App 还有其它环境检测，此功能只处理 Mika 的无障碍/冻结冲突。
+
 ## 7. 签名说明
 
 - 构建脚本首次运行会生成测试密钥库（之后复用，不覆盖）：
@@ -367,8 +387,8 @@ snapshot 会做「卡住扫描」（每 6 次轮询 ≈ 30 秒额外拉一次 `l
 
 - **无 Gradle / Android Studio / AndroidX**：纯手工流水线，缺少依赖管理、AAPT2 daemon、增量编译等；
   首次构建约数秒，属预期。
-- **未在真机/模拟器实际运行**（构建机无 adb 设备）：已验证编译、打包、签名、清单/资源/dex 与 HTML 静态正确性，
-  但 WebView 运行期行为（返回键、错误页、Bridge 注入时序）仍需在真机点验。
+- **真机验证范围**：0.1.11 已在 Android 15 真机上用 ADB 验证安装、Shizuku 授权、冻结与解冻动作；不同 ROM 的快捷方式、快捷设置磁贴及锁屏行为仍需在目标设备点验，WebView 的返回键、错误页、Bridge 注入时序等历史功能也以对应版本的说明为准。
+- **Mika 银行模式依赖 Shizuku**：非 root 模式下，手机每次重启后都需要重新启动 Shizuku（电脑 ADB 或无线调试）；未启动时快捷方式/磁贴不能执行。冻结期间 Mika 被禁用，Hub 上的手机任务需要等解冻，且部分银行 App 还会做其它环境检测。
 - **HTTPS 自签名证书不被接受**：`onReceivedSslError` 直接取消并展示错误页。家庭内网请用 `http://`；
   若 Hub 上 TLS，需配置系统信任的证书。
 - **明文 HTTP**：为家用 LAN 场景显式开启 `usesCleartextTraffic="true"`，请勿把 Hub 端口暴露到公网。
@@ -424,3 +444,7 @@ snapshot 会做「卡住扫描」（每 6 次轮询 ≈ 30 秒额外拉一次 `l
 | 提醒比设定时间晚几分钟 | 精确闹钟权限 `SCHEDULE_EXACT_ALARM` 被撤销，已回退非精确闹钟；在系统设置「闹钟和提醒」中授予后可恢复准点 |
 | 重启手机后提醒没有恢复 | 确认系统未限制应用自启动；打开 App 一次（或常驻通知服务运行中）会重新拉取 Hub 并重排 |
 | 在 Hub 删除的提醒本机还弹了一次 | 本地缓存尚未同步；打开 App 或等常驻服务轮询 snapshot 后自动校正 |
+| 银行模式快捷方式提示 Shizuku 未运行 | 先启动 Shizuku（电脑 `adb` 执行其 `libshizuku.so`，或按 Shizuku App 内「无线调试」步骤），再长按图标重试 |
+| 长按 BattleStar 没有银行模式快捷方式 | 确认已安装 0.1.11+ 且桌面支持静态快捷方式；部分桌面把快捷方式放在长按菜单的二级项里 |
+| 快捷设置里找不到「Mika 银行模式」 | 打开系统快捷设置编辑界面，从可用磁贴中添加；不同 ROM 的入口位置不同 |
+| 解冻后 Mika 仍不可用 | 打开 BattleStar 再执行一次解冻，或确认 Shizuku 仍在运行；解冻会启动 Mika 以清除 stopped 状态，若仍失败请检查系统是否禁用了 Mika |

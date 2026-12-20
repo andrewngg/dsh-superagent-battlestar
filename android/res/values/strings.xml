@@ -1,4 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">BattleStar</string>
+    <string name="shortcut_freeze_short">冻结 Mika</string>
+    <string name="shortcut_freeze_long">进入银行模式（冻结 Mika）</string>
+    <string name="shortcut_unfreeze_short">解冻 Mika</string>
+    <string name="shortcut_unfreeze_long">退出银行模式（解冻 Mika）</string>
+    <string name="mika_bank_tile_label">Mika 银行模式</string>
+    <string name="mika_bank_tile_ready">点击冻结 Mika</string>
+    <string name="mika_bank_tile_frozen">Mika 已冻结</string>
 </resources>

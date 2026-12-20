@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.superbutler.app"
-    android:versionCode="11"
-    android:versionName="0.1.10">
+    android:versionCode="12"
+    android:versionName="0.1.11">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
 
@@ -17,6 +17,8 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- 精确闹钟：Android 12+ 为特殊权限，可能被用户撤销；代码里会 canScheduleExactAlarms() 判断并回退 non-exact -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- Shizuku API：仅用于用户主动授权后的本地 shell（Mika 银行模式快捷方式） -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <application
         android:label="@string/app_name"
@@ -27,6 +29,11 @@
         android:usesCleartextTraffic="true"
         android:enableOnBackInvokedCallback="false"
         android:hardwareAccelerated="true">
+
+        <!-- Shizuku 用来把 shell binder 送进本进程 -->
+        <meta-data
+            android:name="moe.shizuku.client.V3_SUPPORT"
+            android:value="true" />
 
         <activity
             android:name=".MainActivity"
@@ -39,7 +46,37 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity>
+
+        <!-- 手机本地 Mika 银行模式：桌面快捷方式入口，透明无界面 -->
+        <activity
+            android:name=".MikaBankActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- 供 Shizuku Manager 回传 shell binder；authority 全局唯一即可 -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="com.superbutler.app.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <!-- Quick Settings 磁贴：仅显示状态并发起切换 -->
+        <service
+            android:name=".MikaBankTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_bank_mode"
+            android:label="@string/mika_bank_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
 
         <!--
             specialUse：常驻状态通知需要长期运行（展示任务进度/在线设备），

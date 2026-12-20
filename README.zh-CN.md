@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A518-339933)](package.json)
 [![DSH Plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-4B67B4)](docs/DSH-PLUGIN.md)
-[![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84)](dist/BattleStar-0.1.10.apk)
+[![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84)](dist/BattleStar-0.1.11.apk)
 
 一个可私有部署的**多设备 AI 编排中枢**：
 
@@ -39,6 +39,7 @@
 - 🩺 **执行卡死治理与可见进度**：本机 CLI 起步「正在执行本机 CLI」不再被 800ms 节流吞掉，OpenCode 的 JSONL 输出会增量转成「OpenCode：工具/输出/开始新一轮」步骤，执行期间每 15s 至少一次「执行中（已 Xs）」心跳；连续 5 分钟无真实进度（`cli.stallTimeoutMs` 可调，0 关闭）会被 watchdog 终止并回报 `stalled`，不再静默等满 15 分钟；CLI 超时取 `max(cli.timeoutMs, task.timeoutSec)`（最长 1 小时），Hub 即使收到 keepalive 也不会把任务续期超过 `max(30 分钟, timeoutSec×6)`；设备上报 stalled / 无进度 / 本机 CLI 硬上限类失败时，Hub 在尝试次数预算内自动重排一次并保留原主机（普通内容错误不自动重排）；任务详情新增执行器/后端/模型与「已运行」时长，超时失败会提示拆分任务或调大 `timeoutSec`；自主大脑会把「多仓库 / 发布 / 部署 / 迁移 / 全量验证」类工作拆成 2–3 个 15 分钟内可完成的任务；
 - 📱 **手机工作机**：通过 [Mika](https://github.com/wangzan101/Mika) 指挥 Android 手机执行 App/网页任务；
 - 📲 **手机控制端**：Android APK（WebView + 本地配置页）加载 `/m`，看设备、发指令、看任务；它只是控制端，不执行 AI 任务；任务进度/完成/失败可在 Android 通知栏以进度条和提醒显示；
+- 🏦 **银行模式快捷方式（APK）**：安装并运行 Shizuku 后，长按 BattleStar 图标或用「Mika 银行模式」快捷设置磁贴，一键强制停止并禁用 Mika、移除其无障碍服务；再一键解冻并恢复 (0.1.11)；
 - ⏰ **提醒（Reminders）**：控制台新增「提醒」Tab，可增删改查一次性 / 每天 / 每周提醒，并可选择**通知方式**（温和通知 / 闹钟）；提醒保存在 Hub 的 `state.json`，到点由 **Android APK 用原生通知**弹出（App 被杀死或手机重启后仍有效），浏览器只负责管理、不弹通知；
 - 🔗 **智能关联目标**：任务可关联长期目标（`task.goalId` ↔ `goal.taskIds`），计划父任务关联后子任务自动继承目标上下文；目标详情列出关联任务与 `linkedStats`（运行 / 完成 / 失败 / 计划进度），任务结束按 `taskId` 去重回写目标检查；「继续此任务」与带 `goalId` 创建的任务自动登记到目标，也可用 `POST /api/goals/:id/link|unlink` 手动关联/取消关联；
 - 📋 **复制目标 ID**：控制台目标卡片 / 详情提供一键复制目标 ID，方便直接拼 `curl` 或插件接口（如 `POST /api/goals/:id/check`、`/link`）；
@@ -47,7 +48,7 @@
 - 🗣️ **头脑风暴（Brainstorm，对话大脑）**：控制台「头脑风暴」页可与管家大脑多轮对话，结合长期目标 / 任务 / 管家心路上下文给出结构化思路、方案与下一步；支持一次附上多个文本文件，或直接在消息里写 Hub 本机文件路径，Hub 会读取内容一起讨论（拒绝密钥/凭据与二进制文件）；首条消息自动命名会话（最多 30 个会话、每个 200 条消息），模型不可用时回复带错误但仍保存、可继续追问；可一键把某条大脑回复「转成任务」（`priority=6`、可同时关联长期目标），也可用 `GET /api/brainstorm`、`POST /api/brainstorm/chat|sessions|to-task`、`DELETE /api/brainstorm/sessions/:id` 管理；
 - 🧬 **心智（Soul / Skill）**：给自主大脑一段稳定的「灵魂」（个性、价值观、语气、面对不确定与失败的态度，≤6000 字）和一份可迭代的「工作方法」（观察 → 抓主要矛盾 → 评估 → 小步执行 → 复盘 → 请示的步骤化流程，≤12000 字），每次思考都会注入提示词；编辑入口已迁到 **DSH 插件面板 → BattleStar → 心智 Tab**（Web 控制台不再显示），单卡/全部恢复默认，`GET/PATCH /api/mind` 管理，持久化在 `state.json` 的 `mind` 字段；
 - 🧩 **DSH 插件**：在 DeepSeek Harness 侧边栏查看只读仪表盘（母机状态、在线设备、任务统计、最近任务），一键在浏览器打开完整控制台，内置 PC / 手机工作机接入教程，并在插件里保存私人 API 密钥；
-- 🪶 **零依赖**：Hub / 设备代理 / 前端全部零 npm 依赖，Node.js 单进程即可跑；APK 约 0.12 MB。
+- 🪶 **零依赖**：Hub / 设备代理 / 前端全部零 npm 依赖，Node.js 单进程即可跑；APK 约 0.17 MB。
 
 概念参考 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（目标—授权—执行—回报），
 手机控制台交互参考 [dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)。许可证与完整 credits 见 [CREDITS.md](CREDITS.md)。
@@ -223,13 +224,14 @@ node device-agent/agent.js \
 > APK 品牌名已改为 **BattleStar**（包名仍为 `com.superbutler.app`，可直接覆盖安装旧版）。
 
 - 浏览器直接打开 `http://<母机IP>:7317/m?token=<管理员令牌>`，可添加到主屏幕；
-- 或安装 [dist/BattleStar-0.1.10.apk](dist/BattleStar-0.1.10.apk)（Android 8+，测试签名；构建/安装见 [docs/APK.md](docs/APK.md)）。
+- 或安装 [dist/BattleStar-0.1.11.apk](dist/BattleStar-0.1.11.apk)（Android 8+，测试签名；构建/安装见 [docs/APK.md](docs/APK.md)）。
 - APK 首次打开会自动扫描同一 Wi-Fi 网段的 Hub（默认端口 7317），发现后只需填管理员令牌，不用记母机 IP；也可改端口手动扫描。
 - 首次打开自动发现母机（或手动填 Hub 地址），再填管理员令牌，点「测试连接」→「进入管家」。
 - 任务执行时通知栏显示**常驻进度条**，完成后推送完成/失败提醒；Android 13+ 首次启动需允许通知权限。
 - APK「设置 → 手机通知（APK）」可开启**常驻通知**：有任务时显示任务进度，没有任务时显示 `X 台在线 · Y 台待命`。
 - 「提醒」Tab 创建的提醒由 APK 原生 `AlarmManager` 在到点弹出系统通知（App 被杀死/手机重启后仍有效），每条提醒可选择温和通知或闹钟式提醒；浏览器可管理提醒但不会弹通知，详见下方「提醒（Reminders）」。
 - **决策通知**：自主大脑需要主人拍板时，通知栏弹出「管家需要你决定」，直接带最多 3 个选项按钮（点选即回传 Hub，下一轮按选择推进）；没有选项时点通知会打开 App 并定位到「自主大脑」卡片，也可以在控制台点选。
+- **银行模式（0.1.11）**：先安装并启动 Shizuku、授权 BattleStar。之后长按桌面 BattleStar 图标选「进入银行模式（冻结 Mika）」/「退出银行模式（解冻 Mika）」，或在系统「快捷设置」添加「Mika 银行模式」磁贴点击切换。冻结会强制停止并禁用 Mika、移除无障碍服务；解冻会重新启用、启动 Mika 并恢复原无障碍设置。
 
 ### DSH 插件（可选，推荐）
 
@@ -272,7 +274,7 @@ super-butler/
 ├─ shared/                 # manifest 规范化 / 匹配 / 评分（Hub 与代理共用）
 ├─ dsh-plugin/             # DSH 插件：侧边栏控制台 + 私人密钥设置
 ├─ android/                # APK 工程 + 手工构建流水线
-├─ dist/                   # 构建产物：BattleStar-0.1.10.apk、icon-512.png
+├─ dist/                   # 构建产物：BattleStar-0.1.11.apk、icon-512.png
 ├─ scripts/                # demo.js / smoke-test.js / simulate-devices.js
 ├─ docs/                   # INSTALL / WORKER-SETUP / PROTOCOL / ARCHITECTURE / DEPLOY / GIT-HISTORY-SANITIZE / APK / SECOND-MACHINE / MIKA-PHONE / DSH-PLUGIN
 ├─ CREDITS.md              # 第三方来源、许可证、商标与 AGPL 合规说明
@@ -401,7 +403,7 @@ node scripts/demo.js
 - 大脑 JSON 容错与输出上限：```json 围栏（含未闭合）、前后解释文字、尾随逗号、字符串内花括号、被截断的 JSON 都能解析/修复；无法修复时错误信息带模型输出开头（`大脑返回不是合法 JSON（开头：…）`），Hub 会带修复提示重试一次，第二次成功则整轮正常、清空 `lastError`；`BRAIN_MAX_TOKENS` 默认 4000、可配 1000–8000；DeepSeek 网关自动加 `response_format:json_object`，网关 400 不识别时自动去掉重试；模型返回 `content` 数组片段或 `reasoning_content` 时也能取到正文；
 - `scripts/smoke-test.js` 全绿：注册 → 按 skills/model 路由 → 杀掉设备后 TTL 离线 → 新任务 queued 且带 `route.excluded` → 新设备上线后自动完成 → SSE 首帧 snapshot；
 - `scripts/demo.js` 3 条示例任务分别路由到 3 台设备并 `completed`；
-- APK 静态校验：`com.superbutler.app` / minSdk 26 / targetSdk 36 / versionCode 11 / versionName 0.1.10，`apksigner` v1+v2+v3、`zipalign` 通过。
+- APK 静态校验：`com.superbutler.app` / minSdk 26 / targetSdk 36 / versionCode 12 / versionName 0.1.11，`apksigner` v1+v2+v3、`zipalign` 通过；0.1.11 的 Shizuku 银行模式冻结/解冻也已在 Android 15 真机上用 ADB 验证。
 
 ## 长期目标（Goals）
 

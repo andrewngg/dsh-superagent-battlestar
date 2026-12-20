@@ -6,7 +6,7 @@
 
 .DESCRIPTION
   输入：android/AndroidManifest.xml、android/res/**、android/assets/**、android/src/**/*.java
-  输出：dist/BattleStar-0.1.10.apk（已用 android/keystore/superbutler.keystore 签名）
+  输出：dist/BattleStar-0.1.11.apk（已用 android/keystore/superbutler.keystore 签名）
 
   工具链默认位于 <repo>/toolchain，可用环境变量 BUTLER_TOOLCHAIN 指向别处：
     toolchain/jdk/bin/{java,javac,jar,keytool}.exe
@@ -44,7 +44,7 @@ $ResZip = Join-Path $BuildDir 'res.zip'
 $UnsignedApk = Join-Path $BuildDir 'app-unsigned.apk'
 $AlignedApk = Join-Path $BuildDir 'app-aligned.apk'
 $DistDir = Join-Path $RepoRoot 'dist'
-$ApkName = 'BattleStar-0.1.10.apk'
+$ApkName = 'BattleStar-0.1.11.apk'
 $ApkOut = Join-Path $DistDir $ApkName
 $KeystoreDir = Join-Path $AndroidDir 'keystore'
 $Keystore = Join-Path $KeystoreDir 'superbutler.keystore'
@@ -154,6 +154,12 @@ Write-Host "JDK          : $JdkDir"
 Write-Host "Build-Tools  : $BuildToolsDir"
 Write-Host "Platform JAR : $AndroidJar"
 
+# api / provider / shared / aidl 四份 Shizuku 类库（纯 Java + AIDL，无 AndroidX 依赖）
+$LibJars = @(Get-ChildItem (Join-Path $AndroidDir 'libs') -Filter '*.jar' -ErrorAction SilentlyContinue |
+    Sort-Object Name | ForEach-Object { $_.FullName })
+Write-Host "Libraries    : $($LibJars.Count) jar(s)"
+if ($LibJars.Count -eq 0) { throw 'android/libs 下没有 Shizuku jar（api/provider/shared/aidl）' }
+
 # ---------------------------------------------------------------------------
 # 1. 图标（缺失时用 Pillow 生成）
 # ---------------------------------------------------------------------------
@@ -248,6 +254,7 @@ Invoke-Native $Javac (@(
         '-source', '8',
         '-target', '8',
         '-bootclasspath', $AndroidJar,
+        '-classpath', ($LibJars -join ';'),
         '-Xlint:-options',
         '-d', $ClassesDir
     ) + $AllSources)
@@ -261,6 +268,7 @@ $ClassFiles = @(
         ForEach-Object { $_.FullName })
 )
 if ($ClassFiles.Count -eq 0) { throw '没有生成任何 .class 文件' }
+# Shizuku 四个 jar 作为 program input 一起 dex，运行时才找得到 provider / AIDL stub。
 Invoke-Native $Java (@(
         '-cp', $D8Jar,
         'com.android.tools.r8.D8',
@@ -268,7 +276,7 @@ Invoke-Native $Java (@(
         '--min-api', "$MinSdk",
         '--lib', $AndroidJar,
         '--output', $DexDir
-    ) + $ClassFiles)
+    ) + $LibJars + $ClassFiles)
 $DexFile = Join-Path $DexDir 'classes.dex'
 if (-not (Test-Path $DexFile)) { throw 'd8 未生成 classes.dex' }
 
@@ -353,7 +361,13 @@ $ApkSizeMb = [math]::Round($ApkItem.Length / 1MB, 2)
 Write-Host ''
 Write-Host ("APK: {0}" -f $ApkItem.FullName)
 Write-Host ("大小: {0} bytes ({1} MB)" -f $ApkItem.Length, $ApkSizeMb)
-Write-Host ("SHA256: {0}" -f (Get-FileHash $ApkOut -Algorithm SHA256).Hash)
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $hashBytes = $sha256.ComputeHash([System.IO.File]::ReadAllBytes($ApkOut))
+    Write-Host ("SHA256: {0}" -f (($hashBytes | ForEach-Object { $_.ToString('x2') }) -join ''))
+} finally {
+    $sha256.Dispose()
+}
 
 # 断言：包名 / SDK / 启动 Activity
 $expectedBadging = @(
@@ -372,6 +386,6 @@ if ($ApkItem.Length -ge $MaxApkBytes) {
 }
 
 Write-Host ''
-Write-Host '✅ 构建成功：dist/BattleStar-0.1.10.apk 已生成并通过静态校验' -ForegroundColor Green
-Write-Host '安装：adb install -r "dist\BattleStar-0.1.10.apk"' -ForegroundColor Green
+Write-Host '✅ 构建成功：dist/BattleStar-0.1.11.apk 已生成并通过静态校验' -ForegroundColor Green
+Write-Host '安装：adb install -r "dist\BattleStar-0.1.11.apk"' -ForegroundColor Green
 exit 0

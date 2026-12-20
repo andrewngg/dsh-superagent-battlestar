@@ -9,7 +9,7 @@ A private, multi-device AI butler for DeepSeek Harness: capability-aware routing
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A518-339933)](package.json)
 [![DSH Plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-4B67B4)](docs/DSH-PLUGIN.md)
-[![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84)](dist/BattleStar-0.1.10.apk)
+[![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84)](dist/BattleStar-0.1.11.apk)
 
 - 🧠 **Capability manifests** — every device registers its `models`, `profiles`, `gateways`, `skills`, resources and concurrency limits.
 - 🟢 **Online detection** — 10s heartbeat, 30s TTL; offline work is re-queued automatically and devices come back online by themselves.
@@ -23,6 +23,7 @@ A private, multi-device AI butler for DeepSeek Harness: capability-aware routing
 - 🛠️ **Developer Mode** — a "Dev" tab inside BattleStar talks to DeepSeek Harness through the DSH host `sessionController` and edits this repository on demand. Local hub-admin only, limited to the `super-butler` workspace.
 - 📎 **Attachments** — up to 3 files per task (≤2 MB each, ≤4 MB total) from the phone or web console; workers write them next to the task and pass them to the executor.
 - 📱 **Phone control app** — Android APK (WebView + native config) loads `/m`; it is a *controller* only, not a worker. Task progress and results appear as native notifications, including actionable alerts when something is stuck.
+- 🏦 **Bank mode shortcuts (APK)** — with Shizuku, one gesture force-stops and disables Mika and removes its accessibility service; another restores it. Available as launcher long-press shortcuts and a Quick Settings tile (0.1.11).
 - 🖥️ **Heterogeneous workers** — local CLI (Hermes / OpenCode / shell), ComfyUI, Ollama, HTTP services, and Android phones via [Mika](https://github.com/wangzan101/Mika).
 - ⏰ **Reminders** — one-off / daily / weekly reminders with gentle or alarm-style native notifications via `AlarmManager`, surviving app kills and reboots.
 - 🎯 **Goals** — long-running objectives with schedules, guidance notes, auto follow-up checks and a device pin (e.g. always run a goal on the phone).
@@ -182,12 +183,13 @@ The worker only needs the hub URL, join code and role. It does **not** need its 
 ### Phone controller (APK / browser)
 
 - Browser: `http://<hub-ip>:7317/m?token=<admin-token>` — can be added to the home screen.
-- APK: [`dist/BattleStar-0.1.10.apk`](dist/BattleStar-0.1.10.apk) (Android 8+, test-signed). Build/install notes: `docs/APK.md`.
+- APK: [`dist/BattleStar-0.1.11.apk`](dist/BattleStar-0.1.11.apk) (Android 8+, test-signed). Build/install notes: `docs/APK.md`.
 - On first launch the APK scans the same Wi-Fi `/24` for a hub on port 7317; then just enter the admin token. Discovery can also be run manually.
 - While tasks run the notification bar shows a progress notification; completions/failures push native alerts. Android 13+ needs notification permission.
 - "Settings → Phone notifications (APK)" enables a persistent notification: task progress while busy, `X online · Y idle` otherwise.
 - Reminders created in the console are scheduled natively by `AlarmManager`, surviving app kills and reboots; each reminder can be gentle or alarm-style.
 - Decision notifications: when the brain needs the owner, the notification lists up to 3 options; tapping one writes the choice back to the hub.
+- Bank mode (0.1.11): with Shizuku running and authorized, long-press the BattleStar icon for "enter bank mode" (freeze/disable Mika and clear its accessibility service) or "exit bank mode" (enable Mika, launch it, restore accessibility), or use the "Mika bank mode" Quick Settings tile.
 
 ### DSH plugin (optional, recommended)
 
@@ -228,7 +230,7 @@ super-butler/
 ├─ shared/                 # manifest normalization / matching / scoring
 ├─ dsh-plugin/             # DSH bundle: sidebar dashboard + private key settings
 ├─ android/                # APK project + manual build pipeline
-├─ dist/                   # built artifacts: BattleStar-0.1.10.apk, icon-512.png
+├─ dist/                   # built artifacts: BattleStar-0.1.11.apk, icon-512.png
 ├─ scripts/                # demo.js / smoke-test.js / simulate-devices.js / screenshots
 ├─ docs/                   # INSTALL / WORKER-SETUP / PROTOCOL / ARCHITECTURE / DEPLOY / GIT-HISTORY-SANITIZE / APK / ...
 ├─ CREDITS.md
@@ -323,7 +325,7 @@ Current status on a clean checkout:
 - **602/602** tests pass across `hub/test` (excluding the sandbox-blocked spawn-based integration case in `goal-target.test.js`), `device-agent/test` and `shared/test`;
 - **dsh-plugin/test**: 48 cases (47 pass; 1 real `git push` integration test skips in constrained sandboxes and should pass normally);
 - `scripts/smoke-test.js` covers register → capability routing → TTL offline → queued with `route.excluded` → auto-complete when a device returns → SSE first frame;
-- APK static checks: `com.superbutler.app`, minSdk 26, targetSdk 36, versionCode 11, versionName 0.1.10, `apksigner` v1+v2+v3 and `zipalign` verified.
+- APK static checks: `com.superbutler.app`, minSdk 26, targetSdk 36, versionCode 12, versionName 0.1.11, `apksigner` v1+v2+v3 and `zipalign` verified; the 0.1.11 Shizuku bank-mode action was also verified on an Android 15 device via ADB.
 
 ## Goals
 

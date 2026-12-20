@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="mika_bank_freeze"
+        android:enabled="true"
+        android:icon="@drawable/ic_bank_mode"
+        android:shortcutShortLabel="@string/shortcut_freeze_short"
+        android:shortcutLongLabel="@string/shortcut_freeze_long">
+        <intent
+            android:action="com.superbutler.app.action.MIKA_BANK_FREEZE"
+            android:targetPackage="com.superbutler.app"
+            android:targetClass="com.superbutler.app.MikaBankActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="mika_bank_unfreeze"
+        android:enabled="true"
+        android:icon="@drawable/ic_bank_mode"
+        android:shortcutShortLabel="@string/shortcut_unfreeze_short"
+        android:shortcutLongLabel="@string/shortcut_unfreeze_long">
+        <intent
+            android:action="com.superbutler.app.action.MIKA_BANK_UNFREEZE"
+            android:targetPackage="com.superbutler.app"
+            android:targetClass="com.superbutler.app.MikaBankActivity" />
+    </shortcut>
+</shortcuts>

@@ -1,7 +1,7 @@
 # Android APK：安装、使用与构建
 
-产物：`dist/BattleStar-0.1.7.apk`（约 0.13 MB）
-包名：`com.superbutler.app` · minSdk 26（Android 8.0+）· targetSdk 36 · versionCode 8 · versionName 0.1.7
+产物：`dist/BattleStar-0.1.11.apk`（约 0.17 MB）
+包名：`com.superbutler.app` · minSdk 26（Android 8.0+）· targetSdk 36 · versionCode 12 · versionName 0.1.11
 
 App 名称：**BattleStar**（包名仍为 `com.superbutler.app`，可覆盖安装旧版）。
 App 是一个轻量原生 WebView 壳：首次启动自动扫描局域网中的 Hub；发现后填管理员令牌，之后直接加载 `/m?token=...`。
@@ -15,7 +15,7 @@ App 是一个轻量原生 WebView 壳：首次启动自动扫描局域网中的 
 
 ```bash
 adb devices
-adb install -r dist/BattleStar-0.1.5.apk
+adb install -r dist/BattleStar-0.1.11.apk
 ```
 
 ### 方式 B：手机直接安装
@@ -91,6 +91,7 @@ adb install -r dist/BattleStar-0.1.5.apk
   - 没有任务：显示 `X 台在线 · Y 台待命`（待命 = 在线且空闲）；
   - 关闭开关会停止前台服务并移除常驻通知。
 - **实时**：SSE 推送，断线自动重连；不可用时降级 5 秒轮询。
+- **Mika 银行模式（0.1.11，需 Shizuku）**：长按桌面 BattleStar 图标选「进入银行模式（冻结 Mika）」/「退出银行模式（解冻 Mika）」，或在快捷设置添加「Mika 银行模式」磁贴；首次需在 Shizuku 弹窗中授权。冻结会强制停止并禁用 Mika、移除其无障碍服务；解冻会重新启用、启动 Mika 并恢复无障碍设置。手机重启后需要重新启动 Shizuku。
 
 > 任务通知由 WebView 页面通过 `ButlerBridge.taskProgress / taskFinished` 驱动；常驻通知由原生前台服务轮询 Hub；两者在系统强行停止 App 后都会停止更新。0.1.6 起原生侧对任务通知做超时清理；0.1.7 起任务开始/结束提示音由原生播放，遵循系统免打扰与控制台静音开关。
 > **提醒通知不同**：由原生 `AlarmManager` + `ReminderReceiver` 驱动，不依赖 WebView 页面，App 被杀/重启后仍有效；`notifyStyle` 决定使用普通提示音还是闹钟铃音+长震动。
@@ -139,7 +140,7 @@ powershell -ExecutionPolicy Bypass -File android\build-apk.ps1
 ```
 
 脚本会：`aapt2 compile` → `aapt2 link` → `javac` → `d8` → `jar` 写入 `classes.dex` → `zipalign` → `apksigner sign`，
-输出 `dist/BattleStar-0.1.5.apk`，并打印 badging、签名校验与大小。首次运行会自动生成测试 keystore。
+输出 `dist/BattleStar-0.1.11.apk`，并打印 badging、签名校验与大小。首次运行会自动生成测试 keystore。
 
 可选参数：
 
@@ -161,20 +162,20 @@ python android\generate-icons.py
 
 ```powershell
 # 包名 / 版本 / SDK / launcher
-toolchain\android-sdk\build-tools\36.0.0\aapt2.exe dump badging dist\BattleStar-0.1.5.apk
+toolchain\android-sdk\build-tools\36.0.0\aapt2.exe dump badging dist\BattleStar-0.1.11.apk
 
 # 签名
-toolchain\jdk\bin\java.exe -jar toolchain\android-sdk\build-tools\36.0.0\lib\apksigner.jar verify --print-certs --verbose dist\BattleStar-0.1.5.apk
+toolchain\jdk\bin\java.exe -jar toolchain\android-sdk\build-tools\36.0.0\lib\apksigner.jar verify --print-certs --verbose dist\BattleStar-0.1.11.apk
 
 # 对齐
-toolchain\android-sdk\build-tools\36.0.0\zipalign.exe -c -v 4 dist\BattleStar-0.1.5.apk
+toolchain\android-sdk\build-tools\36.0.0\zipalign.exe -c -v 4 dist\BattleStar-0.1.11.apk
 ```
 
 本机实测（2026-11-21）：
 
 | 检查 | 结果 |
 | --- | --- |
-| package / version | `com.superbutler.app` / versionCode 8 / versionName 0.1.7 |
+| package / version | `com.superbutler.app` / versionCode 12 / versionName 0.1.11 |
 | minSdk / targetSdk | 26 / 36 |
 | 权限 | INTERNET / POST_NOTIFICATIONS / RECEIVE_BOOT_COMPLETED / SCHEDULE_EXACT_ALARM / FOREGROUND_SERVICE(_DATA_SYNC / _SPECIAL_USE) |
 | 组件 | `MainActivity`（launcher）、`ButlerNotificationService`、`ReminderReceiver`(exported=false)、`BootReceiver`(exported=false) |
@@ -191,7 +192,7 @@ toolchain\android-sdk\build-tools\36.0.0\zipalign.exe -c -v 4 dist\BattleStar-0.
   只在本地配置页与「已配置 Hub 的同主机页面」注入，方法内部再次校验来源，URL 仅接受 http(s)。
 - 提醒：`ReminderScheduler`（本地 JSON 缓存 + `AlarmManager` 排程 + 双渠道创建）、`ReminderReceiver`（按 `notifyStyle` 选渠道发通知 + 本地推进 + `POST /api/reminders/:id/fire` 回写）、`BootReceiver`（开机/升级后重排）。通知 id 从 7500 起（任务 7300、常驻 7400），精确闹钟不可用时自动回退 non-exact。`gentle` 走 `butler_reminders`（普通提示音），`alarm` 走 `butler_reminders_alarm`（`USAGE_ALARM` 闹钟音 + 长震动）。
 - 测试连接走原生 `HttpURLConnection`，避免 `file://` → `http://` 的 CORS 问题。
-- WebView 开启 JS / DOM storage / 宽视口 / mixed content；UA 追加 `SuperButlerApp/0.1.7`。
+- WebView 开启 JS / DOM storage / 宽视口 / mixed content；UA 追加 `SuperButlerApp/0.1.11`。
 - 错误页（加载失败）提供「重试 / 修改配置」；返回键可后退则后退，否则退出。
 - targetSdk 36 已做 Android 15+ edge-to-edge insets 适配。
 
