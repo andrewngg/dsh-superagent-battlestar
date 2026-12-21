@@ -259,6 +259,24 @@ class ShortIdCollisionTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_three_same_name_owners_stay_stable_on_partial_rescan(self):
+        import itertools
+        conn = db.connect(":memory:")
+        try:
+            natives = ("stablyai/fsi", "someoneelse/fsi", "third/fsi")
+            expected = {n: f"repo:{n.split('/')[0]}--fsi" for n in natives}
+            for native in natives:
+                db.upsert(conn, "repo", "github", native, "fsi")
+            conn.commit()
+            self.assertEqual(expected, self._ids(conn))
+            for order in itertools.permutations(natives):
+                for native in order:
+                    self.assertEqual("updated", db.upsert(conn, "repo", "github", native, "fsi"))
+                    self.assertEqual(expected, self._ids(conn))
+            self.assertEqual([], resolver.resolve(conn, "repo:fsi"))
+        finally:
+            conn.close()
+
     def test_choose_id_pure(self):
         from objdir import ids
         self.assertEqual("repo:acme--fsi",

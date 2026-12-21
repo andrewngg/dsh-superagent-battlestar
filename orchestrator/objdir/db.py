@@ -2,7 +2,7 @@ import json, sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .ids import choose_id, qualified_id, short_id
+from .ids import qualified_id, short_id
 
 SCHEMA = Path(__file__).resolve().parent.parent / "schema.sql"
 
@@ -23,20 +23,22 @@ def upsert(conn, kind, platform, native_id, name="", url="", payload=None):
     now = utcnow()
     native_id = str(native_id)
     sid = short_id(kind, native_id)
-    # Ids already held by this same native_id on other platforms (e.g. stablyai/fsi on
-    # github+gitlab+gitee share one id) — keep a previously qualified id instead of
-    # falling back to the bare short id on a later partial scan.
-    siblings = [r["id"] for r in conn.execute(
-        "SELECT DISTINCT id FROM objects WHERE kind=? AND native_id=?", (kind, native_id))]
-    # Same short name under a different owner/native: qualify every clashing row so ids stay unique.
-    clashes = conn.execute(
-        "SELECT kind, platform, native_id FROM objects WHERE id=? AND kind=? AND native_id<>?",
-        (sid, kind, native_id)).fetchall()
-    target = choose_id(kind, native_id, siblings, has_clash=bool(clashes))
-    for r in clashes:
-        conn.execute(
-            "UPDATE objects SET id=? WHERE platform=? AND kind=? AND native_id=?",
-            (qualified_id(r["kind"], r["native_id"]), r["platform"], r["kind"], r["native_id"]))
+    # Group every known native id of this kind sharing the same short name. Detecting
+    # clashes by short name (not by whichever row currently holds the bare id) keeps
+    # 3+ same-name repos from drifting back to the bare id on partial rescans.
+    same_name = {native_id}
+    for r in conn.execute("SELECT DISTINCT native_id FROM objects WHERE kind=?", (kind,)):
+        if short_id(kind, r["native_id"]) == sid:
+            same_name.add(r["native_id"])
+    if len(same_name) > 1:
+        target = qualified_id(kind, native_id)
+        for other in same_name:
+            other_target = qualified_id(kind, other)
+            conn.execute(
+                "UPDATE objects SET id=? WHERE kind=? AND native_id=? AND id<>?",
+                (other_target, kind, other, other_target))
+    else:
+        target = sid
     exists = conn.execute(
         "SELECT 1 FROM objects WHERE platform=? AND kind=? AND native_id=?",
         (platform, kind, native_id)).fetchone()
